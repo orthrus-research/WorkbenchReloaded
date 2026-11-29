@@ -121,7 +121,7 @@ class Verbs(unittest.TestCase):
         try:
             code, out, _ = self.wb("run", "selftest.echo", "text=labelled", "--json", "--quiet")
             label = json.loads(out)["caller"]
-            self.assertEqual(label, f"{REPO.parent.name}/{REPO.name}")
+            self.assertEqual(label, "/".join(part for part in (REPO.parent.name, REPO.name) if part))
             code, out, _ = self.wb("jobs", "--mine", "--json")
             self.assertTrue(json.loads(out) and all(j["caller"] == label for j in json.loads(out)))
         finally:
