@@ -271,6 +271,8 @@ class Sessions(unittest.TestCase):
             with self.assertRaisesRegex(ParamError, "chunks, or a table of named chunks"):
                 self.play(kind="tour", tour=str(wrong), label=f"wrong-{number}")
         self.assertEqual(runs.tour_distances({"views": {"vertical": ["server/x.cfg:I:v"]}}, None, "t.json"), {})
+        self.assertEqual(runs.tour_distances({"views": {"horizontal": ["server/server.properties:view-distance"]}}, 0,
+                                             "t.json"), {})  # a bare 0 declares none
         with self.assertRaisesRegex(ParamError, "neither of horizontal, client_render"):
             runs.tour_distances({"views": {"vertical": ["server/x.cfg:I:v"]}}, 4, "t.json")
 

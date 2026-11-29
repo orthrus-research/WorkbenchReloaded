@@ -297,11 +297,11 @@ def view_edits(base: dict, view: dict) -> list[str]:
 
 def tour_distances(base: dict, declared, name: str) -> dict:
     """A tour's ``viewDistance`` as ``view`` keys of the base: a table of named distances (clientRender is
-    client_render), or a bare number of chunks, the horizontal distance and the client's render distance (those of
+    client_render), or a bare number of chunks (0: none), the horizontal distance and the client's render distance (those of
     the two the base has; the vertical distance stays as the instance has it)."""
     def chunks(value) -> bool:
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-    if declared is None:
+    if declared is None or declared == 0 and chunks(declared):  # 0 declares none, as the tour format reads it
         return {}
     if chunks(declared):
         known = base.get("views") or {}
