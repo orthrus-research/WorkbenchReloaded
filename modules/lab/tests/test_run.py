@@ -250,6 +250,30 @@ class Sessions(unittest.TestCase):
         self.assertEqual(steps, [168, 136, 104, 72])
         self.assertEqual(runs.Session._descend_steps({"y": 100}, {"y": 120}, 32), [])
 
+    def test_a_tours_view_distance_is_chunks_or_a_table_of_them(self):
+        views = json.loads(self.tour.read_text(encoding="utf-8"))
+        bare = self.root / "bare-distance.json"
+        bare.write_text(json.dumps({"viewDistance": 4, "views": views}), encoding="utf-8")
+        ctx, _, record = self.play(kind="tour", tour=str(bare), label="bare")
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual(record["inputs"]["edits"], ["server/server.properties:view-distance=4",
+                                                     "client/options.txt:renderDistance=4"])
+        named = self.root / "named-distance.json"
+        named.write_text(json.dumps({"viewDistance": {"horizontal": 6, "clientRender": 8}, "views": views}),
+                         encoding="utf-8")
+        ctx, _, record = self.play(kind="tour", tour=str(named), label="named")
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual(record["inputs"]["edits"], ["server/server.properties:view-distance=6",
+                                                     "client/options.txt:renderDistance=8"])
+        for number, declared in enumerate((True, -1, "4", 4.5, [4], {"horizontal": "4"})):
+            wrong = self.root / f"wrong-distance-{number}.json"
+            wrong.write_text(json.dumps({"viewDistance": declared, "views": views}), encoding="utf-8")
+            with self.assertRaisesRegex(ParamError, "chunks, or a table of named chunks"):
+                self.play(kind="tour", tour=str(wrong), label=f"wrong-{number}")
+        self.assertEqual(runs.tour_distances({"views": {"vertical": ["server/x.cfg:I:v"]}}, None, "t.json"), {})
+        with self.assertRaisesRegex(ParamError, "neither of horizontal, client_render"):
+            runs.tour_distances({"views": {"vertical": ["server/x.cfg:I:v"]}}, 4, "t.json")
+
     def test_a_tour_without_the_launchs_rules_is_refused(self):
         del self.launch_doc["tour"]
         self.make_instance("bare")

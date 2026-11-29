@@ -12,7 +12,9 @@ Every key is optional:
     dimension = ""              the dimension of a view (and a tour) that names none
     allow = []                  the commands a view may run: command names (fill) or shell patterns over the whole
                                 command (gamerule doDaylightCycle *, effect {player} *); empty: any that deny leaves
-    deny = [stop, kick, ...]    commands refused anywhere, as names or patterns (checked before allow)
+    deny = [stop, ban, ...]     commands refused anywhere, as names or patterns (checked before allow); a kick that
+                                deny leaves is kick {player}, the last command of a captured view, whose capture
+                                waits for the player to join again (the tour leaves the world and rejoins it there)
     placeholders = ["player"]   the {placeholders} a command may use
     settle = []                 the settle table: rows {view_distance, settle, arrive}. A captured view must
                                 settle at least the settle of the first row whose view_distance reaches the
@@ -49,7 +51,7 @@ from dataclasses import dataclass, field
 
 DEFAULTS = {
     "band": None, "border": 29_999_984, "centre": [0, 0], "dimensions": {}, "dimension": "",
-    "allow": [], "deny": ["stop", "kick", "ban", "ban-ip", "kill {player}*", "kill @a*", "kill @p*", "kill @e"],
+    "allow": [], "deny": ["stop", "ban", "ban-ip", "kill {player}*", "kill @a*", "kill @p*", "kill @e"],
     "placeholders": ["player"], "settle": [], "settle_default": 0, "view_distance": 0, "arrive_distance": 0,
     "tick_rate": 20, "min_move": None, "label_pattern": r"^[A-Za-z0-9_-]+$",
     "capture_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]*$", "fill_limit": 32768, "max_seconds": 0,

@@ -20,7 +20,8 @@ RULES = {
     "dimension": "every view is in a dimension the rule set knows",
     "band": "every view stands inside its dimension's height band",
     "border": "every view stands inside its dimension's world border",
-    "command": "commands are single lines the rule set allows, with known placeholders",
+    "command": "commands are single lines the rule set allows, with known placeholders, and a kick is the player's, "
+               "as the last command of a captured view",
     "fill": "no fill changes more blocks than the limit",
     "view-distance": "the tour's view distances use names the rule set knows",
     "settle": "every captured view settles long enough for the session's view distance",
@@ -177,6 +178,10 @@ def _commands(views: list[View], rules: Rules, findings: list[Finding], checked:
             elif rules.allow and not any(matches(text, entry) for entry in rules.allow):
                 findings.append(Finding("command", f"runs {shown!r}; the rule set allows no {command_name(text)} "
                                                    "command like it", view.index, view.label))
+            elif command_name(text) == "kick":
+                wrong = _kick(text, number, view)
+                if wrong:
+                    findings.append(Finding("command", f"runs {shown!r} in {where}: {wrong}", view.index, view.label))
             for name in PLACEHOLDER.findall(text):
                 if name not in known:
                     findings.append(Finding("command", f"has the unknown placeholder {{{name}}} in {where} (known: "
@@ -187,6 +192,20 @@ def _commands(views: list[View], rules: Rules, findings: list[Finding], checked:
                 if volume is not None and volume > rules.fill_limit:
                     findings.append(Finding("fill", f"fills {volume:,} blocks in {where}; one fill may change at "
                                                     f"most {rules.fill_limit:,}", view.index, view.label))
+
+
+def _kick(text: str, number: int, view: View) -> str | None:
+    """Why a kick would stall the tour, or None. A kick leaves the world; the tour goes on only when the client joins
+    again, and the runner waits for that in the view's capture: so the kick is of the tour's player, the view's last
+    command (nothing after it reaches the player) and in a captured view."""
+    words = text.split(" ")
+    if len(words) < 2 or words[1] != "{player}":
+        return "a kick is of {player}, the tour's player"
+    if number != len(view.commands) - 1:
+        return "a kick is its view's last command; the player is gone for those after it"
+    if not view.captured:
+        return "a kick's view is captured, so the tour waits there for the player to join again"
+    return None
 
 
 def _arrivals(views: list[View], rules: Rules, distance: int | None) -> set[int]:

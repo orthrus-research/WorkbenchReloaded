@@ -96,6 +96,7 @@ ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 # Tried after the launch's own failure patterns, most telling first.
 FAILURES = (r"^Description: ", r"EXCEPTION_ACCESS_VIOLATION|# A fatal error has been detected",
             r"^Exception in thread ", r"^Caused by: ", r"\b[A-Za-z.]+(Exception|Error): ")
+BARE_VIEW_KEYS = ("horizontal", "client_render")  # what a tour's bare viewDistance sets
 TOUR_DEFAULTS = {"setup": [], "spawn": "setworldspawn {x} {y} {z}", "joined": "joined the game", "spectator": True,
                  "client_jvm": [], "captured": "", "capture_timeout": 900, "step": 32, "pause": 5.0,
                  "leave": ["kick {player} Tour finished"], "leave_seconds": 12, "screenshots": "screenshots"}
@@ -294,6 +295,27 @@ def view_edits(base: dict, view: dict) -> list[str]:
     return out
 
 
+def tour_distances(base: dict, declared, name: str) -> dict:
+    """A tour's ``viewDistance`` as ``view`` keys of the base: a table of named distances (clientRender is
+    client_render), or a bare number of chunks, the horizontal distance and the client's render distance (those of
+    the two the base has; the vertical distance stays as the instance has it)."""
+    def chunks(value) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    if declared is None:
+        return {}
+    if chunks(declared):
+        known = base.get("views") or {}
+        keys = [key for key in BARE_VIEW_KEYS if key in known]
+        if not keys:
+            raise ParamError(f"tour: {name} gives a bare viewDistance, and the base has neither of "
+                             f"{', '.join(BARE_VIEW_KEYS)}; name its view keys in a table")
+        return {key: declared for key in keys}
+    if isinstance(declared, dict) and all(chunks(value) for value in declared.values()):
+        names = {"clientRender": "client_render"}
+        return {names.get(str(key), str(key)): value for key, value in declared.items()}
+    raise ParamError(f"tour: {name} has viewDistance {declared!r}: chunks, or a table of named chunks")
+
+
 def set_key(text: str, key: str, value: str, name: str) -> str:
     """Sets ``key`` in a properties (``key=value``), options (``key:value``) or Forge config (``X:key=value``) text,
     keeping its separator and indentation; a missing key is added in the file's own form, except in a Forge config."""
@@ -459,7 +481,7 @@ class Session:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise ParamError(f"tour: {path} cannot be read: {error}") from None
-        views, distances = (doc, {}) if isinstance(doc, list) else (doc.get("views"), doc.get("viewDistance") or {})
+        views, distances = (doc, {}) if isinstance(doc, list) else (doc.get("views"), doc.get("viewDistance"))
         if not isinstance(views, list) or not views:
             raise ParamError(f"tour: {path.name} has no views")
         for view in views:
@@ -471,9 +493,9 @@ class Session:
         if not rules["captured"]:
             raise ParamError("the launch has no tour rules (tour.captured: the client's line for a captured view); "
                              "its [launch.<name>.tour] names them")
+        distances = tour_distances(self.base, distances, path.name)
         if distances:
-            names = {"horizontal": "horizontal", "vertical": "vertical", "clientRender": "client_render"}
-            extra = view_edits(self.base, {names.get(k, k): v for k, v in distances.items()})
+            extra = view_edits(self.base, distances)
             self.edits += [parse_edit(e) for e in extra if parse_edit(e) not in self.edits]
         return {"file": str(path), "sha256": sha256_file(path), "views": views, "rules": rules}
 

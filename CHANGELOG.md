@@ -2,6 +2,13 @@
 
 ## 0.1.0 (unreleased)
 
+- A tour's `viewDistance` may be a bare number of chunks, as the tour format says: `lab.run` sets the base's
+  `horizontal` and `client_render` view keys to it and leaves `vertical` as the instance has it; a value that is
+  neither chunks nor a table of them is refused by name. Before, a bare number stopped the session with an error.
+  `drive.tour-lint`'s built-in rules allow `kick`, which a tour that leaves the world and rejoins it needs: a kick is
+  of `{player}`, the last command of a captured view, whose capture waits for the player to join again; any other
+  kick is a `command` finding. A rule set's own `deny` may still refuse it.
+
 - A Work's stand-ins are built against one another: `wb play` checks each stand-in after those it uses (`[uses]` at
   its commit) and against them, and `ci.run` with `stand_ins` now keeps what it builds in the Store under the tree
   and the stand-ins' keys (`artifacts.built_key`), never under the tree alone, so `lab.resolve` (whose

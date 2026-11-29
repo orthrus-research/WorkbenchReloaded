@@ -277,6 +277,28 @@ class Lint(unittest.TestCase):
                              rules.resolve({}, ""))
         self.assertEqual(len(findings(built_in, "command")), 1)  # killing the player stalls a tour; pigs do not
 
+    def test_a_kick_is_the_players_and_the_last_command_of_a_captured_view(self):
+        built_in = rules.resolve({}, "")
+        rejoin = {"views": [  # the shape of a rejoin tour: leave the world at a view and capture it after joining again
+            view("a_join", -319.5, 180, -362.5, 0, 15, commands=["time set 6000"]),
+            view("b_rejoin", -287.5, 180, -362.5, 0, 15, commands=[
+                "tp {player} -287.5 180 -362.5 0 15", "kick {player} the world is left and joined again"]),
+            view("a_after", -319.5, 180, -362.5, 0, 15)]}
+        self.assertEqual(lint.lint(rejoin, built_in).findings, [])
+        mid = json.loads(json.dumps(rejoin))
+        mid["views"][1]["commands"].reverse()
+        other = json.loads(json.dumps(rejoin))
+        other["views"][1]["commands"][1] = "kick @a"
+        unseen = json.loads(json.dumps(rejoin))
+        unseen["views"][1]["capture"] = False
+        for document, why in ((mid, "its view's last command"), (other, "a kick is of {player}"),
+                              (unseen, "a kick's view is captured")):
+            commands = findings(lint.lint(document, built_in), "command")
+            self.assertEqual(len(commands), 1, commands)
+            self.assertIn(why, commands[0])
+        denied = rules.resolve({"strict": {"deny": ["kick"]}}, "strict")
+        self.assertIn("which the rule set refuses (kick)", findings(lint.lint(rejoin, denied), "command")[0])
+
     def test_settle_follows_the_table_and_arrivals(self):
         document = clean_tour()
         document["views"][0]["settleSeconds"] = 10   # arrives: needs 15
