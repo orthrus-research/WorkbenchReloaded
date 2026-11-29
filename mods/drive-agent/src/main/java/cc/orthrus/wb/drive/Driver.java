@@ -43,6 +43,8 @@ import net.minecraftforge.fml.relauncher.Side;
  *   <li>{@code {"action": "click", "x": 100, "y": 80, "button": 0}}: a click on the open screen, in its coordinates
  *   <li>{@code {"action": "close"}}: closes the open screen
  *   <li>{@code {"action": "quit"}}: stops the game
+ *   <li>{@code {"action": "route", "file": "<absolute path>", "name": "01-flight"}}: flies a wb/route/v1 route
+ *   ({@link Route}); {@code route-status} says how far it has come, {@code route-stop} stops it
  * </ul>
  */
 @Mod.EventBusSubscriber(modid = DriveAgent.ID, value = Side.CLIENT)
@@ -182,9 +184,15 @@ public final class Driver {
             case "quit":
                 mc.shutdown();
                 return result;
+            case "route":
+                return Route.start(mc, body);
+            case "route-status":
+                return Route.status();
+            case "route-stop":
+                return Route.stop("asked to stop");
             default:
                 throw new IllegalArgumentException("no action " + action
-                        + " (status, screenshot, chat, key, click, close, quit)");
+                        + " (status, screenshot, chat, key, click, close, quit, route, route-status, route-stop)");
         }
     }
 

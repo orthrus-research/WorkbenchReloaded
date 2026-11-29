@@ -139,6 +139,12 @@ class TourFormat(unittest.TestCase):
         self.assertEqual(tour.parse({"view": []}).shape, "none")
         self.assertEqual(tour.parse(3).findings[0].rule, "format")
 
+    def test_a_view_names_the_route_it_flies(self):
+        parsed = tour.parse([view("a", 0, 64, 0, route="flight.json"), view("b", 0, 64, 9),
+                             view("c", 0, 64, 18, route=""), view("d", 0, 64, 27, route=3)])
+        self.assertEqual([v.route for v in parsed.views], ["flight.json", None, None, None])
+        self.assertEqual(sorted((f.rule, f.view) for f in parsed.findings), [("type", 2), ("type", 3)])
+
     def test_written_views_read_back(self):
         written = tour.document([tour.view("a", (0.5, 64.0, 2.25), 270.0, 12.345678, commands=["time set 6000"],
                                            settle_ticks=40, capture=False, extra={"blocks": ["stone"]})], 12)

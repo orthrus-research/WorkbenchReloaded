@@ -2,6 +2,18 @@
 
 ## 0.1.0 (unreleased)
 
+- A tour view may fly a route: `route` names a wb/route/v1 file (`drive.path` writes them; absolute, or beside the
+  tour). After the view's capture, `lab.run` hands the route to the client's drive agent through its inbox, waits
+  for its `WB ROUTE done` line, then for the capture once the game has settled at the route's end, filed as
+  `NN-<label>-end.png` with the agent's per-tick trace beside it; session.json records each route's SHA-256, poses,
+  ticks and its planned and actual seconds. A route the server would refuse is refused before the session starts:
+  a cut, a tick that moves the player more than 8 blocks (the server refuses 10), a start more than a block from its
+  view, or a tour whose rules do not make the player a spectator. A route view whose agent does not answer within
+  30 s fails by name (`wbdrive@client` and `-Dwb.driver=true`). `drive.tour-lint` reads the `route` key. The drive
+  agent (0.2.0) flies routes: `route`, `route-status` and `route-stop` requests, one pose a tick (frame
+  `floor(tick * fps / 20)`, the same rule `lab.run` checks against). Before, nothing played a route: tours could
+  only teleport from view to view and wait for each to settle.
+
 - A tour's `viewDistance` may be a bare number of chunks, as the tour format says: `lab.run` sets the base's
   `horizontal` and `client_render` view keys to it and leaves `vertical` as the instance has it; a value that is
   neither chunks nor a table of them is refused by name. Before, a bare number stopped the session with an error.

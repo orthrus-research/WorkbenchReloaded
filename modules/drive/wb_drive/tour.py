@@ -20,6 +20,9 @@ A view is a table of
     settleTicks | settleSeconds    optional: how long the player holds still at the view before its capture
     capture         optional: true (the default), one capture named by the label; a string, the capture's name;
                     false, no capture (a view that only moves the player or runs commands)
+    route           optional: a wb/route/v1 file (drive.path writes them; absolute, or beside the tour) that the
+                    client's drive agent flies after the view's capture, starting where the view stands; the end of
+                    the route is captured too, as <label>-end
     x-...           extensions, ignored
 
 Tours this module writes take the smallest form that says everything: a table of views, with viewDistance only
@@ -38,7 +41,7 @@ from pathlib import Path
 FORMAT = "wb/tour/v1"
 TOUR_KEYS = {"views", "viewDistance", "dimension", "settleTicks", "settleSeconds", "format", "name"}
 VIEW_KEYS = {"label", "x", "y", "z", "yaw", "pitch", "dimension", "commands", "settleTicks", "settleSeconds",
-             "capture"}
+             "capture", "route"}
 REQUIRED = ("label", "x", "y", "z", "yaw", "pitch")
 EYE = 1.62  # a standing (or spectating) player's eye above its feet, in blocks
 
@@ -74,6 +77,7 @@ class View:
     settle: float | None = None      # seconds; None: declares none (nor does the tour)
     capture: str | None = None       # the capture's name; None: no capture
     captured: bool = True
+    route: str | None = None         # the route flown after the capture, as the tour names it
 
 
 @dataclass
@@ -212,6 +216,11 @@ def _view(index: int, raw, tick_rate: float, required, default_dimension, defaul
     else:
         findings.append(Finding("type", f"has capture {capture!r}: true, false or a name", index, view.label))
         view.capture = view.label
+    route = raw.get("route")
+    if isinstance(route, str) and route.strip():
+        view.route = route
+    elif route is not None:
+        findings.append(Finding("type", f"has route {route!r}, not the name of a route file", index, view.label))
     return view
 
 

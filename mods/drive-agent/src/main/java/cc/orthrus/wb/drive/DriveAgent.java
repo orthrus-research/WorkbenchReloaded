@@ -7,8 +7,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * The Workbench drive agent: views captured when they settle ({@link Capture}) and requests a session writes to an
- * inbox answered in the game ({@link Driver}). Client only, accepted by any server, and idle unless {@code
+ * The Workbench drive agent: views captured when they settle ({@link Capture}), requests a session writes to an
+ * inbox answered in the game ({@link Driver}), and camera routes flown tick by tick on request ({@link Route}). Client only, accepted by any server, and idle unless {@code
  * wb.capture} or {@code wb.driver} is set.
  */
 @Mod(modid = DriveAgent.ID, useMetadata = true, clientSideOnly = true, acceptableRemoteVersions = "*")

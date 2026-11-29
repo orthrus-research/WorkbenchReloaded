@@ -13,6 +13,13 @@ answered on the game's thread in `wb.driver.outbox` (`<game>/wb-outbox`): `statu
 (through the game's key bindings), `click` (on the open screen), `close` and `quit`. `wb run drive.send inbox=...
 action=status` sends one and waits for its answer.
 
+**Route** (with the driver): `{"action": "route", "file": "<absolute path>", "name": "01-flight"}` flies a camera route
+(`wb/route/v1`, from `wb run drive.path`): each client tick the player takes the pose of frame `floor(tick * fps / 20)`,
+and the game sends its moves to the server as a player's. A route never cuts and never moves more than 8 blocks a tick
+(the server refuses 10). Each tick goes to `<game>/wb-route/<name>.csv`; the lines `WB ROUTE start`, `WB ROUTE done
+<name> poses=.. frames=.. planned=..s actual=..s ticks=..` and `WB ROUTE stopped` mark it. `route-status` and `route-stop`
+follow and stop it. A tour view with a `route` key has lab.run do all of this after the view's capture.
+
 Build it with its wrapper (JDK 26 runs Gradle; the bytecode is Java 21, the oldest Java Cleanroom runs on):
 
 ```

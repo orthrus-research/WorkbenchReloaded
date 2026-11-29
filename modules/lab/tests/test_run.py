@@ -95,12 +95,37 @@ if os.environ.get("FAKE_OPEN_SECONDS"):
     sys.exit(0)
 shots = here / "screenshots"
 shots.mkdir(exist_ok=True)
-count = 0
+count = [0]
+lock = threading.Lock()
+def capture():
+    with lock:
+        count[0] += 1
+        (shots / f"2026-11-24_10.00.{count[0]:02d}.png").write_bytes(b"png %d" % count[0])
+        print("[Client thread/INFO]: Game view captured", flush=True)
+if os.environ.get("FAKE_AGENT"):  # the drive agent: takes a route from its inbox, flies it, then the view settles
+    def agent():
+        inbox, outbox = here / "wb-inbox", here / "wb-outbox"
+        outbox.mkdir(exist_ok=True)
+        while True:
+            for request in sorted(inbox.glob("*.json")) if inbox.is_dir() else []:
+                body = json.loads(request.read_text())
+                route = json.loads(Path(body["file"]).read_text())
+                (outbox / request.name).write_text(json.dumps({"id": request.stem, "ok": True,
+                                                               "result": {"frames": len(route["poses"])}}))
+                request.unlink()
+                (here / "routes.log").open("a").write(json.dumps(body) + "\n")
+                (here / "wb-route").mkdir(exist_ok=True)
+                (here / "wb-route" / (body["name"] + ".csv")).write_text("tick,frame\n0,0\n")
+                n = len(route["poses"])
+                print(f"[Client thread/INFO] [WbDrive]: WB ROUTE done {body['name']} poses={n} frames={n} "
+                      f"planned={(n - 1) / route['fps']:.3f}s actual={(n - 1) / route['fps']:.3f}s ticks={n - 1}",
+                      flush=True)
+                capture()
+            time.sleep(0.05)
+    threading.Thread(target=agent, daemon=True).start()
 for line in connection.makefile():
     if line.strip() == "tp":
-        count += 1
-        (shots / f"2026-11-24_10.00.{count:02d}.png").write_bytes(b"png %d" % count)
-        print("[Client thread/INFO]: Game view captured", flush=True)
+        capture()
 time.sleep(3600)
 '''
 
@@ -115,7 +140,7 @@ class Sessions(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         os.environ["WB_TURN_TOKEN"] = "a-token"
         self.addCleanup(os.environ.pop, "WB_TURN_TOKEN", None)
-        for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD"):
+        for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD", "FAKE_AGENT"):
             self.addCleanup(os.environ.pop, name, None)
         self.system = "windows" if os.name == "nt" else "linux"
         self.store = self.root / "store"
@@ -244,6 +269,72 @@ class Sessions(unittest.TestCase):
                          "server-port=25565\nview-distance=12\n")
         template = self.root / "instances" / ".store" / "templates" / "kgame" / "instance"
         self.assertEqual((template / "server" / "server.properties").read_text(), "server-port=25565\nview-distance=12\n")
+
+    def route(self, name: str, poses: list[tuple], fps: float = 20, phases=None) -> Path:
+        path = self.root / f"{name}.json"
+        path.write_text(json.dumps({"format": "wb/route/v1", "fps": fps, "frames": len(poses), "poses": [
+            {"frame": i, "t": i / fps, "x": x, "y": y, "z": z, "yaw": 0, "pitch": 0,
+             "phase": (phases or {}).get(i, "move")} for i, (x, y, z) in enumerate(poses)]}), encoding="utf-8")
+        return path
+
+    def test_a_route_view_is_flown_by_the_agent_and_its_end_captured(self):
+        os.environ["FAKE_AGENT"] = "1"
+        route = self.route("flight", [(5 + 0.8 * i, 110, 2) for i in range(41)])  # 16 blocks/s for 2 s
+        views = json.loads(self.tour.read_text(encoding="utf-8"))
+        views[1]["route"] = route.name  # beside the tour
+        tour = self.root / "route-tour.json"
+        tour.write_text(json.dumps(views), encoding="utf-8")
+        ctx, result, record = self.play(kind="tour", tour=str(tour))
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        folder = Path(result["folder"]) / "tour"
+        self.assertEqual(sorted(p.name for p in folder.glob("*.png")),
+                         ["01-arrive.png", "02-look-east.png", "03-look-east-end.png"])
+        self.assertEqual(record["tour"]["captured"], 3)
+        flown = record["tour"]["routes"]
+        self.assertEqual([(r["view"], r["name"], r["poses"], r["planned_s"]) for r in flown],
+                         [("look-east", "02-look-east", 41, 2.0)])
+        self.assertEqual(flown[0]["sha256"], sha256(route.read_bytes()))
+        self.assertTrue((folder / "02-look-east.csv").is_file())
+        self.assertEqual(record["inputs"]["tour"]["routes"][0]["sha256"], sha256(route.read_bytes()))
+        asked = [json.loads(l) for l in (self.instance() / "client" / "routes.log").read_text().splitlines()]
+        self.assertEqual([(a["action"], a["name"], a["file"]) for a in asked],
+                         [("route", "02-look-east", str(route.resolve()))])
+
+    def test_a_route_view_without_the_agent_fails_plainly(self):
+        route = self.route("flight", [(5, 110, 2), (5.5, 110, 2)])
+        views = json.loads(self.tour.read_text(encoding="utf-8"))
+        views[1]["route"] = str(route)
+        tour = self.root / "route-tour.json"
+        tour.write_text(json.dumps(views), encoding="utf-8")
+        saved, runs.AGENT_TIMEOUT = runs.AGENT_TIMEOUT, 1.0
+        self.addCleanup(setattr, runs, "AGENT_TIMEOUT", saved)
+        ctx, _, record = self.play(kind="tour", tour=str(tour))
+        self.assertNotEqual(ctx.outcome, "ok")
+        self.assertIn("wbdrive@client", json.dumps(record["failure"]))
+
+    def test_routes_the_server_would_refuse_are_refused_before_start(self):
+        views = json.loads(self.tour.read_text(encoding="utf-8"))
+        cases = {"cuts at frame 1": self.route("cut", [(5, 110, 2), (6, 110, 2)], phases={1: "cut"}),
+                 "moves 9.00 blocks in one tick": self.route("fast", [(5, 110, 2), (14, 110, 2)]),
+                 "starts 50.0 blocks from the view": self.route("far", [(55, 110, 2), (55.5, 110, 2)]),
+                 "is not wb/route/v1": self.root / "tour.json"}
+        for why, route in cases.items():
+            views[1]["route"] = str(route)
+            tour = self.root / "refused.json"
+            tour.write_text(json.dumps(views), encoding="utf-8")
+            with self.subTest(why=why), self.assertRaisesRegex(ParamError, why):
+                self.play(kind="tour", tour=str(tour), label=why.split()[0])
+        # one pose in two at 40 fps: the step is a tick's, not a frame's
+        slow = self.route("forty", [(5 + 0.3 * i, 110, 2) for i in range(81)], fps=40)
+        self.assertAlmostEqual(runs.read_route({"label": "v", "x": 5, "y": 110, "z": 2, "route": str(slow)},
+                                               self.tour)["max_step"], 0.6)
+        self.launch_doc["tour"]["spectator"] = False
+        self.make_instance("walker")
+        views[1]["route"] = str(self.route("ok", [(5, 110, 2), (5.5, 110, 2)]))
+        tour = self.root / "walker.json"
+        tour.write_text(json.dumps(views), encoding="utf-8")
+        with self.assertRaisesRegex(ParamError, "spectator rule"):
+            self.play(instance="walker", kind="tour", tour=str(tour))
 
     def test_steps_between_views_far_apart_in_height(self):
         steps = runs.Session._descend_steps({"y": 200}, {"y": 40}, 32)

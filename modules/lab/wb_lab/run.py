@@ -9,6 +9,11 @@ Kinds:
   is driven through them is the launch's ``tour`` rules (from its ``[launch.<name>.tour]``): the server commands
   that set the world up, the client's JVM properties that turn its capture on, and the client console line that says
   a view was captured. Between views the player is teleported, in steps when the height changes a lot.
+  A view with a ``route`` (a wb/route/v1 file from drive.path, its path absolute or beside the tour) is flown after
+  its capture: the client's drive agent (mods/drive-agent, a member with -Dwb.driver=true) applies the route's poses
+  tick by tick, logs ``WB ROUTE done``, and the view's end is captured once the game settles there, filed as
+  ``NN-<label>-end.png``. A route that the server would refuse (a cut, a step over the server's movement limit, a
+  start away from its view) is refused before the session starts; its SHA-256 goes into session.json.
 - ``measure``: a tour that is evidence: quiet (nothing else runs on the machine), on a fresh copy of the instance's
   template (or, with ``copy=false``, the named instance itself), and only when the instance was built from the
   launch file the request names.
@@ -56,6 +61,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -97,6 +103,15 @@ ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 FAILURES = (r"^Description: ", r"EXCEPTION_ACCESS_VIOLATION|# A fatal error has been detected",
             r"^Exception in thread ", r"^Caused by: ", r"\b[A-Za-z.]+(Exception|Error): ")
 BARE_VIEW_KEYS = ("horizontal", "client_render")  # what a tour's bare viewDistance sets
+ROUTE_FORMAT = "wb/route/v1"
+# The most a route may move the player in one game tick: the server refuses a move over 10 blocks in one packet
+# ("moved too quickly"), spectators included, so a route keeps a margin under it.
+ROUTE_STEP = 8.0
+ROUTE_START = 1.0  # how far a route's first pose may be from its view's position, in blocks
+TICKS = 20.0  # game ticks a second: the drive agent applies one pose a tick
+AGENT_TIMEOUT = 30.0  # how long a session waits for the drive agent to take a route
+ROUTE_DONE = re.compile(r"WB ROUTE done (?P<name>\S+) poses=(?P<poses>\d+) frames=(?P<frames>\d+) "
+                        r"planned=(?P<planned>[\d.]+)s actual=(?P<actual>[\d.]+)s ticks=(?P<ticks>\d+)")
 TOUR_DEFAULTS = {"setup": [], "spawn": "setworldspawn {x} {y} {z}", "joined": "joined the game", "spectator": True,
                  "client_jvm": [], "captured": "", "capture_timeout": 900, "step": 32, "pause": 5.0,
                  "leave": ["kick {player} Tour finished"], "leave_seconds": 12, "screenshots": "screenshots"}
@@ -497,7 +512,14 @@ class Session:
         if distances:
             extra = view_edits(self.base, distances)
             self.edits += [parse_edit(e) for e in extra if parse_edit(e) not in self.edits]
-        return {"file": str(path), "sha256": sha256_file(path), "views": views, "rules": rules}
+        routes = {}
+        for index, view in enumerate(views):
+            if "route" in view:
+                if not rules["spectator"]:
+                    raise ParamError(f"tour: view {view['label']} flies a route, which needs the tour's spectator rule "
+                                     "(a player who is not a spectator collides with what the route passes through)")
+                routes[index] = read_route(view, path)
+        return {"file": str(path), "sha256": sha256_file(path), "views": views, "rules": rules, "routes": routes}
 
     def _debug(self, which: str) -> dict:
         if not which:
@@ -535,7 +557,10 @@ class Session:
                        "window": self.window or None, "debug": self.p.get("debug") or None,
                        "fresh_world": bool(self.p.get("fresh_world")), "keep_world": bool(self.p.get("keep_world")),
                        "limit": self.p.get("limit"),
-                       "tour": {k: self.tour[k] for k in ("file", "sha256")} if self.tour else None,
+                       "tour": {**{k: self.tour[k] for k in ("file", "sha256")},
+                                **({"routes": [{k: r[k] for k in ("view", "file", "sha256")}
+                                               for r in self.tour["routes"].values()]}
+                                   if self.tour["routes"] else {})} if self.tour else None,
                        "driver": self.p.get("driver") or None, "desktop": self.p.get("desktop") or None},
             "debug": self.debug or None, "desktop": None, "world": None,
             "channel": {"folder": str(self.channel), "requests": []},
@@ -755,6 +780,7 @@ class Session:
         if rules["spectator"]:
             self.send(f"gamemode spectator {player}")
         self.send(f"tp {player} " + _position(views[0]))
+        labels, flown = [], []
         for index, view in enumerate(views):
             for command in view.get("commands") or []:
                 self.send(str(command).replace("{player}", player))
@@ -763,6 +789,13 @@ class Session:
                 self.send(f"tp {player} " + _position(view))
             self.wait("client", rules["captured"], float(rules["capture_timeout"]),
                       f"capture of view {index + 1} ({view['label']})")
+            labels.append(view["label"])
+            route = self.tour["routes"].get(index)
+            if route:
+                flown.append(self.fly(route, index, view))
+                self.wait("client", rules["captured"], float(rules["capture_timeout"]),
+                          f"capture at the end of view {index + 1}'s route ({view['label']})")
+                labels.append(f"{view['label']}-end")
             self.ctx.progress("tour", (index + 1) / len(views), f"captured view {index + 1}/{len(views)}: "
                                                                    f"{view['label']}")
             self.ctx.log.info(f"Captured view {index + 1}/{len(views)}: {view['label']}")
@@ -774,16 +807,57 @@ class Session:
         out = self.folder / "tour"
         out.mkdir()
         filed = []
-        for index, (view, shot) in enumerate(zip(views, taken)):
-            target = out / f"{index + 1:02d}-{view['label']}.png"
+        for index, (label, shot) in enumerate(zip(labels, taken)):
+            target = out / f"{index + 1:02d}-{label}.png"
             shutil.move(str(shot), str(target))
-            filed.append({"view": view["label"], "file": target.name, "sha256": sha256_file(target)})
+            filed.append({"view": label, "file": target.name, "sha256": sha256_file(target)})
         write_json(out / "views.json", views)
-        self.record["tour"] = {"views": len(views), "captured": len(filed), "folder": str(out), "files": filed}
-        if len(filed) != len(views):
-            raise Failed(f"{len(views)} views were captured but {len(filed)} new screenshot(s) were found in "
+        for record in flown:  # the agent's trace of each route, beside the captures
+            trace = self.instance / "client" / "wb-route" / f"{record['name']}.csv"
+            if trace.is_file():
+                shutil.copyfile(trace, out / trace.name)
+                record["trace"] = trace.name
+        self.record["tour"] = {"views": len(views), "captured": len(filed), "folder": str(out), "files": filed,
+                               **({"routes": flown} if flown else {})}
+        if len(filed) != len(labels):
+            raise Failed(f"{len(labels)} captures were made but {len(filed)} new screenshot(s) were found in "
                          f"{shots}", "client")
         self.ctx.log.info(f"Tour captures: {out}")
+
+    def fly(self, route: dict, index: int, view: dict) -> dict:
+        """Hands the drive agent a view's route and waits until it has flown it: its request in the agent's inbox,
+        the agent's answer, then its done line, which says how long the route took against how long it was planned."""
+        client = self.instance / "client"
+        inbox, outbox = client / "wb-inbox", client / "wb-outbox"
+        inbox.mkdir(exist_ok=True)
+        name = f"{index + 1:02d}-{view['label']}"
+        request_id = f"route-{name}-{secrets.token_hex(4)}"
+        part = inbox / f"{request_id}.part"
+        part.write_text(json.dumps({"action": "route", "file": route["file"], "name": name}), encoding="utf-8")
+        os.replace(part, inbox / f"{request_id}.json")
+        answer_path, deadline = outbox / f"{request_id}.json", time.monotonic() + AGENT_TIMEOUT
+        while not answer_path.is_file():
+            self.ctx.check_cancel()
+            for side in self.sides.values():
+                if not side.alive():
+                    raise Failed(f"the {side.name} exited {side.process.returncode} before view {index + 1}'s route",
+                                 side.name)
+            if time.monotonic() > deadline:
+                raise Failed(f"the drive agent did not take view {index + 1}'s route within {AGENT_TIMEOUT:g} s: a "
+                             "route view needs the agent as a member of the launch (wbdrive@client) and "
+                             "-Dwb.driver=true on the client", "client")
+            time.sleep(0.2)
+        answer = json.loads(answer_path.read_text(encoding="utf-8"))
+        if not answer.get("ok"):
+            raise Failed(f"the drive agent refused view {index + 1}'s route: {answer.get('error')}", "client")
+        line = self.wait("client", ROUTE_DONE, route["seconds"] * 3 + 120.0, f"end of view {index + 1}'s route")
+        done = ROUTE_DONE.search(line.text)
+        flown = {"view": view["label"], "name": name, "file": route["file"], "sha256": route["sha256"],
+                 "frames": int(done["frames"]), "poses": int(done["poses"]), "ticks": int(done["ticks"]),
+                 "planned_s": float(done["planned"]), "actual_s": float(done["actual"])}
+        self.ctx.log.info(f"Flew view {index + 1}'s route: {flown['poses']} poses in {flown['actual_s']:g} s "
+                          f"(planned {flown['planned_s']:g} s)")
+        return flown
 
     @staticmethod
     def _descend_steps(previous: dict, view: dict, step: float) -> list[float]:
@@ -948,6 +1022,44 @@ class Session:
         write_json(self.folder / SESSION, self.record)
         shutil.copy2(self.folder / SESSION, self.ctx.out / SESSION)
         self.ctx.output("session", self.ctx.out / SESSION)
+
+
+def read_route(view: dict, tour: Path) -> dict:
+    """A view's route, checked: wb/route/v1 from drive.path, no cut, no tick that moves the player further than the
+    server accepts, starting where the view stands. Its path is absolute or beside the tour."""
+    given = Path(str(view["route"]))
+    path = given if given.is_absolute() else tour.parent / given
+    where = f"tour: view {view['label']}'s route {given}"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ParamError(f"{where} cannot be read: {error}") from None
+    if not isinstance(doc, dict) or doc.get("format") != ROUTE_FORMAT:
+        raise ParamError(f"{where} is not {ROUTE_FORMAT} (drive.path writes routes)")
+    poses, fps = doc.get("poses"), doc.get("fps")
+    if not isinstance(poses, list) or not poses or not isinstance(fps, (int, float)) or fps <= 0:
+        raise ParamError(f"{where} has no poses, or no frame rate")
+    try:
+        points = [(float(p["x"]), float(p["y"]), float(p["z"]), float(p["yaw"]), float(p["pitch"])) for p in poses]
+    except (KeyError, TypeError, ValueError):
+        raise ParamError(f"{where} has a pose without x, y, z, yaw and pitch") from None
+    cuts = [p.get("frame", i) for i, p in enumerate(poses) if p.get("phase") == "cut"]
+    if cuts:
+        raise ParamError(f"{where} cuts at frame {cuts[0]}: a cut is a teleport, which a flight cannot make")
+    # The agent applies the pose of frame floor(tick * fps / 20) each tick (Route.java does the same): the step
+    # between two ticks' poses is what the server sees.
+    ticks = math.ceil((len(points) - 1) * TICKS / fps - 1e-9)
+    applied = [points[min(len(points) - 1, math.floor(t * fps / TICKS + 1e-9))] for t in range(ticks + 1)]
+    steps = [math.dist(a[:3], b[:3]) for a, b in zip(applied, applied[1:])]
+    fastest = max(steps, default=0.0)
+    if fastest > ROUTE_STEP:
+        raise ParamError(f"{where} moves {fastest:.2f} blocks in one tick; the server refuses moves over 10 and a "
+                         f"route keeps under {ROUTE_STEP:g} (slow it down: drive.path speed)")
+    start = math.dist(points[0][:3], (float(view["x"]), float(view["y"]), float(view["z"])))
+    if start > ROUTE_START:
+        raise ParamError(f"{where} starts {start:.1f} blocks from the view; it starts where the view stands")
+    return {"view": view["label"], "file": str(path.resolve()), "sha256": sha256_file(path), "frames": len(points),
+            "fps": float(fps), "seconds": (len(points) - 1) / float(fps), "max_step": round(fastest, 4)}
 
 
 def _position(view: dict) -> str:
