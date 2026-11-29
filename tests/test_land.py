@@ -407,6 +407,21 @@ class Land(unittest.TestCase):
         self.assertEqual(envelope.data["stand_ins"], {"lib": lib_tree})
         self.assertTrue(artifacts.find(self.store, "lib", lib_tree))
 
+    def test_9f2_a_build_against_stand_ins_is_kept_under_its_key_for_a_launch_to_find(self):
+        from wb_core import artifacts
+        kept = [p.stem for p in (self.store / "index" / "lib").glob("*.json") if "+" not in p.stem]
+        lib_tree = kept[0]
+        tree = git(self.two, "rev-parse", "HEAD^{tree}")
+        plain = artifacts.find(self.store, "two", tree)
+        envelope = self.c.submit("ci.run", {"project": "two", "stand_ins": {"lib": lib_tree}}).result(timeout=300)
+        self.assertEqual(envelope.outcome, "ok", envelope.summary)
+        self.assertTrue(envelope.data["stored"], "what the build made is kept")
+        index = artifacts.find(self.store, "two", artifacts.built_key(tree, {"lib": lib_tree}))
+        self.assertEqual((index["tree"], index["against"]), (tree, {"lib": lib_tree}))
+        self.assertEqual(set(index["artifacts"]), set(envelope.data["stored"]))
+        self.assertEqual(artifacts.find(self.store, "two", tree), plain)  # the line's build is not touched
+        self.assertFalse(envelope.data["passes"])  # and it vouches for nothing
+
     def test_9g_only_lands_one_of_what_was_asked_and_tag_tags_its_commit(self):
         lib_commit, two_before = advance(self.lib, "v7"), self.set_json()["projects"]["two"]["commit"]
         advance(self.two, "v7")

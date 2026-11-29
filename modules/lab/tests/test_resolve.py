@@ -689,6 +689,22 @@ class StandIns(Base):
         self.assertEqual((by["cube:mod@both"]["kind"], by["cube:mod@both"]["commit"]), ("line", "c" * 40))
         self.assertEqual(doc["stand_ins"], record)
 
+    def test_a_stand_in_built_against_others_is_read_by_its_key(self):
+        against = {"cube": "e" * 40}
+        key = artifacts.built_key(self.STAND_TREE, against)
+        index = artifacts.find(self.store, "lib", self.STAND_TREE)
+        artifacts.record(self.store, "lib", self.STAND_TREE, self.STAND_COMMIT, index["artifacts"], against)
+        given = {"commit": self.STAND_COMMIT, "key": key, "against": against}
+        set_doc, record = self.stood({"lib": given})
+        self.assertEqual(record["lib"], {"commit": self.STAND_COMMIT, "tree": self.STAND_TREE, "replaces": "d" * 40,
+                                         "against": against})
+        self.assertEqual(set_doc["projects"]["lib"]["artifacts"]["mod"]["sha256"], self.digests["lib-2.jar"])
+        with self.assertRaisesRegex(launch.LaunchError, r"stand-in lib: key .* is not that of tree 222222222222"):
+            self.stood({"lib": {**given, "key": self.STAND_TREE + "+0000000000000000"}})
+        with self.assertRaisesRegex(launch.MissingBuild, r"CI has not built lib tree 222222222222 against other"):
+            self.stood({"lib": {"commit": self.STAND_COMMIT, "key": artifacts.built_key(self.STAND_TREE, {"other": "x"}),
+                                "against": {"other": "x"}}})
+
     def test_a_tree_ci_has_not_built_names_the_check_that_builds_it(self):
         self.lib_toml = dict(self.lib_toml)
         objects = {("lib", "3" * 40, ""): ("tree", "4" * 40)}

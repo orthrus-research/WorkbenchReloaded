@@ -2,6 +2,8 @@
 
     <store>/files/<sha256>/<name>          the bytes under their real name, written once, never replaced
     <store>/index/<project>/<tree>.json    {project, tree, commit, artifacts: {name: {sha256, bytes, job, run}}}
+    <store>/index/<project>/<tree>+<d>.json   the same for a build against stand-ins, with {against: {project: key}};
+                                           <d> is a digest of them (built_key), so it never answers for the line's build
     <store>/seeded/<sha256>.json           where a file no container builds came from, and why it was added
 
 Only Workbench writes it: ``ci.run`` after a producing job passed, from the copy the run record keeps, and
@@ -125,9 +127,25 @@ def put(store: Path, source: Path, digest: str | None = None, pins: Path | None 
     return kept
 
 
-def record(store: Path, project: str, tree: str, commit: str, artifacts: dict) -> Path:
-    """Adds ``artifacts`` ({name: {sha256, bytes, job, run}}) to the index of ``project`` at ``tree``."""
-    path = store / "index" / project / f"{tree}.json"
+def built_key(tree: str, against: dict | None = None) -> str:
+    """The index key of a build of ``tree``: the tree itself for a build against the lines, or, for one against
+    stand-ins ({project: the key of the stand-in's own build}), the tree and a digest of them. A build against
+    stand-ins is found only by that key, so it never answers for the line's build of the same tree."""
+    if not against:
+        return tree
+    text = json.dumps(sorted((str(name), str(key)) for name, key in against.items()))
+    return f"{tree}+{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
+
+
+def key_of(entry: dict) -> str:
+    """An index entry's key: its tree, with what it was built against."""
+    return built_key(entry["tree"], entry.get("against"))
+
+
+def record(store: Path, project: str, tree: str, commit: str, artifacts: dict, against: dict | None = None) -> Path:
+    """Adds ``artifacts`` ({name: {sha256, bytes, job, run}}) to the index of ``project`` at ``tree``, or, built
+    against stand-ins (``against``, {project: key}), to the entry of that build (``built_key``)."""
+    path = store / "index" / project / f"{built_key(tree, against)}.json"
     with _entry_lock(path):
         try:
             current = filelock.record(path)
@@ -137,7 +155,8 @@ def record(store: Path, project: str, tree: str, commit: str, artifacts: dict) -
             # None yet, or one a crash left empty or cut short: set aside and begun again, since the runs that
             # recorded it still hold their artifacts, and a damaged entry must not stop every later run of the tree.
             aside = filelock.set_aside(path) if current == filelock.DAMAGED else None
-            current = {"project": project, "tree": tree, "commits": [], "artifacts": {}}
+            current = {"project": project, "tree": tree, "commits": [], "artifacts": {},
+                       **({"against": dict(sorted(against.items()))} if against else {})}
             if aside is not None:
                 current["recovered"] = {"from": aside.name, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         if commit not in current["commits"]:
@@ -160,7 +179,7 @@ def _entry_lock(path: Path):
 
 
 def find(store: Path, project: str, tree: str) -> dict | None:
-    """The index of ``project`` at ``tree``, or None when CI built nothing there."""
+    """The index of ``project`` at ``tree`` (or at a ``built_key``), or None when CI built nothing there."""
     path = store / "index" / project / f"{tree}.json"
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -207,7 +226,8 @@ def entries(store: Path, project: str | None = None) -> list[dict]:
 
 
 def note_verified(store: Path, project: str, tree: str, verdict: dict) -> dict:
-    """Records a cold rebuild's verdict on ``project`` at ``tree``: {at, job, reproduced, differ: [...]}."""
+    """Records a cold rebuild's verdict on ``project`` at ``tree`` (an entry's ``key_of``): {at, job, reproduced,
+    differ: [...]}."""
     path = store / "index" / project / f"{tree}.json"
     with _entry_lock(path):
         current = json.loads(path.read_text(encoding="utf-8"))
@@ -220,13 +240,13 @@ def export(store: Path, target: Path, project: str | None = None, trees: set[str
     """Copies index entries (one project's, or only ``trees`` of it) with the files they name and every seeded
     note into ``target``, laid out as a Store, so ``import_from`` can take them on another machine."""
     files = notes = 0
-    chosen = [e for e in entries(store, project) if not trees or e["tree"] in trees]
+    chosen = [e for e in entries(store, project) if not trees or e["tree"] in trees or key_of(e) in trees]
     for entry in chosen:
         for name, item in entry["artifacts"].items():
             _write_once(path_of(store, item["sha256"], name), target / "files" / item["sha256"] / name,
                         item["sha256"])
             files += 1
-        _write_json(target / "index" / entry["project"] / f"{entry['tree']}.json", entry)
+        _write_json(target / "index" / entry["project"] / f"{key_of(entry)}.json", entry)
     for note in sorted((store / "seeded").glob("*.json")):
         meta = json.loads(note.read_text(encoding="utf-8"))
         _write_once(path_of(store, meta["sha256"], meta["name"]), target / "files" / meta["sha256"] / meta["name"],
@@ -246,7 +266,7 @@ def import_from(store: Path, source: Path, pins: Path | None = None) -> dict:
             files += 1
         for commit in entry.get("commits") or [None]:
             if commit:
-                record(store, entry["project"], entry["tree"], commit, entry["artifacts"])
+                record(store, entry["project"], entry["tree"], commit, entry["artifacts"], entry.get("against"))
     notes = 0
     for note in sorted((source / "seeded").glob("*.json")):
         meta = json.loads(note.read_text(encoding="utf-8"))

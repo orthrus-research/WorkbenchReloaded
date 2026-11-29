@@ -188,20 +188,67 @@ def stand_ins(workspace, product: str, top: Path, given: list[str] | None) -> di
     return out
 
 
-def check_stand_ins(found: dict):
-    """Each stand-in's checks, as wb check --with runs them (a recorded pass stands): one that does not pass cannot
-    stand in."""
+def uses_of(workspace, name: str, commit: str) -> set[str]:
+    """The projects a project's manifest at a commit builds against: the names of its [uses] table."""
+    import tomllib
+    from .workspace import git
+    text = git(workspace.projects()[name].repo, "show", f"{commit}:project.toml", check=False)
+    if not text:
+        return set()
+    try:
+        return set((tomllib.loads(text).get("uses") or {}).keys())
+    except tomllib.TOMLDecodeError:
+        return set()
+
+
+def chain(names, uses: dict) -> list[tuple[str, list[str]]]:
+    """The stand-ins in the order their checks run, each with the stand-ins it builds against: those of its [uses]
+    that stand in too, whose checks run before its own. A cycle among them is refused."""
+    names = sorted(names)
+    needs = {name: sorted(set(uses.get(name) or ()) & set(names) - {name}) for name in names}
+    order, done = [], set()
+    while len(order) < len(names):
+        ready = [name for name in names if name not in done and set(needs[name]) <= done]
+        if not ready:
+            stuck = ", ".join(name for name in names if name not in done)
+            raise ValueError(f"the stand-ins {stuck} build against one another in a cycle; none can be built first")
+        for name in ready:
+            order.append((name, needs[name]))
+            done.add(name)
+    return order
+
+
+def check_stand_ins(found: dict, workspace=None) -> dict:
+    """Each stand-in's checks, as wb check --with runs them (a recorded pass stands), against the other stand-ins it
+    uses ([uses] in its project.toml at its commit), so a Work whose members change an interface between them builds
+    each against the others: those run first, and a build against them is kept in the Store under its tree and their
+    keys. One that does not pass cannot stand in. Returns {name: {commit, key, against}}: the key its files are kept
+    under, and the stand-ins' keys it was built against."""
     from .cli import _client
+    from .workspace import Workspace, git
+    from wb_core import artifacts
+    workspace = workspace or Workspace()
     client = _client()
-    for name, item in found.items():
+    order = chain(found, {name: uses_of(workspace, name, item["commit"]) for name, item in found.items()})
+    keys: dict[str, str] = {}
+    out = {}
+    for name, deps in order:
+        item = found[name]
         commit = item["commit"]
-        job = client.submit("ci.run", {"project": name, "commit": commit})
-        say(f"{name} stands in at {commit[:12]} ({item.get('folder') or item.get('ref')}): its checks first "
+        against = {dep: keys[dep] for dep in deps}
+        params = {"project": name, "commit": commit, **({"stand_ins": against} if against else {})}
+        job = client.submit("ci.run", params)
+        built = f", against {', '.join(f'{d} {k[:12]}' for d, k in against.items())}" if against else ""
+        say(f"{name} stands in at {commit[:12]} ({item.get('folder') or item.get('ref')}): its checks first{built} "
             f"(wb show {job.id})")
         envelope = job.wait(None)
         if envelope.get("outcome") != "ok":
-            raise ValueError(f"{name} at {commit[:12]} did not pass its checks, so it cannot stand in: "
+            raise ValueError(f"{name} at {commit[:12]} did not pass its checks{built}, so it cannot stand in: "
                              f"{envelope.get('summary')}")
+        tree = git(workspace.projects()[name].repo, "rev-parse", f"{commit}^{{tree}}")
+        keys[name] = artifacts.built_key(tree, against)
+        out[name] = {"commit": commit, "key": keys[name], **({"against": against} if against else {})}
+    return out
 
 
 def resolve_launch(host: Host, target: dict, job: str, folder: Path, rebuild: bool,
@@ -249,9 +296,10 @@ def resolve_launch(host: Host, target: dict, job: str, folder: Path, rebuild: bo
             raise ValueError(f"{project.name}@set is {commit[:12]}, and {top} has {str(at)[:12]} checked out; play "
                              f"from a worktree at the line (wb work start <branch> {project.name}), or --from")
     found = stand_ins(workspace, project.name, Path(top), given)
-    if found:
-        check_stand_ins(found)
-    standing = {name: item["commit"] for name, item in found.items()}
+    checked = check_stand_ins(found, workspace) if found else {}
+    # A stand-in built against the lines is named by its commit; one built against other stand-ins also by the key
+    # its files are kept under.
+    standing = {name: item if item.get("against") else item["commit"] for name, item in checked.items()}
     out = host.lab_home / "launch" / f"{project.name}-{target['launch']}-{job}.json"
     for attempt in (1, 2):
         ctx = host.context(job, "lab.resolve", {"stand_ins": standing}, folder / f"resolve-{attempt}")

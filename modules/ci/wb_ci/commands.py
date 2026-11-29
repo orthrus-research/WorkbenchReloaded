@@ -790,7 +790,10 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
             records.mkdir(parents=True, exist_ok=True)
         targets = [*([workflow] if workflow else []), *[str(j) for j in jobs]] or [config.workflow]
         targets = _container_targets(ctx, config, targets)
-        options = _engine_options(ctx, targets, ctx.job, records, if_needed, keep_going, dry_run, cold)
+        # Against stand-ins an earlier run's summary may be of other stand-ins' bytes: every job runs, so what it
+        # builds is kept under these stand-ins' key.
+        options = _engine_options(ctx, targets, ctx.job, records, if_needed and not stand_ins, keep_going, dry_run,
+                                  cold)
         ctx.progress("jobs", msg=_options_text(options))
         document = _engine(ctx, root, jobs_file, options, prepared["env"], prepared["python"],
                            identity=prepared["identity"])
@@ -813,8 +816,10 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
     run_id = result.get("runId")
     if run_id and (records / run_id).is_dir():
         ctx.output("run", records / run_id)
-    stored = {} if result.get("treesChanged") or stand_ins else _store_artifacts(ctx, project, sha, result.get("trees") or {},
-                                                                     records, run_id, jobs_done)
+    # Built against stand-ins, the files are kept under the tree and the stand-ins' keys (artifacts.built_key), where a
+    # launch with the same stand-ins finds them and nothing that reads the line's build does.
+    stored = {} if result.get("treesChanged") else _store_artifacts(ctx, project, sha, result.get("trees") or {},
+                                                                    records, run_id, jobs_done, stand_ins or None)
     failed = [n for n, j in jobs_done.items() if j.get("status") == "failed"]
     passed = [n for n, j in jobs_done.items() if j.get("status") == "passed"]
     trees = result.get("trees") or {}
@@ -892,7 +897,7 @@ def _conclude(ctx: Context, project: str, sha: str, document: dict, jobs_done: d
 
 
 def _store_artifacts(ctx: Context, project: str, sha: str, trees: dict, records: Path, run_id: str | None,
-                     jobs_done: dict) -> dict:
+                     jobs_done: dict, against: dict | None = None) -> dict:
     """Keeps what each passed producing job built (its ``artifacts``) in the Store, by SHA-256 and under the
     project's tree, and in the pin cache. The copy comes from the run record, which the engine wrote after the
     job passed and its trees held still; a run whose trees moved records no pass and keeps nothing."""
@@ -921,12 +926,15 @@ def _store_artifacts(ctx: Context, project: str, sha: str, trees: dict, records:
             ctx.log.info(f"the Set's plugins from {file_name}: {placed} file(s) added to the Store's plugins folder")
     if kept:
         try:
-            store.record(root, project, tree, sha, kept)  # merged with what another run of the tree records at once
+            # merged with what another run of the tree records at once
+            store.record(root, project, tree, sha, kept, against)
         except (OSError, store.StoreError, filelock.LockTimeout) as error:
             ctx.reason("store", f"{project} {tree[:12]}", f"the index was not written: {error}",
                        "run the check again once the Store's index entry is readable")
             return {}
-        ctx.log.info(f"kept {len(kept)} artifact(s) of {project} tree {tree[:12]} in the Store: "
+        ctx.log.info(f"kept {len(kept)} artifact(s) of {project} tree {tree[:12]}"
+                     + (f" built against {', '.join(f'{n} {k[:12]}' for n, k in sorted(against.items()))}"
+                        if against else "") + " in the Store: "
                      + ", ".join(f"{n} {k['sha256'][:12]}" for n, k in kept.items()))
     return kept
 
@@ -956,7 +964,8 @@ def store_verify(ctx: Context, project: str, commit: str = "", again: bool = Fal
         built_at = entry["commits"][0]
         jobs = sorted({item["job"] for item in entry["artifacts"].values()})
         ctx.progress("rebuild", msg=f"{project} tree {entry['tree'][:12]} at {built_at[:12]}: {', '.join(jobs)}")
-        envelope = ctx.call("ci.run", project=project, commit=built_at, jobs=jobs, cold=True, if_needed=False)
+        envelope = ctx.call("ci.run", project=project, commit=built_at, jobs=jobs, cold=True, if_needed=False,
+                            **({"stand_ins": entry["against"]} if entry.get("against") else {}))
         ran = ((envelope.get("data") or {}).get("engine") or {}).get("jobs") or {}
         differ = []
         for name, item in entry["artifacts"].items():
@@ -967,7 +976,7 @@ def store_verify(ctx: Context, project: str, commit: str = "", again: bool = Fal
             (ran.get(job) or {}).get("status") == "passed" for job in jobs)
         verdict = {"job": envelope.get("job"), "commit": built_at, "reproduced": complete and not differ,
                    "differ": differ, **({} if complete else {"rebuild": envelope.get("outcome") or "failed"})}
-        store.note_verified(root, project, entry["tree"], verdict)
+        store.note_verified(root, project, store.key_of(entry), verdict)
         verdicts.append({"tree": entry["tree"], **verdict})
         if not verdict["reproduced"]:
             failed.append(entry["tree"])

@@ -45,6 +45,29 @@ class Store(unittest.TestCase):
         self.assertEqual(index["disagreements"][0]["other"], "b")
         self.assertIsNone(artifacts.find(self.store, "demo", "t2"))
 
+    def test_a_build_against_stand_ins_is_kept_apart_from_the_lines_build(self):
+        artifacts.put(self.store, self.jar, self.digest)
+        item = {"mod.jar": {"sha256": self.digest, "job": "build", "run": "r1"}}
+        against = {"lib": "t9+0123456789abcdef", "api": "t8"}
+        key = artifacts.built_key("t1", against)
+        self.assertEqual(key, artifacts.built_key("t1", dict(reversed(list(against.items())))))  # order does not count
+        self.assertNotEqual(key, artifacts.built_key("t1", {"lib": "t9"}))
+        self.assertEqual(artifacts.built_key("t1"), "t1")
+        self.assertEqual(artifacts.built_key("t1", {}), "t1")
+        artifacts.record(self.store, "demo", "t1", "c1", item, against)
+        self.assertIsNone(artifacts.find(self.store, "demo", "t1"))  # the line's build is not this one
+        index = artifacts.find(self.store, "demo", key)
+        self.assertEqual((index["tree"], index["against"], index["commits"]), ("t1", {"api": "t8", "lib": against["lib"]},
+                                                                               ["c1"]))
+        self.assertEqual(artifacts.key_of(index), key)
+        # Exported and imported under the same key, beside a build of the same tree against the lines.
+        artifacts.record(self.store, "demo", "t1", "c1", item)
+        target, other = self.base / "export", self.base / "other"
+        self.assertEqual(artifacts.export(self.store, target, "demo")["entries"], 2)
+        artifacts.import_from(other, target)
+        self.assertEqual(artifacts.find(other, "demo", key)["against"], index["against"])
+        self.assertNotIn("against", artifacts.find(other, "demo", "t1"))
+
     def test_a_file_changed_outside_workbench_is_refused(self):
         kept = artifacts.put(self.store, self.jar, self.digest)
         kept.write_bytes(b"tampered")

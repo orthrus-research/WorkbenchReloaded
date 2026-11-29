@@ -2,6 +2,13 @@
 
 ## 0.1.0 (unreleased)
 
+- A Work's stand-ins are built against one another: `wb play` checks each stand-in after those it uses (`[uses]` at
+  its commit) and against them, and `ci.run` with `stand_ins` now keeps what it builds in the Store under the tree
+  and the stand-ins' keys (`artifacts.built_key`), never under the tree alone, so `lab.resolve` (whose
+  `stand_ins` also take `{commit, key, against}`) finds that build and nothing reads it for the line. Such a run
+  still records no pass, and runs every job, an earlier summary being of other bytes. Before, a member that used a
+  sibling member's new interface could not stand in: its check ran against the sibling's line and failed.
+
 - `wb play` takes stand-ins, as the vocabulary has said it does: played from a Work, its other members stand in for
   their lines at their HEADs, and `--with <project>=<ref|folder>` stands one in. Each stand-in's checks pass first; a
   member with uncommitted changes is refused. `lab.resolve` takes `stand_ins` ({project: commit}) and reads those

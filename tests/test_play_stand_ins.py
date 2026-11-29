@@ -80,6 +80,24 @@ class StandIns(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"lib stands in from .* uncommitted changes"):
             self.found(self.work / "game")
 
+    def test_stand_ins_are_checked_after_those_they_build_against(self):
+        order = play.chain(["quadrature", "cubature", "orthlib"],
+                           {"quadrature": {"cubature", "orthlib", "gson"}, "orthlib": {"cubature"}, "cubature": set()})
+        self.assertEqual(order, [("cubature", []), ("orthlib", ["cubature"]), ("quadrature", ["cubature", "orthlib"])])
+        self.assertEqual(play.chain(["lib"], {"lib": {"lib", "game"}}), [("lib", [])])
+        with self.assertRaisesRegex(ValueError, r"the stand-ins a, b build against one another in a cycle"):
+            play.chain(["a", "b"], {"a": {"b"}, "b": {"a"}})
+
+    def test_what_a_stand_in_uses_is_read_from_its_manifest_at_its_commit(self):
+        lib = self.work / "lib"
+        (lib / "project.toml").write_text('schema = 1\n\n[uses]\ngame = "compile"\ngson = "compile"\n',
+                                          encoding="utf-8")
+        git(lib, "add", "-A")
+        git(lib, "commit", "-q", "-m", "manifest")
+        with mock_workspace(self.values, self.root):
+            self.assertEqual(play.uses_of(self.workspace, "lib", git(lib, "rev-parse", "HEAD")), {"game", "gson"})
+            self.assertEqual(play.uses_of(self.workspace, "lib", git(lib, "rev-parse", "HEAD~1")), set())
+
     def test_outside_a_work_none_and_with_names_one(self):
         self.assertEqual(self.found(self.repos["game"]), {})
         found = self.found(self.repos["game"], ["lib=origin/main"])

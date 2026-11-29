@@ -862,22 +862,30 @@ def stand_in(set_doc: dict, stand_ins: dict, *, product: str, store: Path, extra
     """(set document, record) for a launch some of whose projects stand in for their lines: each named project's line
     is replaced by its commit, with every artifact its project.toml declares taken from the Store's index of that
     commit's tree, and its holds left out, so that members, bases and member extras all read the stand-in. The record
-    gives each stand-in's commit, tree and the line's commit it replaced. A tree CI has not built is a MissingBuild."""
+    gives each stand-in's commit, tree and the line's commit it replaced. A stand-in given as {commit, key, against}
+    was built against other stand-ins: its artifacts are those the Store keeps under that key, and the record names
+    what it was built against. A tree CI has not built is a MissingBuild."""
     from wb_core import artifacts
     doc = json.loads(json.dumps(set_doc))
     lines, holds = doc.setdefault("projects", {}), doc.setdefault("holds", {})
     record = {}
-    for name, commit in sorted(stand_ins.items()):
+    for name, given in sorted(stand_ins.items()):
         where = f"stand-in {name}"
+        commit, key, against = given, None, None
+        if isinstance(given, dict):
+            commit, key, against = given.get("commit"), given.get("key"), given.get("against") or None
         if name == product:
             raise LaunchError(f"{where}: it is the launch's own project, which is read at the worktree's HEAD")
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise LaunchError(f"{where}: give a full commit id, not {commit!r}")
         tree = _tree_of(objects, name, commit, where)
-        index = artifacts.find(store, name, tree)
+        if key is not None and key != artifacts.built_key(tree, against):
+            raise LaunchError(f"{where}: key {key} is not that of tree {tree[:12]} built against {against}")
+        index = artifacts.find(store, name, key or tree)
         if index is None:
-            raise MissingBuild(f"{where}: CI has not built {name} tree {tree[:12]} (commit {commit[:12]}): run wb check "
-                               f"in {name} at {commit[:12]}, then resolve again", name, commit)
+            built = f" against {', '.join(sorted(against))}" if against else ""
+            raise MissingBuild(f"{where}: CI has not built {name} tree {tree[:12]}{built} (commit {commit[:12]}): run wb "
+                               f"check in {name} at {commit[:12]}, then resolve again", name, commit)
         found = {}
         for part, declared in (((extras(name, commit) if extras is not None else None) or {}).get("artifacts")
                                or {}).items():
@@ -897,7 +905,7 @@ def stand_in(set_doc: dict, stand_ins: dict, *, product: str, store: Path, extra
         lines[name] = {**(lines.get(name) or {}), "commit": commit, "artifacts": found}
         for key in [k for k in holds if k.startswith(f"{name}:") or k.startswith(f"{name}@")]:
             del holds[key]
-        record[name] = {"commit": commit, "tree": tree, "replaces": replaced}
+        record[name] = {"commit": commit, "tree": tree, "replaces": replaced, **({"against": against} if against else {})}
     return doc, record
 
 

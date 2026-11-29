@@ -277,8 +277,11 @@ exact bytes; `--tour`, `--measure`, `--driver`, `--debug`, `--fresh-world`, `--p
 for their lines at their HEADs, and `--with <project>=<ref|folder>` stands one in from anywhere: each stand-in's
 checks run first (a recorded pass stands) and one that does not pass is refused, as is a member with uncommitted
 changes; its members (and holds) then come from the Store by the tree CI built, and the launch file's `stand_ins` and
-session.json's `launch.stand_ins` give each one's commit, tree and the line it replaced. Outside a Work and without
-`--with`, every line is the set's.
+session.json's `launch.stand_ins` give each one's commit, tree and the line it replaced. A stand-in that uses another
+(`[uses]` in its project.toml at its commit) is built against it: the one it uses is checked first, and the build
+against it is kept in the Store under the tree and the other's key, where the launch reads it and the line's build
+of the same tree is never answered by it; `launch.stand_ins` names what each was built `against`. Outside a Work
+and without `--with`, every line is the set's.
 
 ## Money
 
