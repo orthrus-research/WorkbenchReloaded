@@ -794,8 +794,10 @@ class RealSandbox(unittest.TestCase):
         config_dir = root / "machine-config"
         config_dir.mkdir()
         from wb_core.module import Context
+        # a job id of its own: two check runs on this machine at once must not share the run's network and volumes
+        job = f"real-{os.urandom(4).hex()}"
         with mock.patch.dict(os.environ, {"WB_CONFIG": str(config_dir)}):
-            ctx = Context({"job": "real1", "command": "ci.sandbox-run", "module": "ci", "machine": "host",
+            ctx = Context({"job": job, "command": "ci.sandbox-run", "module": "ci", "machine": "host",
                            "lab": {"home": str(root / "lab"), "trusted": [], "env": {}},
                            "work": str(root / "work"), "out": str(root / "out"),
                            "module_config": {"projects": {"probe": {"repo": str(remote), "jdk": ""}},
@@ -812,7 +814,7 @@ class RealSandbox(unittest.TestCase):
         self.assertIn("localhost:443", result["refused_hosts"])
         leftovers = REAL_RUN([*sandbox._docker_command(), "ps", "-a", "--filter", "name=wb-sandbox-", "--format", "{{.Names}}"],
                              capture_output=True, text=True).stdout.split()
-        self.assertFalse([n for n in leftovers if "real1" in n], leftovers)
+        self.assertFalse([n for n in leftovers if sandbox.dns_label(job) in n], leftovers)
 
 
 if __name__ == "__main__":
