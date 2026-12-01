@@ -1,0 +1,32 @@
+[module]
+name = "github"
+version = "0.1.0"
+summary = "A runner for the gate (gate/): lease a pull request's run from it, check the commit in the sandbox (ci.sandbox-run) by the judged branch's checks, and send the verdict signed with this machine's own key, from which the gate posts wb/gate."
+
+[config]
+gate = { type = "string", default = "", summary = "the gate's URL (https)" }
+runner = { type = "string", default = "", summary = "this runner's id in the gate's runners table" }
+key = { type = "string", default = "", summary = "this machine's runner key (PKCS#1 PEM) as the host names it, outside every folder the container mounts; github.runner-key makes it" }
+
+[requires]
+module = ["ci"]
+
+[[command]]
+name = "runner"
+summary = "One round of this runner: lease a run from the gate, run it in the sandbox here, and send the verdict signed with this machine's key; the lease is renewed while it runs, and a run the gate superseded is stopped. Meant for a [schedules] entry."
+handler = "wb_github.commands:runner_round"
+runs_on = ["host"]
+resources = { cpu = 1, mem_gb = 1, locks = ["github-runner"] }
+timeout = "3h"
+result.leased = { type = "string", optional = true }
+result.conclusion = { type = "string", optional = true }
+
+[[command]]
+name = "runner-key"
+summary = "Make this machine's runner key pair, once: the private key at [modules.github] key, the public key in the result, for the gate's runners table."
+handler = "wb_github.commands:runner_key"
+runs_on = ["host"]
+schedulable = false
+params.bits = { type = "int", default = 3072, min = 2048, max = 8192 }
+result.key = { type = "string" }
+result.public_key = { type = "string" }

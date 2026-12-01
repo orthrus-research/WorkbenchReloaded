@@ -81,6 +81,15 @@ Score captured frames: pass or fail against references, capture noise, wrong-vie
 | `frames.check` | container | Name the frames of a run that another capture of the same instance shows were taken facing elsewhere. |
 | `frames.quality` | container | Score frames meant to differ from a reference: PSNR, SSIM, edge detail. |
 
+### `github`
+
+A runner for the gate (gate/): lease a pull request's run from it, check the commit in the sandbox (ci.sandbox-run) by the judged branch's checks, and send the verdict signed with this machine's own key, from which the gate posts wb/gate. (modules/github/wb_github/module.toml)
+
+| Command | Runs on | Summary |
+|---|---|---|
+| `github.runner` | host | One round of this runner: lease a run from the gate, run it in the sandbox here, and send the verdict signed with this machine's key; the lease is renewed while it runs, and a run the gate superseded is stopped. Meant for a [schedules] entry. |
+| `github.runner-key` | host | Make this machine's runner key pair, once: the private key at [modules.github] key, the public key in the result, for the gate's runners table. |
+
 ### `jar`
 
 Static analysis of compiled mods: class files, references and what each JAR patches. (modules/jar/wb_jar/module.toml)

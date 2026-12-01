@@ -2,6 +2,12 @@
 
 ## 0.1.0 (unreleased)
 
+- The `github` module is a runner for the gate. `github.runner`, meant for a `[schedules]` entry, leases a run, runs
+  `ci.sandbox-run` on it as a child job with ci's own configuration, and sends the verdict signed with this machine's
+  key, but only when the result names the leased commit and base; a run the gate superseded is cancelled.
+  `github.runner-key` makes the key pair once, the private key outside every folder the container mounts (a key
+  inside one is refused), the public key for the gate's runners table. The key is RSA, made and used with the
+  standard library: RS256, blinded and checked before use, matching OpenSSL byte for byte.
 - `ci.sandbox-run` checks a commit Workbench does not trust, such as a pull request from a fork, by a base commit's
   checks: the base's jobs file judges it (the commit's own is never read), in a throwaway container that mounts only
   the clone, the base's jobs file, the release (read-only), an output and a home folder, runs as nobody with no

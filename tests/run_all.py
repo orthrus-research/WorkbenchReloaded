@@ -36,6 +36,8 @@ SUITES = [
     ["tests/test_plan.py"],
     ["tests/test_host.py"],
     ["modules/vast/tests/test_vast.py"],
+    ["modules/github/tests/test_app.py"],
+    ["modules/github/tests/test_runner.py"],
     ["modules/ledger/tests/test_ledger.py"],
     ["modules/frames/tests/test_qframes.py"],
     ["modules/world/tests/test_world.py"],
