@@ -47,6 +47,27 @@ What a publish does, in order:
 4. It reads every path back from `public_url`, past any cache, and records in the receipt whether each file served
    is the file published. A path served with other bytes is a finding.
 
+## store
+
+A channel of `kind = "store"` copies files into the same kind of bucket by SHA-256: each file goes to
+`<project>/files/<sha256>/<name>` (`project` is the key prefix, such as `store`), the layout the Set's build logic
+reads a file from when a build has no Store. There are no checksum files and no metadata, since the path names the
+bytes, and the publication rules do not apply: it copies exactly the bytes it is given, development JARs included.
+`version` only labels the receipt. With `set=<project>@<revision>` it copies the Store bytes that revision names for
+the project's line. As with the mirror, every path is read first, a path holding other bytes stops the publish before
+anything is written, each write is conditional (`If-None-Match: *`), and every file is read back from `public_url`.
+
+```toml
+[modules.release.channels.store]
+kind = "store"
+base_url = "<the account's S3 API endpoint>"
+bucket = "orthrus-maven"
+public_url = "https://maven.orthrus.cc"
+project = "store"
+key_id_secret = "release_mirror_key_id"
+secret = "release_mirror_secret"
+```
+
 ## Config
 
 Placeholders are in angle brackets. Secrets are files named in `[secrets.<name>]`; a channel names a secret, never

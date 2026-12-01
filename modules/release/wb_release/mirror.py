@@ -269,6 +269,13 @@ class Mirror(_Client):
         receipt.release = {"coordinates": f"{self.channel.project}:{version}", "bucket": self.bucket,
                            "url": f"{self.public}/{self.root}/{version}", "written": [], "kept": []}
         ctx.progress("survey", msg=f"reading the {len(paths)} paths of {version} in {self.bucket}")
+        self._write_all(ctx, paths, receipt)
+        ctx.progress("metadata", 1.0, "maven-metadata.xml")
+        metadata = self._merge(version, algos, receipt)
+        self._verify(ctx, paths + metadata, receipt)
+
+    def _write_all(self, ctx, paths: list[Path_], receipt: Receipt):
+        """Every path read first, refused if it holds other bytes; then each missing path written, once."""
         plan_of = {}
         for path in paths:
             ctx.check_cancel()
@@ -289,9 +296,6 @@ class Mirror(_Client):
             if path.source is not None:
                 receipt.add(path.source, url=f"{self.public}/{path.key}")
                 receipt.files[-1]["kept"] = plan_of[path.key] == "keep"
-        ctx.progress("metadata", 1.0, "maven-metadata.xml")
-        metadata = self._merge(version, algos, receipt)
-        self._verify(ctx, paths + metadata, receipt)
 
     def _merge(self, version: str, algos: list[str], receipt: Receipt) -> list[Path_]:
         """maven-metadata.xml with the version added, written only if it was not listed."""
@@ -347,3 +351,53 @@ class Mirror(_Client):
             receipt.release["mismatched"] = mismatched
         if not served and paths:
             raise ChannelError(f"nothing published is served from {self.public}: {excerpt(mismatched[0].encode())}")
+
+
+class StoreMirror(Mirror):
+    """A copy of the Store's files in the bucket, by SHA-256 (a channel of ``kind = "store"``): each file at
+    ``<project>/files/<sha256>/<name>``, the layout the Set's build logic reads a file from when a build has no Store.
+    No checksum files and no metadata: the path names the bytes. As in the Maven mirror, every path is read first, a
+    path that holds bytes is never replaced, each write is conditional, and every file is read back from public_url."""
+
+    def __init__(self, *args):
+        _Client.__init__(self, *args)
+        settings = self.channel.settings
+        self.secret_key, self.key_id = self.token, self.status_token
+        self.bucket, self.public, self.region = settings["bucket"], settings["public_url"], settings["region"]
+        self.root = self.channel.project
+
+    def key(self, sha256: str, name: str) -> str:
+        return f"{self.root}/files/{sha256}/{name}"
+
+    def versions(self) -> list[str] | None:
+        return None
+
+    def holdings(self, version: str, settings: dict, names: list[str]) -> Holdings:
+        planned = settings.get("files") or []
+        files, conflicts, same = [], [], 0
+        for wanted in planned:
+            key = self.key(wanted["sha256"], wanted["name"])
+            held = self._held(key)
+            if held is None:
+                continue
+            files.append({"name": wanted["name"], "url": f"{self.public}/{key}", "bytes": held["bytes"],
+                          "sha256": held["sha256"]})
+            if held["sha256"] == wanted["sha256"]:
+                same += 1
+            else:
+                conflicts.append(f"{self.channel.name} already holds {key} with other bytes (sha256 "
+                                 f"{str(held['sha256'])[:12]}); nothing was uploaded")
+        if planned and not conflicts and same == len(planned):
+            conflicts.append(f"{self.channel.name} already holds every one of these files at its SHA-256; nothing to "
+                             "publish")
+        return Holdings(exists=bool(files), release={"prefix": self.root, "url": f"{self.public}/{self.root}/files"},
+                        files=files, conflicts=conflicts)
+
+    def publish(self, ctx, plan: dict, sources: list, notes: str, receipt: Receipt):
+        paths = [Path_(self.key(s.sha256, s.name), s.name, s.sha256, s.bytes, s.md5, content_type(s.name), source=s)
+                 for s in sources]
+        receipt.release = {"prefix": self.root, "bucket": self.bucket, "url": f"{self.public}/{self.root}/files",
+                           "written": [], "kept": []}
+        ctx.progress("survey", msg=f"reading the {len(paths)} files in {self.bucket}")
+        self._write_all(ctx, paths, receipt)
+        self._verify(ctx, paths, receipt)

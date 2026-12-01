@@ -169,6 +169,15 @@ def config(secrets: Path, store: Path) -> str:
         dependencies = ["org.example:*"]
         manifest = {{ Implementation-Title = "examplemod" }}
 
+        [modules.release.channels.store]
+        kind = "store"
+        base_url = "{BK.url}"
+        bucket = "orthrus-maven"
+        public_url = "{PB.url}"
+        project = "store"
+        secret = "release_r2_secret"
+        key_id_secret = "release_r2_key_id"
+
         [modules.release.channels.gh]
         kind = "github"
         base_url = "{GH.url}"
@@ -1175,6 +1184,58 @@ class Mirror(unittest.TestCase):
         self.assertEqual(refused.outcome, "environment", refused.summary)
         self.assertIn("HTTP 403", refused.summary)
         self.assertIn("nothing was uploaded", refused.summary)
+        self.assertEqual(len(BK.sent("PUT")), writes)
+
+
+class Store(unittest.TestCase):
+    """A copy of the Store's files by SHA-256: one path per file, no checksums or metadata, no publication rules."""
+
+    def files(self, label: str) -> list[Path]:
+        folder = D.data / f"store-{label}"
+        jar = mod_jar(folder, label)
+        dev = folder / f"examplemod-{label}-mcp.jar"  # a development JAR, which the publication rules refuse
+        dev.write_bytes(jar_bytes({"dev/Only.class": 52}))
+        return [jar, dev]
+
+    def test_each_file_is_written_once_at_its_hash_and_read_back(self):
+        jar, dev = self.files("1.0.0")
+        before, public = len(BK.requests), len(PB.requests)
+        quote, result = publish(self, "store", "1.0.0", [jar, dev])
+        plan = quote["plan"]
+        self.assertEqual(plan["store"], {"bucket": "orthrus-maven", "public_url": PB.url, "region": "auto",
+                                         "layout": "store/files/<sha256>/<name>"})
+        self.assertIsNone(plan["rules"])
+        puts = [r for r in BK.requests[before:] if r.method == "PUT"]
+        self.assertEqual([r.path for r in puts], [f"/orthrus-maven/store/files/{digest(p)}/{p.name}" for p in (jar, dev)])
+        self.assertTrue(all(r.headers.get("if-none-match") == "*" for r in puts), "a path is written once")
+        for path in (jar, dev):
+            held = BK.objects[f"store/files/{digest(path)}/{path.name}"]
+            self.assertEqual((held["body"], held["meta"]["sha256"]), (path.read_bytes(), digest(path)))
+        self.assertEqual(len(PB.requests[public:]), 2, "every file read back from the public base URL")
+        receipt = result["data"]["receipt"]
+        self.assertEqual([(f["name"], f["verified"], f["kept"]) for f in receipt["files"]],
+                         [(jar.name, True, False), (dev.name, True, False)])
+
+        held = status("store", "1.0.0", [jar, dev])
+        self.assertEqual(held.outcome, "ok", held.summary)
+        self.assertEqual([f["local"]["same"] for f in held.data.files], [True, True])
+        writes = len(BK.sent("PUT"))
+        again = submit("store", "1.0.0", [jar, dev])
+        again.approve(quoted(self, again).quote["id"])
+        refused = again.result(timeout=120)
+        self.assertEqual(refused.outcome, "finding", refused.summary)
+        self.assertIn("nothing to publish", refused.summary)
+        self.assertEqual(len(BK.sent("PUT")), writes)
+
+    def test_other_bytes_at_a_files_path_are_refused(self):
+        jar, dev = self.files("2.0.0")
+        BK.put(f"store/files/{digest(jar)}/{jar.name}", b"not these bytes")
+        writes = len(BK.sent("PUT"))
+        job = submit("store", "2.0.0", [jar, dev])
+        job.approve(quoted(self, job).quote["id"])
+        refused = job.result(timeout=120)
+        self.assertEqual(refused.outcome, "finding", refused.summary)
+        self.assertIn("with other bytes", refused.summary)
         self.assertEqual(len(BK.sent("PUT")), writes)
 
 

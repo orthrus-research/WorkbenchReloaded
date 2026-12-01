@@ -226,19 +226,24 @@ def _plan(ctx: Context, chan: channels.Channel, version: str, sources: list[Sour
         problems = channels.maven_names(chan, version, sources)
         if problems:
             raise ParamError("; ".join(problems))
-    applied = rulebook.load(ctx.config, chan.rules, given=False)
-    report = rulebook.inspect([s.item() for s in sources], applied, version)
-    if report.violations:
-        shown = "; ".join(report.violations[:4])
-        more = f"; and {len(report.violations) - 4} more" if len(report.violations) > 4 else ""
-        raise ParamError(f"{len(report.violations)} publication rule violation(s), so nothing was quoted "
-                         f"(release.check channel={chan.name} lists them): {shown}{more}")
+    if chan.kind == "store":  # a copy of exactly the bytes given, by SHA-256: no publication rules apply
+        roles, primary, rules = {s.name: "file" for s in sources}, None, None
+    else:
+        applied = rulebook.load(ctx.config, chan.rules, given=False)
+        report = rulebook.inspect([s.item() for s in sources], applied, version)
+        if report.violations:
+            shown = "; ".join(report.violations[:4])
+            more = f"; and {len(report.violations) - 4} more" if len(report.violations) > 4 else ""
+            raise ParamError(f"{len(report.violations)} publication rule violation(s), so nothing was quoted "
+                             f"(release.check channel={chan.name} lists them): {shown}{more}")
+        roles, primary = report.roles, report.primary
+        rules = {"name": applied.name, "sha256": applied.digest(), "java": applied.java}
     plan = {"channel": chan.name, "kind": chan.kind, "endpoint": chan.base_url, "project": chan.project,
             "version": version, **settings,
             "files": [{"name": s.name, "path": s.host_path, "sha256": s.sha256, "bytes": s.bytes,
-                       "role": report.roles[s.name], "primary": s.name == report.primary} for s in sources],
+                       "role": roles[s.name], "primary": s.name == primary} for s in sources],
             "notes": note.plan() if note else None,
-            "rules": {"name": applied.name, "sha256": applied.digest(), "java": applied.java},
+            "rules": rules,
             "precheck": channels.precheck(chan)}
     if origin is not None:
         plan["set"] = origin
@@ -258,6 +263,9 @@ def _plan(ctx: Context, chan: channels.Channel, version: str, sources: list[Sour
     elif chan.kind == "mirror":
         plan["mirror"] = {"bucket": chan.settings["bucket"], "public_url": chan.settings["public_url"],
                           "group": chan.settings["group"], "region": chan.settings["region"]}
+    elif chan.kind == "store":
+        plan["store"] = {"bucket": chan.settings["bucket"], "public_url": chan.settings["public_url"],
+                         "region": chan.settings["region"], "layout": f"{chan.project}/files/<sha256>/<name>"}
     return json.loads(json.dumps(plan))  # the plan as it reads back from the approval
 
 
@@ -295,6 +303,8 @@ def _quote(plan: dict) -> dict:
                   + (", with a placeholder javadoc JAR" if central["javadoc"] == "placeholder" else ""))
     if plan.get("mirror"):
         where += f", read back from {plan['mirror']['public_url']}"
+    if plan.get("store"):
+        where += f", each at {plan['store']['public_url']}/{plan['store']['layout']} and read back"
     question = (f"Publish version {plan['version']} to {where} as {how}, "
                 f"{'with notes ' + notes['sha256'][:12] if notes else 'without notes'}: {listing}?")
     return {"summary": f"publish {plan['version']} to {plan['kind']} channel {plan['channel']}: {len(files)} file(s), "
@@ -349,6 +359,8 @@ def status(ctx: Context, channel: str, version: str, files: list | None = None, 
         problems = channels.maven_names(chan, version, sources, need_pom=False)
         if problems:
             raise ParamError("; ".join(problems))
+    if chan.kind == "store":  # a store copy finds a file by its SHA-256, so it is asked about the files given
+        settings = {**settings, "files": [{"name": s.name, "sha256": s.sha256} for s in sources]}
     token = _optional_secret(ctx, chan.secret)
     second = channels.SECOND_SECRET.get(chan.kind)
     status_token = _optional_secret(ctx, chan.settings.get(second) if second else None)

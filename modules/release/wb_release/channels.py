@@ -1,6 +1,6 @@
 """Publishing channels: ``[modules.release.channels.<name>]``, one per destination, each with one secret::
 
-    kind = "modrinth"                    # github, modrinth, curseforge, maven, central or mirror
+    kind = "modrinth"                    # github, modrinth, curseforge, maven, central, mirror or store
     base_url = "https://api.modrinth.com"   # the service's API; no default, so a channel always names where it goes
     project = "AbCdEf12"                 # github owner/repo; modrinth project id; curseforge project id (a number);
                                          # maven, central and mirror group:artifact
@@ -38,6 +38,12 @@ the account's S3 API endpoint (for R2 it names the account id); ``bucket``; ``pu
 URL, which every upload is read back from; ``group``, the only group the channel publishes (and its subgroups);
 ``key_id_secret``, the secret holding the access key id (``secret`` holds the secret access key); ``region``
 (default auto); ``checksums`` (default all four). maven-metadata.xml is always merged with what the bucket holds.
+
+store (a copy of the Store's files in such a bucket, by SHA-256, wb_release/mirror.py): ``project`` is the key prefix
+(such as store), and each file goes to ``<project>/files/<sha256>/<name>``, the layout the Set's build logic reads a
+file from when a build has no Store. ``base_url``, ``bucket``, ``public_url``, ``key_id_secret`` and ``region`` are
+the mirror's. The publication rules do not apply: it copies exactly the bytes it is given (a set's, with set=), and the
+version only labels the receipt.
 """
 
 from __future__ import annotations
@@ -58,11 +64,12 @@ from wb_core.module import EnvironmentProblem, ParamError
 from . import rules as rulebook
 from .transport import ChannelError, Form, Http, basic, checked_url, excerpt
 
-KINDS = ("github", "modrinth", "curseforge", "maven", "central", "mirror")
+KINDS = ("github", "modrinth", "curseforge", "maven", "central", "mirror", "store")
 MAVEN_LAYOUT = ("maven", "central", "mirror")  # the kinds that publish one group:artifact:version folder
 RELEASE_TYPES = ("release", "beta", "alpha")
 VISIBILITY = {"github": ("public", "draft"), "modrinth": ("public", "unlisted", "draft"),
-              "curseforge": ("public",), "maven": ("public",), "central": ("public",), "mirror": ("public",)}
+              "curseforge": ("public",), "maven": ("public",), "central": ("public",), "mirror": ("public",),
+              "store": ("public",)}
 SETTINGS = {  # the publish parameters a kind takes; a channel's defaults may set the same
     "github": ("release_type", "visibility", "name", "tag", "commit"),
     "modrinth": ("release_type", "visibility", "name", "game_versions", "loaders", "dependencies"),
@@ -70,6 +77,7 @@ SETTINGS = {  # the publish parameters a kind takes; a channel's defaults may se
     "maven": (),
     "central": (),
     "mirror": (),
+    "store": (),
 }
 SETTING_FIELDS = {
     "release_type": {"type": "enum", "values": list(RELEASE_TYPES), "optional": True},
@@ -102,6 +110,7 @@ PROJECT = {
     "maven": COORDINATES,
     "central": COORDINATES,
     "mirror": COORDINATES,
+    "store": (re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}(?:/[a-z0-9][a-z0-9_-]{0,63})*$"), "a key prefix such as store"),
 }
 _TEXT = {"type": "string"}
 _MAYBE = {"type": "string", "optional": True}
@@ -142,8 +151,10 @@ KIND_FIELDS = {
                "region": {"type": "string", "default": "auto", "pattern": r"^[a-z0-9-]{1,32}$"},
                "checksums": {"type": "list", "items": {"type": "enum", "values": list(CHECKSUMS)},
                              "default": list(CHECKSUMS)}},
+    "store": {"bucket": _TEXT, "public_url": _TEXT, "key_id_secret": _TEXT,
+              "region": {"type": "string", "default": "auto", "pattern": r"^[a-z0-9-]{1,32}$"}},
 }
-SECOND_SECRET = {"curseforge": "status_secret", "mirror": "key_id_secret"}  # a kind's other secret, by its setting
+SECOND_SECRET = {"curseforge": "status_secret", "mirror": "key_id_secret", "store": "key_id_secret"}  # a kind's other secret, by its setting
 REF = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+/-]{0,99}$")       # a tag or commit
 PROJECT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")  # a project a relation names
 
@@ -203,6 +214,8 @@ def load(config: dict, name: str) -> Channel:
         _central_settings(values, where)
     elif kind == "mirror":
         _mirror_settings(values, where)
+    elif kind == "store" and not BUCKET.match(values["bucket"]):
+        raise EnvironmentProblem(f"{where}.bucket = {values['bucket']!r} is not a bucket name")
     if values.get("page_url") and not values["page_url"].startswith(("https://", "http://")):
         raise EnvironmentProblem(f"{where}.page_url must be an http(s) URL template")
     defaults = values["defaults"]
@@ -316,6 +329,8 @@ def precheck(channel: Channel) -> str:
         return "whether Central has published this version"
     if channel.kind == "mirror":
         return "every path of this version in the bucket: the same bytes are kept, other bytes refused"
+    if channel.kind == "store":
+        return "every file at its SHA-256 in the bucket: one already there is kept, other bytes refused"
     return ("files of the same name, on the Core API" if channel.settings.get("status_url")
             else "none: the upload API lists no files (set status_url and status_secret)")
 
@@ -438,9 +453,9 @@ def _now() -> str:
 def client(channel: Channel, http: Http, token: str | None, status_token: str | None = None):
     """The kind's client; ``status_token`` is the kind's other secret (SECOND_SECRET), when it has one."""
     from .central import Central
-    from .mirror import Mirror
+    from .mirror import Mirror, StoreMirror
     kinds = {"github": GitHub, "modrinth": Modrinth, "curseforge": CurseForge, "maven": Maven, "central": Central,
-             "mirror": Mirror}
+             "mirror": Mirror, "store": StoreMirror}
     return kinds[channel.kind](channel, http, token, status_token)
 
 
