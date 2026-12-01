@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
+from wb_core import steps as step_users
 from wb_core import types
 from wb_core.module import Cancelled, Context, EnvironmentProblem, ParamError, sha256_file
 
@@ -262,17 +263,19 @@ def _entries(root: Path) -> tuple[list[str], list[str]]:
 
 
 def _place(source: Path, target: Path, move: bool):
+    """Keeps a file or folder the server left. Links are kept as links, never followed: the server's code could have
+    left one to a file only Workbench may read, whose content must not land in the job's outputs."""
     if target.is_dir() and not target.is_symlink():
         remove_tree(target)
-    elif target.exists():
+    elif target.exists() or target.is_symlink():
         target.unlink()
     target.parent.mkdir(parents=True, exist_ok=True)
     if move:
         shutil.move(str(source), str(target))
-    elif source.is_dir():
-        shutil.copytree(source, target)
+    elif source.is_dir() and not source.is_symlink():
+        shutil.copytree(source, target, symlinks=True)
     else:
-        shutil.copy2(source, target)
+        shutil.copy2(source, target, follow_symlinks=False)
 
 
 def _escape(text: str, key: bool) -> str:
@@ -364,7 +367,10 @@ def _no_interrupt():
 class Session:
     def __init__(self, ctx: Context, options: Options):
         self.ctx, self.o = ctx, options
-        self.copy = ctx.work / "server"
+        # In Workbench's container the server and its mods are a project's code: they run as the step user, in a copy
+        # in the steps' area (wb_core.steps). Elsewhere (no step user) as before, in the job's work folder.
+        self.step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+        self.copy = (step_users.work_folder(ctx.job, "lab", self.step) / "server") if self.step else ctx.work / "server"
         self.copied: dict[str, dict] = {}      # the server's files, as copied
         self.before: dict[str, dict] = {}      # the copy as launched: server files, added files and mods
         self.added: dict[str, dict] = {}
@@ -495,13 +501,23 @@ class Session:
         return found[0]
 
     def _launch(self):
-        env = dict(os.environ)
+        argv = self.argv
+        if self.step is None:
+            env = dict(os.environ)
+        else:
+            # The step user's whole environment (none of Workbench's variables), a home of its own beside the copy,
+            # and the copy given to the step group to write in.
+            home = step_users.shared_folder(self.copy.parent / "home", self.step)
+            step_users.shared_folder(home / "tmp", self.step)
+            step_users.open_to_steps(self.copy, self.step)
+            env = step_users.environment(home)
+            argv = step_users.command(self.argv, self.step)
         if self.java_home is not None:
             env["JAVA_HOME"] = str(self.java_home)
             env["PATH"] = str(self.java_home / "bin") + os.pathsep + env.get("PATH", "")
         self.ctx.progress("ready", msg="launching " + " ".join([Path(self.argv[0]).name, *self.argv[1:4]]))
         self.launched = datetime.now(UTC)
-        process = processes.start(self.argv, cwd=self.copy, env=env, stdin=True, owned=True)
+        process = processes.start(argv, cwd=self.copy, env=env, stdin=True, owned=True)
         try:
             self.console = processes.Console(process, self.ctx.out / "console.log")
         except BaseException:
@@ -716,7 +732,13 @@ class Session:
 
     def _remove_copy(self):
         try:
-            remove_tree(self.copy)
+            if self.step is not None:
+                # the copy, its home and the job's folder in the steps' area; what the server made only it may
+                # remove, the step user removes
+                step_users.remove(self.copy.parent.parent, self.step,
+                                  run=lambda a: self.ctx.run(a, timeout=600, log_output=False))
+            else:
+                remove_tree(self.copy)
         except OSError as error:
             self.ctx.log.warning(f"the copy at {self.copy} could not be removed: {error}")
 
@@ -755,6 +777,8 @@ class Session:
             inside = relative.startswith("crash-reports/")
             if not (inside or ("/" not in relative and _matches(relative, "hs_err_pid*.log"))):
                 continue
+            if (self.copy / relative).is_symlink():
+                continue  # a crash report is never a link; one the server's code left is not read through
             if self.before.get(relative, {}).get("sha256") == sha256_file(self.copy / relative):
                 continue  # it came with the server folder
             _place(self.copy / relative, self.ctx.out / (relative if inside else f"crash-reports/{relative}"), False)

@@ -82,4 +82,52 @@ time.sleep(0.5)
 left = subprocess.run(["pgrep", "-u", str(uid), "sleep"], capture_output=True, text=True).stdout.split()
 # a killed process not yet reaped is a zombie: it no longer runs
 report["sleeps_left"] = [pid for pid in left if status_of(pid) != "Z"]
+
+# Workbench's own git on a tree reads no global config from the steps' home: a step plants one that would run a
+# command (core.fsmonitor), then the engine reads the tree with the environment it gives its own git
+from types import SimpleNamespace  # noqa: E402
+
+marker = Path("/tmp/fsmonitor-ran")
+planted = actions.run_step(["sh", "-c", f"printf '[core]\\n\\tfsmonitor = touch {marker}\\n' > \"$HOME/.gitconfig\""],
+                           Path("/tmp/probe-plant.log"), tree, env, base={}, stop=threading.Event(), user=(uid, gid))[0]
+guarded = SimpleNamespace(step_user=(uid, gid), env={"HOME": str(home), "PATH": os.environ["PATH"]})
+marker.unlink(missing_ok=True)
+actions.working_tree(tree, None, actions.own_git_environment(guarded))
+report["fsmonitor_planted"] = planted == 0
+report["fsmonitor_ran_guarded"] = marker.exists()
+marker.unlink(missing_ok=True)
+actions.working_tree(tree, None, guarded.env)  # the control: without the guard the planted config runs
+report["fsmonitor_ran_unguarded"] = marker.exists()
+report["fsmonitor_ran_as"] = marker.stat().st_uid if marker.exists() else None
+
+# A project's Python environment is built by the step user and then Workbench's: the step user runs it, never changes it
+from wb_core import environments  # noqa: E402
+
+
+class Ctx:
+    machine = "container"
+
+    def progress(self, *args, **kwargs):
+        pass
+
+    def run(self, args, timeout=None, inherit=True, env=None, **kwargs):
+        done = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout,
+                              env=env if not inherit else {**os.environ, **(env or {})})
+        return subprocess.CompletedProcess(args, done.returncode, done.stdout + done.stderr, "")
+
+
+requirements = tree / "requirements.txt"
+requirements.write_text("# nothing to install: no network needed\n")
+cache = Path("/var/lib/wb/cache/python")
+cache.mkdir(parents=True, exist_ok=True)
+python = Path(environments.python_from(Ctx(), [requirements], cache, "the probe"))
+folder = python.parent.parent
+report["env_owner"] = folder.stat().st_uid
+report["env_python_owner"] = (folder / "pyvenv.cfg").stat().st_uid
+report["env_runs_as_step"] = actions.run_step([str(python), "-c", "print('ok')"], Path("/tmp/probe-env.log"), tree, env,
+                                              base={}, stop=threading.Event(), user=(uid, gid))[0] == 0
+report["env_writable_by_step"] = actions.run_step(
+    ["sh", "-c", f"touch {folder}/pyvenv.cfg 2>/dev/null || touch {folder}/bin/planted"], Path("/tmp/probe-envw.log"),
+    tree, env, base={}, stop=threading.Event(), user=(uid, gid))[0] == 0
+report["env_ready"] = (folder / "ready").exists()
 print(json.dumps(report))

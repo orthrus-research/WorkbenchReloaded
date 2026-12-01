@@ -188,8 +188,15 @@ def record(args: argparse.Namespace, root: Path, out: Output) -> int:
     started_ns = time.time_ns()
     with log_path.open("xb") as log:
         try:
+            # A caller that runs a project's code as a user of their own (ORTHRUS_STEP_USER) runs the build as that
+            # user, with none of the caller's own variables, as the actions engine runs its steps.
+            from .actions import step_environment, step_prefix, step_user_from_env
+
+            user = step_user_from_env()
             completed = subprocess.run(
-                command, cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+                [*step_prefix(user), *command], cwd=root, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT,
+                **({"env": step_environment(), "umask": 0o002} if user is not None else {}),
             )
             receipt["exitCode"] = completed.returncode
         except OSError as error:

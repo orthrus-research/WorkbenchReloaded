@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from wb_core import steps as step_users
 from wb_core.module import Cancelled, Context, EnvironmentProblem, ParamError
 
 EXE = ".exe" if os.name == "nt" else ""
@@ -45,12 +46,23 @@ class Run:
 
 
 def run(ctx: Context, args: list, *, timeout: float, cwd=None, env: dict | None = None,
-        log: Path | None = None) -> Run:
+        log: Path | None = None, as_step: bool = False) -> Run:
+    """Runs a JDK tool or a probe to the end or ``timeout``. ``as_step``: the run is a project's code (a probe's JVM,
+    with the artifact on its class path), which in Workbench's container runs as the step user with none of
+    Workbench's variables, its working folder made one the step user may write in (wb_core.steps)."""
     args = [str(a) for a in args]
     ctx.log.debug("$ " + " ".join(args))
+    step = step_users.user() if as_step and getattr(ctx, "machine", "container") != "host" else None
+    if step is not None:
+        home = step_users.shared_folder(Path(cwd or ctx.work / "probe-home"), step)
+        step_users.shared_folder(home / "tmp", step)
+        environment = step_users.environment(home, env)
+        args = step_users.command(args, step)
+    else:
+        environment = dict(os.environ, **(env or {}))
     started = time.monotonic()
     try:
-        process = subprocess.Popen(args, cwd=cwd, env=dict(os.environ, **(env or {})), stdout=subprocess.PIPE,
+        process = subprocess.Popen(args, cwd=cwd, env=environment, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                    encoding="utf-8", errors="replace")
     except OSError as error:
@@ -153,7 +165,9 @@ def javac(ctx: Context, home: Path, release: int, files: list[Path], classpath: 
     if (major(home) or 9) < 9:
         raise EnvironmentProblem(f"javac --release needs JDK 9 or later; {home} is JDK {major(home)}")
     out.mkdir(parents=True, exist_ok=True)
-    lines = ["-encoding", "UTF-8", "-Xlint:-options", "--release", str(release), "-d", _quote(out)]
+    # -proc:none: javac would otherwise run the annotation processors any JAR on the class path declares (the
+    # artifact's own among them), as this process; a probe compiles to check an API and needs none.
+    lines = ["-encoding", "UTF-8", "-Xlint:-options", "-proc:none", "--release", str(release), "-d", _quote(out)]
     if classpath:
         lines += ["-cp", _quote(os.pathsep.join(Path(p).as_posix() for p in classpath))]
     lines += [_quote(f) for f in files]

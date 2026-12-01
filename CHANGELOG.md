@@ -16,6 +16,20 @@
     home is the step group's, but for `gradle.properties` and `init.d`, which Gradle runs and only Workbench writes.
   - An artifact a step made is copied only from inside the run's checkouts and never through a link, so a link a
     step leaves to a file only Workbench can read is refused.
+  - The engine's own git on a run's trees reads no global configuration and no XDG files when steps run as their own
+    user: their home is theirs to write, and a config planted there (`core.fsmonitor`) would have run a command as
+    Workbench.
+  - A project's Python environment (`{python}`, from its requirements files) is built by the step user, since pip
+    runs the build code of the packages it installs, then taken over: copied as Workbench's own at the same path,
+    with nothing in it writable by anyone else. A cached environment is never the step user's to change.
+  - The other commands that start a project's code start it as the step user, with none of Workbench's variables
+    (it had them all, `WB_TOKEN` among them): `ci.actions`' steps and `build.receipt`'s build (the tools are told the
+    step user by `ORTHRUS_STEP_USER`, and their own git keeps Workbench's home), `lab.server`'s server (in a copy in
+    the steps' area), `runs.at-commit`'s steps, `probe`'s JVMs and `world`'s sampler (its digests read back without
+    following a link). `lab.server` keeps what the server left without following a link, and `probe` compiles with
+    `-proc:none`, so no JAR on the class path runs an annotation processor as Workbench on any machine.
+  - The entrypoint makes the state's cache folder Workbench's before it makes the Gradle home in it: on a new state
+    volume it was left root's, and Workbench could make nothing else there.
   - Outside the container (the Windows host, tests) steps run as before.
 - The gate (`gate/`), a Cloudflare Worker, posts Workbench's checks on pull requests as the `wb/gate` check run, so
   a ruleset can require it; it holds the organization's GitHub App key, and no build code runs beside it. A pull

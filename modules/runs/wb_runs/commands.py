@@ -11,6 +11,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+from wb_core import steps as step_users
 from wb_core.module import Context, EnvironmentProblem, ParamError, sha256_tree
 
 from . import evidence
@@ -20,7 +21,17 @@ def at_commit(ctx: Context, repo: str, commit: str, steps: list, keep: bool):
     source = Path(repo)
     if not (source / ".git").exists():
         raise ParamError(f"{repo} is not a git checkout")
-    tree = ctx.work / "tree"
+    # In Workbench's container the steps are a project's code: they run as the step user, in a tree in the steps'
+    # area, with none of Workbench's variables (wb_core.steps). Elsewhere as before.
+    step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+    home = None
+    if step is not None:
+        area = step_users.work_folder(ctx.job, "runs", step)
+        home = step_users.shared_folder(area / "home", step)
+        step_users.shared_folder(home / "tmp", step)
+        tree = area / "tree"
+    else:
+        tree = ctx.work / "tree"
     if tree.exists():
         shutil.rmtree(tree, ignore_errors=True)
     ctx.progress("clone", msg=f"{commit} from {ctx.host_path(source)}")
@@ -34,24 +45,35 @@ def at_commit(ctx: Context, repo: str, commit: str, steps: list, keep: bool):
     ctx.run(["git", "-C", str(tree), "checkout", "--quiet", "--detach", sha], check=True)
     tree_hash = ctx.run(["git", "-C", str(tree), "rev-parse", f"{sha}^{{tree}}"], check=True).stdout.strip()
     ctx.log.info(f"clean tree at {sha} (tree {tree_hash})")
+    if step is not None:
+        step_users.open_to_steps(tree, step)
     results = []
     try:
-        for index, step in enumerate(steps, start=1):
+        for index, line in enumerate(steps, start=1):
             ctx.check_cancel()
-            ctx.progress(f"step {index}", msg=step)
-            args = shlex.split(step, posix=sys.platform != "win32")
+            ctx.progress(f"step {index}", msg=line)
+            args = shlex.split(line, posix=sys.platform != "win32")
             if sys.platform == "win32":  # non-POSIX splitting keeps the quotes around a token
                 args = [a[1:-1] if len(a) > 1 and a[0] == a[-1] and a[0] in "\"'" else a for a in args]
-            done = ctx.run(args, cwd=tree)
+            if step is None:
+                done = ctx.run(args, cwd=tree)
+            else:
+                done = ctx.run(step_users.command(args, step), cwd=tree, env=step_users.environment(home),
+                               inherit=False)
             log = ctx.out / f"step-{index}.log"
             log.write_text(done.stdout, encoding="utf-8")
             ctx.output(f"step-{index}", log)
-            results.append({"step": step, "exit": done.returncode})
+            results.append({"step": line, "exit": done.returncode})
             if done.returncode != 0:
-                ctx.finding(f"step {index} ({step}) exited {done.returncode}")
+                ctx.finding(f"step {index} ({line}) exited {done.returncode}")
                 break
     finally:
-        if not keep:
+        if step is not None:
+            if not keep:
+                step_users.remove(tree.parent, step, run=lambda a: ctx.run(a, timeout=600, log_output=False))
+            else:
+                step_users.remove(home, step, run=lambda a: ctx.run(a, timeout=600, log_output=False))
+        elif not keep:
             shutil.rmtree(tree, ignore_errors=True)
     if ctx.outcome == "ok":
         ctx.summary(f"{len(results)} step(s) passed at {sha[:12]}")

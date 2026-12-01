@@ -323,6 +323,12 @@ def load(root: Path, given: Path | None = None, *, environ: dict[str, str] | Non
         )
     runs = root / str(settings.get("runs", DEFAULT_RUNS))
     config = Config(root, path, data, repositories, runs, environ=environ)
+    # A caller that runs this CLI's steps as a user of their own says so in ORTHRUS_STEP_USER (execute() sets its own);
+    # those steps then see none of the caller's own variables.
+    user = step_user_from_env()
+    if user is not None:
+        config.step_user = user
+        config.environ = step_environment(environ)
     validate(config)
     return config
 
@@ -513,12 +519,25 @@ def tools_files(job: dict[str, Any], roots: dict[str, str] | None = None) -> lis
     return sorted(set(found))
 
 
+def own_git_environment(config: Config) -> Any:
+    """The environment this process's own git runs in on the run's trees. When the steps run as a user of their own,
+    their HOME (and anything under it) is theirs to write, so git here reads no global configuration and no XDG files:
+    a config a step wrote there could otherwise make this process's git run a command (core.fsmonitor and the like).
+    The system configuration stays: it is the image's, which no step writes."""
+    if config.step_user is None:
+        return config.env
+    env = dict(config.env)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["XDG_CONFIG_HOME"] = str(Path(os.devnull) / "none")  # under a file: never a folder
+    return env
+
+
 def trees(config: Config) -> dict[str, str | None]:
     """Each repository's working tree, and the set identity when the run has one; None where git could not read one."""
     found: dict[str, str | None] = {}
     for repository in config.tested:
         try:
-            found[repository.name] = working_tree(repository.path, config.runs, config.env)
+            found[repository.name] = working_tree(repository.path, config.runs, own_git_environment(config))
         except (OSError, subprocess.SubprocessError):
             found[repository.name] = None
     if config.set_identity:
@@ -798,6 +817,36 @@ def record_pass(
 
 def step_log_name(index: int, name: str) -> str:
     return f"{index:02d}-" + (re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "step") + ".log"
+
+
+STEP_USER_ENV = "ORTHRUS_STEP_USER"  # "uid:gid": a caller (Workbench in its container) runs this CLI's steps as that user
+STEP_HOME_ENV = "ORTHRUS_STEP_HOME"  # the steps' HOME (and TMPDIR under it): never this process's own
+
+
+def step_user_from_env(environ: Any = None) -> tuple[int, int] | None:
+    """The step user ``ORTHRUS_STEP_USER`` names (``uid:gid``), or None when it names none."""
+    value = str((os.environ if environ is None else environ).get(STEP_USER_ENV, "")).strip()
+    if not value:
+        return None
+    try:
+        uid, gid = (int(part) for part in value.split(":"))
+    except ValueError:
+        raise ToolError(USAGE, f"{STEP_USER_ENV} is uid:gid, not {value!r}") from None
+    if uid <= 0 or gid <= 0:
+        raise ToolError(USAGE, f"a step user is never root: {STEP_USER_ENV}={value}")
+    return uid, gid
+
+
+def step_environment(environ: Any = None) -> dict[str, str]:
+    """What steps that run as a user of their own see of this process's environment: all of it but the caller's own
+    variables (``WB_*``: its tokens, its endpoints, its state) and the step user's name, with ``ORTHRUS_STEP_HOME``
+    (when set) as their HOME and its tmp as their TMPDIR."""
+    source = os.environ if environ is None else environ
+    env = {k: v for k, v in source.items() if not k.startswith("WB_") and k not in (STEP_USER_ENV, STEP_HOME_ENV)}
+    home = source.get(STEP_HOME_ENV)
+    if home:
+        env.update({"HOME": str(home), "TMPDIR": str(Path(home) / "tmp")})
+    return env
 
 
 def step_prefix(user: tuple[int, int] | None) -> list[str]:
@@ -1674,7 +1723,9 @@ def execute(
     out.command = "run"
     try:
         loaded = load(root.resolve(), config, environ=environ)
+        # The caller names the step user and the environment here, whatever this process's ORTHRUS_STEP_USER says.
         loaded.python, loaded.identity, loaded.stop, loaded.step_user = python, identity, stop, step_user
+        loaded.environ = environ
         if runs is not None:
             loaded.runs = runs
         arguments = argparse.Namespace(
