@@ -82,7 +82,7 @@ class InTheContainer(unittest.TestCase):
         root = Path(tempfile.mkdtemp(prefix="wb-step-user-"))
         self.addCleanup(shutil.rmtree, root, True)
         markers = {name: "wbprobe-" + secrets.token_hex(12) for name in ("wb_token", "vast_api_key", "config_token",
-                                                                         "config_secret")}
+                                                                         "config_secret", "state")}
         for name in ("wb_token", "vast_api_key"):
             (root / name).write_text(markers[name], encoding="ascii")
         config = root / "config"
@@ -94,6 +94,7 @@ class InTheContainer(unittest.TestCase):
         # --init as the compose file has it (init: true): something reaps what a stopped step leaves
         args = [*platform.docker_command(), "run", "--rm", "--init", "--name", f"wb-step-user-{secrets.token_hex(4)}",
                 "-e", "WB_CODE_SCRIPT=/probe/code-stub.sh", "-e", f"PROBE_MARKERS={','.join(markers.values())}",
+                "-e", f"PROBE_STATE_MARKER={markers['state']}",
                 "-e", "WB_SECRETS_DIR=/run/wb/secrets", "-e", "WB_CONFIG=/run/wb/config",
                 "-v", f"{path(root / 'wb_token')}:/run/wb/secrets/wb_token:ro",
                 "-v", f"{path(root / 'vast_api_key')}:/run/wb/secrets/vast_api_key:ro",
@@ -119,6 +120,12 @@ class InTheContainer(unittest.TestCase):
             self.assertFalse(step[denied], f"{denied}: {context}")
         for allowed in ("writes_tree", "writes_tracked", "writes_home", "writes_gradle_home"):
             self.assertTrue(step[allowed], f"{allowed}: {context}")
+        # Workbench's state: passed through, never listed; what the daemon writes later in its private folders and the
+        # install id it makes stay its own, while the release's tools still import
+        self.assertEqual((report["state_mode"], report["install_id_mode"]), ("0o711", "0o600"), context)
+        for denied in ("lists_state", "lists_jobs", "lists_logs", "reads_db", "reads_job_output", "reads_install_id"):
+            self.assertFalse(step[denied], f"{denied}: {context}")
+        self.assertTrue(step["imports_release_tools"], context)
         # Workbench still reads the tree with git afterwards (its .git untouched), and stops a step that runs on
         self.assertIn("README.md", report["git_status_after"], context)
         self.assertLess(report["stop_seconds"], 10, context)

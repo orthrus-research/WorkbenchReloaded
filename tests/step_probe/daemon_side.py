@@ -58,9 +58,30 @@ home.mkdir(parents=True)
 os.chown(home, -1, gid)
 os.chmod(home, 0o2770)
 
+# Workbench's state as the daemon fills it after the entrypoint closed it: files it writes later, with its ordinary
+# umask, in the folders the entrypoint made private, the install id made as the service makes it, and a release copy
+# whose tools the steps import
+state = Path("/var/lib/wb")
+secret = os.environ["PROBE_STATE_MARKER"]
+for name in ("db", "logs"):
+    (state / name).mkdir(exist_ok=True)  # as the daemon makes them when the entrypoint has not
+(state / "db" / "wb.sqlite").write_text(secret)
+(state / "jobs" / "j0" / "out").mkdir(parents=True)
+(state / "jobs" / "j0" / "out" / "result.txt").write_text(secret)
+(state / "logs" / "wb.log").write_text(secret)
+from wb_core import service  # noqa: E402
+
+(state / "install-id").unlink(missing_ok=True)
+service._install_id(state)
+report["install_id_mode"] = oct((state / "install-id").stat().st_mode & 0o777)
+tools = state / "releases" / "probe-release" / "modules" / "tools" / "src"
+tools.mkdir(parents=True)
+(tools / "probe_tool.py").write_text("VALUE = 42" + chr(10))
+report["state_mode"] = oct(state.stat().st_mode & 0o777)
+
 log = Path("/tmp/probe-step.log")
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "PROBE_MARKERS": os.environ["PROBE_MARKERS"],
-       "PROBE_TREE": str(tree), "PROBE_HOME": str(home)}
+       "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools)}
 code = actions.run_step(["python3", "/probe/step.py"], log, tree, env, base={}, stop=threading.Event(),
                         user=(uid, gid))[0]
 lines = log.read_text().splitlines()

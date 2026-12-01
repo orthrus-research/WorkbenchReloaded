@@ -30,6 +30,12 @@
     `-proc:none`, so no JAR on the class path runs an annotation processor as Workbench on any machine.
   - The entrypoint makes the state's cache folder Workbench's before it makes the Gradle home in it: on a new state
     volume it was left root's, and Workbench could make nothing else there.
+  - Workbench's state (`/var/lib/wb`) is passed through but never listed (711), and every entry in it is Workbench's
+    alone but those steps read: the release copy their tools import, the rescue repository, the Store and, in
+    `cache/` (711), the Gradle home, the Python environments and the pin cache. The private folders (`db`, `jobs`,
+    `logs`, `vast`, `ci`) are made before the daemon starts, so what it writes in them later stays out of reach
+    whatever its mode, and the install id is made 600. Before, a step could read the job database, every job's
+    output and the logs.
   - Outside the container (the Windows host, tests) steps run as before.
 - The gate (`gate/`), a Cloudflare Worker, posts Workbench's checks on pull requests as the `wb/gate` check run, so
   a ruleset can require it; it holds the organization's GitHub App key, and no build code runs beside it. A pull

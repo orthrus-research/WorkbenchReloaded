@@ -34,7 +34,9 @@ for top in ("/", ):
         for name in files:
             scan(Path(folder) / name)
 # the links older code reads through, and every process's environment
-for path in ("/etc/wb/run/token", "/run/secrets/wb_token", "/run/wb/secrets/wb_token", "/run/wb/config/run/token"):
+for path in ("/etc/wb/run/token", "/run/secrets/wb_token", "/run/wb/secrets/wb_token", "/run/wb/config/run/token",
+             "/var/lib/wb/db/wb.sqlite", "/var/lib/wb/jobs/j0/out/result.txt", "/var/lib/wb/logs/wb.log",
+             "/var/lib/wb/install-id"):
     scan(Path(path))
 for pid in os.listdir("/proc"):
     # every process's environment but this step's own, which holds the markers it was given to look for
@@ -59,6 +61,22 @@ def lists(path: str) -> bool:
         return False
 
 
+def imports_release_tools() -> bool:
+    try:
+        import probe_tool  # noqa: F401  (from the release copy, on PYTHONPATH as ci.run puts it)
+        return probe_tool.VALUE == 42
+    except Exception:
+        return False
+
+
+def reads(path: str) -> bool:
+    try:
+        Path(path).read_bytes()
+        return True
+    except OSError:
+        return False
+
+
 status = {line.split(":")[0]: line.split(":", 1)[1].strip() for line in Path("/proc/self/status").read_text().splitlines()}
 print(json.dumps({
     "uid": os.getuid(), "gid": os.getgid(), "groups": os.getgroups(), "cap_eff": status.get("CapEff"),
@@ -72,4 +90,7 @@ print(json.dumps({
     "writes_home": tries(os.environ["PROBE_HOME"] + "/.cache"),
     "writes_gradle_home": tries("/var/lib/wb/cache/gradle/probe"),
     "writes_gradle_init": tries("/var/lib/wb/cache/gradle/init.d/evil.gradle"),
+    "lists_state": lists("/var/lib/wb"), "lists_jobs": lists("/var/lib/wb/jobs"), "lists_logs": lists("/var/lib/wb/logs"),
+    "reads_db": reads("/var/lib/wb/db/wb.sqlite"), "reads_job_output": reads("/var/lib/wb/jobs/j0/out/result.txt"),
+    "reads_install_id": reads("/var/lib/wb/install-id"), "imports_release_tools": imports_release_tools(),
 }))

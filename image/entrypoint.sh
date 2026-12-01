@@ -22,6 +22,42 @@
 #   - Workbench keeps setuid and setgid, to start a step as the step user, and kill, to stop it; the step itself
 #     starts with no capabilities and no way to gain one (setpriv --no-new-privs, in the actions engine).
 set -eu
+
+# The state volume as a step may see it: /var/lib/wb is traversed (711), never listed, and every entry in it is
+# Workbench's alone (go-rwx) but those a check's steps read: the release copy their tools import (releases), the rescue
+# repository their Gradle resolves from (toolchain), the Store their {gradle} launcher and pins come from when it is
+# under the state (store), and in cache/ the Gradle home they build with, the Python environments they run and the pin
+# cache (cache/ itself 711). The private folders Workbench makes later are made here first (db, jobs, logs, vast, ci),
+# so whatever the daemon writes in them afterwards, with its ordinary umask, is behind a folder steps cannot enter; an
+# entry this list does not know is closed at the next start. No umask change: the allowed folders are meant to be
+# readable, and the private ones are closed by their folder, not by each file's mode.
+close_state() {
+  state="$1"; owner="$2"; group="$3"
+  chown "${owner}:${group}" "$state"
+  chmod 711 "$state"
+  for name in db jobs logs vast ci; do
+    if [ ! -e "$state/$name" ]; then
+      mkdir -p "$state/$name"
+      chown "${owner}:${group}" "$state/$name"
+    fi
+  done
+  for entry in "$state"/* "$state"/.[!.]*; do
+    [ -e "$entry" ] && [ ! -L "$entry" ] || continue  # a link would have chmod change what it points at
+    case "${entry##*/}" in
+      releases|toolchain|store) ;;
+      cache) chmod 711 "$entry" ;;
+      *) chmod go-rwx "$entry" ;;
+    esac
+  done
+  for entry in "$state/cache"/* "$state/cache"/.[!.]*; do
+    [ -e "$entry" ] && [ ! -L "$entry" ] || continue
+    case "${entry##*/}" in
+      gradle|python|pins) ;;
+      *) chmod go-rwx "$entry" ;;
+    esac
+  done
+}
+
 uid="${WB_UID:-1000}"
 gid="${WB_GID:-1000}"
 step_uid="${WB_STEP_UID:-1100}"
@@ -81,6 +117,7 @@ if [ "$(id -u)" = "0" ]; then
     for kept in "$gradle/init.d" "$gradle/gradle.properties"; do
       [ -e "$kept" ] && chown -R "${uid}:${gid}" "$kept" && chmod -R go-w "$kept"
     done
+    close_state /var/lib/wb "$uid" "$gid"
     step_args="WB_STEP_UID=${step_uid} WB_STEP_GID=${step_gid} WB_STEPS_DIR=${steps}"
     exec setpriv --reuid="$uid" --regid="$gid" --groups="$step_gid" \
       --inh-caps=-all,+setuid,+setgid,+kill --ambient-caps=-all,+setuid,+setgid,+kill \
