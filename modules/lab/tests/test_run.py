@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -461,6 +462,46 @@ class Sessions(unittest.TestCase):
                     time.sleep(0.2)
         threading.Thread(target=write, daemon=True).start()
 
+    def test_a_line_read_while_it_is_written_waits_for_its_end(self):
+        # lab.run reads the commands file as it grows: a line caught half written must not go out as two commands.
+        self.fixture_instance()
+        session = "20261201-110000-c0ffee"
+        folder = self.root / "sessions" / session
+
+        def write():
+            deadline = time.monotonic() + 30
+            while not (folder / "channel" / "fixture-ready.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            with (folder / "commands.txt").open("a", encoding="utf-8") as stream:
+                stream.write("client sta")
+                stream.flush()
+                time.sleep(1.2)  # the session reads the half line on a pass in between
+                stream.write("tus\nclient quit\n")
+                stream.flush()
+        threading.Thread(target=write, daemon=True).start()
+        ctx, result, record = self.play(instance="fixture", kind="open", session=session)
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        requests = record["channel"]["requests"]
+        self.assertEqual([(r["action"], r["state"]) for r in requests], [("status", "answered"), ("quit", "answered")])
+
+    def test_answers_that_come_as_the_client_quits_are_kept(self):
+        # The fixture answers "quit" and exits at once. With the session loop's pause stretched past that, the client
+        # always answers and exits within one pass, which a loaded machine also does now and then: the record must
+        # still have every answer.
+        self.fixture_instance()
+        session = "20261201-100000-c0ffee"
+        self.write_commands(session, ["client status", "client quit"])
+        real_sleep = time.sleep
+
+        def slow_pass(seconds):
+            real_sleep(1.5 if seconds == 0.5 else seconds)  # only the session loop's own pause
+
+        with mock.patch.object(runs.time, "sleep", side_effect=slow_pass):
+            ctx, result, record = self.play(instance="fixture", kind="open", session=session)
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        answered = [r["action"] for r in record["channel"]["requests"] if r["state"] == "answered"]
+        self.assertEqual(answered, ["status", "quit"])
+
     def test_client_lines_of_the_commands_file_reach_the_fixture_through_the_channel(self):
         self.fixture_instance()
         session = "20261124-100000-c0ffee"
@@ -475,7 +516,8 @@ class Sessions(unittest.TestCase):
         requests = record["channel"]["requests"]
         self.assertEqual(record["channel"]["folder"], str(folder / "channel"))
         answered = [r for r in requests if r["state"] == "answered"]
-        self.assertEqual([r["action"] for r in answered], ["status", "echo", "fail", "quit"])
+        seen = [(r.get("action"), r.get("state")) for r in requests]  # every request, should this fail again
+        self.assertEqual([r["action"] for r in answered], ["status", "echo", "fail", "quit"], seen)
         self.assertEqual([r["ok"] for r in answered], [True, True, False, True])
         self.assertEqual(answered[2]["error"], "asked to fail")
         self.assertEqual(answered[1]["request"]["text"], "hi")
