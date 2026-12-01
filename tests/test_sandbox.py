@@ -296,7 +296,7 @@ class ContainerShape(unittest.TestCase):
 
     def test_the_volumes_are_filled_with_no_network_by_root_only_to_hand_them_to_nobody(self):
         args = sandbox.populate_args(image="img", clone=Path("/w/tree/demo"), tree_volume="tv", home_volume="hv",
-                                     flavour="native")
+                                     out=Path("/w/out"), flavour="native")
         pairs = [args[i:i + 2] for i in range(len(args) - 1)]
         for wanted in (["--network", "none"], ["--user", "0:0"], ["--cap-drop", "ALL"],
                        ["--security-opt", "no-new-privileges"]):
@@ -305,8 +305,9 @@ class ContainerShape(unittest.TestCase):
                          ["CHOWN", "DAC_OVERRIDE", "FOWNER"])
         self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--mount"],
                          [f"type=bind,source={Path('/w/tree/demo')},target=/src,readonly", "type=volume,source=tv,target=/tree",
-                          "type=volume,source=hv,target=/home"])
-        self.assertEqual(args[-1], "cp -a /src/. /tree/ && chown -hR 65534:65534 /tree /home")
+                          "type=volume,source=hv,target=/home", f"type=bind,source={Path('/w/out')},target=/out"])
+        self.assertEqual(args[-1], "cp -a /src/. /tree/ && chown -hR 65534:65534 /tree /home && "
+                                   "(chown 65534:65534 /out 2>/dev/null || true)")
         self.assertEqual(sandbox.volume_names("j1"), ("wb-sandbox-tree-j1", "wb-sandbox-home-j1"))
 
     def test_the_runs_network_is_internal_and_gives_this_machine_no_address(self):
@@ -332,7 +333,7 @@ class ContainerShape(unittest.TestCase):
                          if a == "--mount" and args[i + 1].startswith("type=bind"))
         self.assertEqual(sources, ["/mnt/q/state/work/jobs", "/mnt/q/state/work/out", "/mnt/q/wb/release"])
         filled = sandbox.populate_args(image="img", clone=work / "tree" / "demo", tree_volume="tv", home_volume="hv",
-                                       flavour="wsl")
+                                       out=work / "out", flavour="wsl")
         self.assertIn("type=bind,source=/mnt/q/state/work/tree/demo,target=/src,readonly", filled)
         proxy = sandbox.proxy_args(name="p", image="img", release=drive / "wb" / "release", hosts=["a.org"],
                                    flavour="wsl")

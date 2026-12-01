@@ -76,19 +76,23 @@ def volume_names(tag: str) -> tuple[str, str]:
     return f"wb-sandbox-tree-{tag}", f"wb-sandbox-home-{tag}"
 
 
-def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str,
+def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str, out: Path,
                   flavour: str | None = None) -> list[str]:
     """``docker run`` arguments for the step that fills the run's volumes: the clone copied into the tree volume, links
-    as links, and both volumes given to nobody. It runs as root only to change owners, with no network and no
-    capability but those, and sees the clone read-only. The tree and home are volumes, not folders of this machine,
-    because an engine in WSL cannot change a mode on a drive folder for anyone but the folder's owner, which builds
-    do (Gradle sets 700 on its daemon folder), and a volume on the engine's own disk is faster to build in."""
+    as links, and both volumes and the (empty) output folder given to nobody. It runs as root only to change owners,
+    with no network and no capability but those, and sees the clone read-only. The tree and home are volumes, not
+    folders of this machine, because an engine in WSL cannot change a mode on a drive folder for anyone but the
+    folder's owner, which builds do (Gradle sets 700 on its daemon folder), and a volume on the engine's own disk is
+    faster to build in. The output folder stays this machine's, which reads it; where the drive keeps Linux owners
+    (WSL's metadata option) it must be nobody's for the run to write it, and elsewhere the change is a no-op."""
     return ["run", "--rm", "--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
             "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges",
             "--no-healthcheck", "--mount", f"type=bind,source={mount_source(clone, flavour)},target=/src,readonly",
             "--mount", f"type=volume,source={tree_volume},target=/tree",
             "--mount", f"type=volume,source={home_volume},target=/home",
-            "--entrypoint", "sh", image, "-c", f"cp -a /src/. /tree/ && chown -hR {NOBODY} /tree /home"]
+            "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
+            "--entrypoint", "sh", image, "-c",
+            f"cp -a /src/. /tree/ && chown -hR {NOBODY} /tree /home && (chown {NOBODY} /out 2>/dev/null || true)"]
 
 
 def container_args(*, name: str, network: str, image: str, release: Path, tree_volume: str, project_dir: str,
@@ -460,8 +464,8 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         ctx.progress("volumes", msg=f"the tree of {commit[:12]} into {tree_volume}")
         for volume in (tree_volume, home_volume):
             _docker(ctx, ["volume", "create", volume])
-        _docker(ctx, populate_args(image=image, clone=clone, tree_volume=tree_volume, home_volume=home_volume),
-                timeout=1800)
+        _docker(ctx, populate_args(image=image, clone=clone, tree_volume=tree_volume, home_volume=home_volume,
+                                   out=out), timeout=1800)
         # 5. the run's internal network and its one way out
         ctx.progress("network", msg=f"internal network {network}, egress through {len(hosts)} host entries")
         _docker(ctx, network_args(network))
