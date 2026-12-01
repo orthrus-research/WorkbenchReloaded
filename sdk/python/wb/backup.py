@@ -106,17 +106,19 @@ def main(args) -> int:
     folder = _target(config, args.to) / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
     script = snapshot_script(STATE_DB, SNAPSHOT)
+    from . import platform
+    docker = platform.docker_command()
     try:
-        subprocess.run(["docker", "exec", CONTAINER, "python3", "-c", script], check=True, capture_output=True,
+        subprocess.run([*docker, "exec", CONTAINER, "python3", "-c", script], check=True, capture_output=True,
                        text=True)
-        subprocess.run(["docker", "cp", f"{CONTAINER}:{SNAPSHOT}", str(folder / "wb.sqlite")], check=True,
-                       capture_output=True, text=True)
+        subprocess.run([*docker, "cp", f"{CONTAINER}:{SNAPSHOT}", platform.engine_path(folder / "wb.sqlite")],
+                       check=True, capture_output=True, text=True)
     except (OSError, subprocess.CalledProcessError) as error:
         detail = getattr(error, "stderr", "") or str(error)
         print(f"wb: the database could not be backed up: {detail.strip()[-300:]}", file=sys.stderr)
         return 3
     finally:
-        subprocess.run(["docker", "exec", CONTAINER, "rm", "-f", SNAPSHOT], capture_output=True)
+        subprocess.run([*docker, "exec", CONTAINER, "rm", "-f", SNAPSHOT], capture_output=True)
     manifest = {"made": time.strftime("%Y-%m-%dT%H:%M:%S"), "files": {}}
     database = folder / "wb.sqlite"
     manifest["files"]["wb.sqlite"] = {"sha256": _sha256(database), "bytes": database.stat().st_size,
