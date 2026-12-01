@@ -35,8 +35,31 @@ class Compose(unittest.TestCase):
         document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("windows", "desktop"),
                                     warnings)
         self.assertNotIn("vast_api_key", document["secrets"])
-        self.assertNotIn("vast_api_key", document["services"]["wb"]["secrets"])
+        self.assertNotIn("vast_api_key", [s["source"] for s in document["services"]["wb"]["secrets"]])
         self.assertIn("vast_api_key", warnings[0])
+
+    def test_the_config_its_layers_and_every_secret_are_mounted_under_the_private_folder(self):
+        # Mounted files keep their drive's modes; the entrypoint makes /run/wb Workbench's alone, so a check's steps,
+        # which run as a user of their own, reach none of them (image/entrypoint.sh).
+        layer = Path(tempfile.mkdtemp())
+        secret = self.folder / "vast.key"
+        secret.write_text("k", encoding="ascii")
+        (self.folder / "workbench.toml").write_text(f"[core.config]\nlayers = ['{layer.as_posix()}']\n[core.api]\nport = 7377\n",
+                                                   encoding="utf-8")
+        (self.folder / "secrets.toml").write_text(f"[vast_api_key]\nhost = '{secret.as_posix()}'\n", encoding="utf-8")
+        (self.run / "host.token").write_text("h", encoding="ascii")
+        document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("linux", "native"))
+        service = document["services"]["wb"]
+        self.assertEqual(sorted((s["source"], s["target"]) for s in service["secrets"]),
+                         [("vast_api_key", "/run/wb/secrets/vast_api_key"), ("wb_host_token", "/run/wb/secrets/wb_host_token"),
+                          ("wb_token", "/run/wb/secrets/wb_token")])
+        targets = [v.split(":")[-2] for v in service["volumes"]]
+        self.assertIn("/run/wb/config", targets)
+        self.assertIn("/run/wb/layers/0", targets)
+        self.assertNotIn("/etc/wb", targets)
+        environment = service["environment"]
+        self.assertEqual((environment["WB_CONFIG"], environment["WB_SECRETS_DIR"], environment["WB_CONFIG_LAYERS"]),
+                         ("/run/wb/config", "/run/wb/secrets", "/run/wb/layers/0"))
 
     def test_native_linux_shares_the_host_loopback(self):
         document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("linux", "native"))
@@ -56,7 +79,7 @@ class Compose(unittest.TestCase):
         self.assertNotIn("extra_hosts", service)
         self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
         self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
-        self.assertEqual(service["volumes"][1], f"/engine{self.folder.as_posix()}:/etc/wb:ro")
+        self.assertEqual(service["volumes"][1], f"/engine{self.folder.as_posix()}:/run/wb/config:ro")
         self.assertEqual(document["secrets"]["wb_token"]["file"], f"/engine{(self.run / 'token').as_posix()}")
         self.assertEqual(service["labels"]["cc.orthrus.wb.profile"], "windows/wsl")
 

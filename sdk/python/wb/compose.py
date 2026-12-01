@@ -3,7 +3,9 @@ mounts and the secrets can never drift from the config.
 
 - The API is published on 127.0.0.1 only; anything wider is refused (D3).
 - A fresh token is written at every ``wb up`` to ``run/token`` (user-only) and mounted read-only (D14).
-- Roots become bind mounts (``ro`` or ``rw``); secrets become read-only files under /run/secrets.
+- Roots become bind mounts (``ro`` or ``rw``). The config folder, its shared layers and every secret are mounted
+  under one private folder, /run/wb (PRIVATE), which the entrypoint gives to Workbench's user alone: a check's steps
+  run as a user of their own and cannot reach a token, a secret or the config through it.
 - State lives in a named volume (D22).
 - The image carries no Workbench code. The code the container runs is mounted read-only at /opt/wb/release: the
   release in service (or the one wb deploy starts), whose first start copies it into the state volume, else this
@@ -32,6 +34,13 @@ STATE = "/var/lib/wb"
 # user. The old [modules.toolchain] pin_cache is still one of them for this release (see wbconfig.OLD_FOLDER_KEYS).
 OWNED_FOLDERS = ("pin_cache", "records", "store")
 RELEASE_MOUNT = "/opt/wb/release"  # the code the container runs, read-only (image/code.sh)
+# What only Workbench may read, under one folder the entrypoint makes 700 (image/entrypoint.sh): the config folder,
+# its shared layers and the secrets. Mounted files keep the drive's modes (on a Windows drive, everyone may read
+# them), so the folder above them is what keeps a check's steps out.
+PRIVATE = "/run/wb"
+CONFIG_MOUNT = f"{PRIVATE}/config"
+LAYERS_MOUNT = f"{PRIVATE}/layers"
+SECRETS_MOUNT = f"{PRIVATE}/secrets"
 INPUTS_LABEL = "cc.orthrus.wb.inputs"  # the digest of the inputs an image was built from
 
 
@@ -142,8 +151,8 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
     volume = (core.get("image") or {}).get("volume", "wb-state")
     volumes = [f"{volume}:{STATE}"]
     if config.folder:
-        volumes.append(f"{engine(config.folder)}:/etc/wb:ro")
-    layer_mounts = [f"/etc/wb-layers/{index}" for index in range(len(config.layers))]
+        volumes.append(f"{engine(config.folder)}:{CONFIG_MOUNT}:ro")
+    layer_mounts = [f"{LAYERS_MOUNT}/{index}" for index in range(len(config.layers))]
     for layer, mount in zip(config.layers, layer_mounts):
         volumes.append(f"{engine(layer)}:{mount}:ro")
     for name, root in wbconfig.roots(config).items():
@@ -175,8 +184,9 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
         "restart": "unless-stopped",
         "init": True,
         "volumes": volumes,
-        "secrets": service_secrets,
-        "environment": {"WB_CONFIG": "/etc/wb", "WB_IN_CONTAINER": "1", "WB_HOST_URL": profile.host_url,
+        "secrets": [{"source": name, "target": f"{SECRETS_MOUNT}/{name}"} for name in service_secrets],
+        "environment": {"WB_CONFIG": CONFIG_MOUNT, "WB_IN_CONTAINER": "1", "WB_HOST_URL": profile.host_url,
+                        "WB_SECRETS_DIR": SECRETS_MOUNT,
                         "WB_CONFIG_LAYERS": ":".join(layer_mounts)},  # the container's own path separator
         "stop_grace_period": "2m",
         "labels": {"cc.orthrus.wb.profile": f"{profile.os}/{profile.docker}"},

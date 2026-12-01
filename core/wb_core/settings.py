@@ -21,7 +21,7 @@ CORE = {
         "publish": {"type": "enum", "values": ["127.0.0.1", "localhost", "::1"], "default": "127.0.0.1",
                     "summary": "where the compose file publishes the port: loopback only (D3)"},
         "host_check": {"type": "bool", "default": True},
-        "token_file": {"type": "string", "default": "/run/secrets/wb_token"},
+        "token_file": {"type": "string", "default": "", "summary": "empty: wb_token in the secrets folder"},
         "max_wait": {"type": "duration", "default": "60s"},
     },
     "logging": {
@@ -186,8 +186,7 @@ class Settings:
     def secret_path(self, name: str) -> Path | None:
         entry = self.secrets.get(name)
         if entry is None:
-            explicit = Path("/run/secrets") / name
-            return explicit if explicit.exists() else None
+            return mounted_secret(name)
         return Path(entry["container"])
 
 
@@ -206,6 +205,27 @@ def _check(config: wbconfig.Config, prefix: str, fields: dict, values) -> dict:
     except types.ValueError_ as error:
         dotted = f"{prefix}.{error.field}"
         raise SettingsError(f"{_where(config, dotted)}{dotted}: {error.detail}") from None
+
+
+OLD_SECRETS_DIR = Path("/run/secrets")  # where a compose file from before the private folder mounted them
+
+
+def secrets_dir() -> Path:
+    """Where the container's secrets are mounted: WB_SECRETS_DIR (the compose file says), else the private folder's
+    secrets when there are any, else the old /run/secrets."""
+    explicit = os.environ.get("WB_SECRETS_DIR")
+    if explicit:
+        return Path(explicit)
+    private = Path("/run/wb/secrets")
+    return private if private.is_dir() else OLD_SECRETS_DIR
+
+
+def mounted_secret(name: str) -> Path | None:
+    """The mounted file of secret ``name``, in the secrets folder or, from an older compose file, /run/secrets."""
+    for folder in dict.fromkeys([secrets_dir(), OLD_SECRETS_DIR]):
+        if (folder / name).exists():
+            return folder / name
+    return None
 
 
 def in_container() -> bool:
@@ -257,7 +277,7 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
     secrets = {}
     for name, raw in (values.get("secrets") or {}).items():
         entry = _check(config, f"secrets.{name}", SECRET_FIELDS, raw)
-        entry.setdefault("container", f"/run/secrets/{name}")
+        entry.setdefault("container", str(mounted_secret(name) or secrets_dir() / name))
         if not in_container() and "container" not in raw:
             entry["container"] = os.path.expanduser(entry["host"])
         secrets[name] = entry
