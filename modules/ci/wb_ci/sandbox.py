@@ -335,6 +335,29 @@ def _git(ctx: Context, args: list[str], check: bool = True, env: dict | None = N
     return done.stdout.strip()
 
 
+MISSING_PATH = ("does not exist in", "exists on disk, but not in")  # what git says of a path not in a commit
+
+
+def read_base_file(mirror: Path, commit: str, path: str, tries: int = 3, run=None) -> bytes | None:
+    """The bytes of ``path`` in ``commit``, or None when git says the commit has no such path. Any other failure is
+    tried again (a session out of resources has git end at once now and then) and then raised as the machine's
+    problem with git's own words: before, every failure read as "the base has no jobs file"."""
+    run = run or subprocess.run
+    said = ""
+    for attempt in range(tries):
+        shown = run(["git", "--git-dir", str(mirror), "show", f"{commit}:{path}"], capture_output=True,
+                    env={**os.environ, **ci.GIT_SAFE})
+        if shown.returncode == 0:
+            return shown.stdout
+        said = (shown.stderr or b"").decode("utf-8", "replace").strip()
+        if any(phrase in said for phrase in MISSING_PATH):
+            return None
+        if attempt + 1 < tries:
+            time.sleep(1 + attempt)
+    raise EnvironmentProblem(f"git show {commit[:12]}:{path} failed {tries} times "
+                             f"({ci.exit_text(shown.returncode)}): {said[-300:] or 'no output'}")
+
+
 def _remote(ctx: Context, entry: dict, url: str) -> str:
     if url:
         return url
@@ -425,16 +448,15 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         tree = _git(ctx, ["--git-dir", str(mirror), "rev-parse", "--verify", f"{commit}^{{tree}}"])
         # 2. the base's jobs file, never the commit's
         for jobs_name in ci._jobs_names(entry):
-            shown = subprocess.run(["git", "--git-dir", str(mirror), "show", f"{base_sha}:{jobs_name}"],
-                                   capture_output=True, env={**os.environ, **ci.GIT_SAFE})
-            if shown.returncode == 0:
+            shown = read_base_file(mirror, base_sha, jobs_name)
+            if shown is not None:
                 break
         else:
             raise ParamError(f"base {base_sha[:12]} has no {ci._jobs_name(entry)}, so there are no checks to judge "
                              "the commit by")
         jobs = work / "jobs" / Path(jobs_name).name
         jobs.parent.mkdir(parents=True, exist_ok=True)
-        jobs.write_bytes(shown.stdout)
+        jobs.write_bytes(shown)
         # 3. a plain clone of the commit (no objects borrowed from anywhere the container cannot see)
         project_dir = entry["source"].name
         clone = work / "tree" / project_dir

@@ -167,10 +167,34 @@ def _host_repo(ctx: Context, name: str, repo: str) -> str:
     return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
 
 
+def exit_text(code: int | None) -> str:
+    """An exit code as a person reads it: a Windows NTSTATUS (a process that could not start or was ended, such as
+    0xC0000142 when a DLL could not initialise) in hex, any other in decimal."""
+    if code is None:
+        return "no exit code"
+    if code < 0:
+        code &= 0xFFFFFFFF
+    return f"exit 0x{code:08X}" if code >= 0xC0000000 else f"exit {code}"
+
+
+def silent_start_failure(code: int | None, output: str) -> bool:
+    """Whether a tool died without a word with a Windows NTSTATUS: a start that failed (a session out of resources
+    does this to a process now and then), worth one more try, unlike anything the tool itself reported."""
+    if code is None or output.strip():
+        return False
+    return (code & 0xFFFFFFFF) >= 0xC0000000
+
+
 def _git(ctx: Context, args: list[str], cwd: Path | None = None, check: bool = True) -> str:
     done = ctx.run(["git", *args], cwd=cwd, env=GIT_SAFE, log_output=False)
+    if done.returncode != 0 and silent_start_failure(done.returncode, done.stdout):
+        ctx.log.warning(f"git {' '.join(args[:4])} ended at once with {exit_text(done.returncode)} and no output; "
+                        "trying it once more")
+        time.sleep(2)
+        done = ctx.run(["git", *args], cwd=cwd, env=GIT_SAFE, log_output=False)
     if check and done.returncode != 0:
-        raise EnvironmentProblem(f"git {' '.join(args[:4])} failed: {done.stdout.strip()[-400:]}")
+        said = done.stdout.strip()[-400:] or "no output"
+        raise EnvironmentProblem(f"git {' '.join(args[:4])} failed ({exit_text(done.returncode)}): {said}")
     return done.stdout.strip()
 
 
