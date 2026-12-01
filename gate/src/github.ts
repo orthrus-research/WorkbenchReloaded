@@ -66,7 +66,9 @@ export class AppGitHub implements GitHub {
 	private async call<T>(method: string, path: string, auth: string, body?: unknown, missing = false): Promise<T | null> {
 		const response = await fetch(`${this.api}${path}`, {
 			method,
-			redirect: "error",
+			// The runtime takes "follow" or "manual" only. Manual, and a redirect is refused below: the token goes
+			// only to the API it was made for.
+			redirect: "manual",
 			headers: {
 				Accept: "application/vnd.github+json",
 				Authorization: `Bearer ${auth}`,
@@ -76,6 +78,8 @@ export class AppGitHub implements GitHub {
 			},
 			body: body === undefined ? undefined : JSON.stringify(body),
 		});
+		if (response.status >= 300 && response.status < 400)
+			throw new GitHubError(`${method} ${path} was redirected (HTTP ${response.status}); a token never follows a redirect`, response.status);
 		if (missing && response.status === 404) return null;
 		if (!response.ok) {
 			const text = (await response.text()).slice(0, 300);
