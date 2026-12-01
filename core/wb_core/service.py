@@ -1492,7 +1492,11 @@ def _install_id(state: Path) -> str:
     except OSError:
         pass
     value = pysecrets.token_hex(4)
-    path.write_text(value, encoding="ascii")
+    # Workbench's alone from the start: the entrypoint closes the state's entries only when the container starts, and
+    # this file is first made after that.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+        handle.write(value)
     return value
 
 
