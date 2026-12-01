@@ -68,6 +68,26 @@ key_id_secret = "release_mirror_key_id"
 secret = "release_mirror_secret"
 ```
 
+### At every landing
+
+`wb land` keeps the mirror in step with the Set. With `[modules.release.landing]`, once a landing's branches have
+moved it runs `release.land-copy landing=<id>`, which copies the artifacts listed for each line the landing moved,
+from the Store by the SHA-256 the new set names, into the store channel named there. Only listed artifacts go out:
+the bucket is public, so a project whose sources are not public lists its binaries alone.
+
+```toml
+[modules.release.landing]
+channel = "store"
+artifacts = { orthlib = ["mod", "mcp"] }   # what a plain clone of a consumer takes: the consumers' [uses]
+```
+
+`release.land-copy` takes no quote, and the rule that every publish waits for a yes still holds for
+`release.publish`: the copy is a step of the landing the person ran, it reads the landing's record and refuses one
+whose Set commit was never made, and it writes only to a channel of kind `store`, by SHA-256, once. Files already
+there with the same bytes are kept, so running it again changes nothing. A copy that fails (the bucket unreachable,
+or other bytes at a path, which is a finding) does not undo the landing: the record keeps `copy` as failed, and the
+next `wb land` runs it again. To run one by hand, `wb run release.land-copy landing=<id>`.
+
 ## Config
 
 Placeholders are in angle brackets. Secrets are files named in `[secrets.<name>]`; a channel names a secret, never

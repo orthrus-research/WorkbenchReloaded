@@ -162,6 +162,7 @@ def config(secrets: Path, store: Path) -> str:
         user_agent = "wb-release-tests"
         timeout = "30s"
         store = '{store}'
+        landing = {{ channel = "store", artifacts = {{ examplemod = ["mod"], other = ["lab"] }} }}
 
         [modules.release.rules.mod]
         java = 8
@@ -1317,6 +1318,91 @@ class FromSet(unittest.TestCase):
             self.assertIn("no longer hashes", result.summary)
         finally:
             kept.write_bytes(original)
+
+
+class LandCopy(unittest.TestCase):
+    """release.land-copy: a landing's store copy, the artifacts [modules.release.landing] lists of each moved line, by
+    the SHA-256 its Set revision names; no quote, since only a landing whose Set moved has anything to copy."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.store = D.data / "set-out" / "store"
+        built = D.data / "land-built"
+        cls.jar, cls.sources = mod_jar(built, "8.0.0"), sources_jar(built, "8.0.0")
+        cls.artifacts = {}
+        for key, path in (("mod", cls.jar), ("sources", cls.sources)):
+            sha = digest(path)
+            kept = cls.store / "files" / sha / path.name
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, kept)
+            cls.artifacts[key] = {"sha256": sha, "file": path.name}
+
+    def landing(self, landing: str, state: str = "landed", projects=("examplemod",)) -> str:
+        lines = {name: {"branch": "main", "commit": "c0ffee" + "1" * 34, "artifacts": self.artifacts}
+                 for name in projects}
+        record = {"id": landing, "state": state, "projects": {n: {"commit": "c0ffee" + "1" * 34} for n in projects},
+                  "set_json": json.dumps({"schema": 1, "projects": lines}),
+                  **({"revision": "cd" * 20} if state in ("set-pushed", "landed") else {})}
+        folder = self.store / "landings"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{landing}.json").write_text(json.dumps(record), encoding="utf-8")
+        return landing
+
+    def copy(self, landing: str):
+        return C.submit("release.land-copy", {"landing": landing}).result(timeout=120)
+
+    def test_the_listed_artifact_is_copied_once_with_no_quote_and_kept_after(self):
+        key = f"store/files/{digest(self.jar)}/{self.jar.name}"
+        BK.objects.pop(key, None)
+        writes = len(BK.sent("PUT"))
+        result = self.copy(self.landing("l20261201000000aa01"))
+        self.assertEqual(result.outcome, "ok", result.summary)
+        self.assertIn("1 file(s) written, 0 already there", result.summary)
+        self.assertEqual([r.path for r in BK.sent("PUT")[writes:]], [f"/orthrus-maven/{key}"],
+                         "only mod: sources is not on the list")
+        self.assertEqual(BK.objects[key]["body"], self.jar.read_bytes())
+        self.assertEqual([(c["project"], c["artifact"], c["kept"], c["verified"]) for c in result.data.copied],
+                         [("examplemod", "mod", False, True)])
+        self.assertIn("receipt", [o["name"] for o in result["outputs"]])
+
+        again = self.copy("l20261201000000aa01")
+        self.assertEqual(again.outcome, "ok", again.summary)
+        self.assertIn("0 file(s) written, 1 already there", again.summary)
+        self.assertEqual(len(BK.sent("PUT")), writes + 1, "a file already there is kept, not written again")
+
+    def test_a_landing_whose_set_never_moved_or_that_does_not_exist_is_refused(self):
+        for landing, text in ((self.landing("l20261201000000aa02", state="refs-pushed"), "never made"),
+                              ("l20261201000000aa03", "holds no landing")):
+            with self.subTest(landing=landing):
+                result = self.copy(landing)
+                self.assertEqual(result.outcome, "usage", result.summary)
+                self.assertIn(text, result.summary)
+        refused = C.submit("release.land-copy", {"landing": "not-a-landing"}).result(timeout=60)
+        self.assertEqual(refused.outcome, "usage", refused.summary)
+
+    def test_other_bytes_at_a_files_path_are_a_finding_and_nothing_is_written(self):
+        key = f"store/files/{digest(self.jar)}/{self.jar.name}"
+        held = BK.objects.pop(key, None)
+        try:
+            BK.put(key, b"not these bytes")
+            writes = len(BK.sent("PUT"))
+            result = self.copy(self.landing("l20261201000000aa04"))
+            self.assertEqual(result.outcome, "finding", result.summary)
+            self.assertIn("other bytes", result.summary)
+            self.assertEqual(len(BK.sent("PUT")), writes)
+        finally:
+            BK.objects.pop(key, None)
+            if held is not None:
+                BK.objects[key] = held
+
+    def test_a_listed_artifact_the_line_lacks_is_a_finding_and_an_unlisted_line_copies_nothing(self):
+        lacking = self.copy(self.landing("l20261201000000aa05", projects=("other",)))
+        self.assertEqual(lacking.outcome, "finding", lacking.summary)
+        self.assertIn("other:lab", lacking.summary)
+        unlisted = self.copy(self.landing("l20261201000000aa06", projects=("third",)))
+        self.assertEqual(unlisted.outcome, "ok", unlisted.summary)
+        self.assertIn("lists no artifact", unlisted.summary)
+        self.assertEqual(unlisted.data.copied, [])
 
 
 if __name__ == "__main__":

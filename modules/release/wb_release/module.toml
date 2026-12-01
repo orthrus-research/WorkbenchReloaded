@@ -4,11 +4,12 @@ version = "0.1.0"
 summary = "Publish built mod artifacts to GitHub releases, Modrinth, CurseForge, Maven repositories, Maven Central and our own Maven mirror: checked against the publication allow-list, quoted as a plan, sent only after an explicit yes."
 
 [config]
-channels = { type = "object", default = {}, summary = "publishing channels by name: kind (github, modrinth, curseforge, maven, central, mirror), base_url, project, secret, rules, page_url, defaults and the kind's own settings (see wb_release/channels.py and modules/release/README.md)" }
+channels = { type = "object", default = {}, summary = "publishing channels by name: kind (github, modrinth, curseforge, maven, central, mirror, store), base_url, project, secret, rules, page_url, defaults and the kind's own settings (see wb_release/channels.py and modules/release/README.md)" }
 rules = { type = "object", default = {}, summary = "publication allow-lists by name: java, production, extras, dev_classifiers, dependencies, manifest, versions, licence (see wb_release/rules.py); \"default\" applies when nothing names one" }
 user_agent = { type = "string", default = "workbench-release", summary = "the User-Agent of every request; a service may ask for one that names the publisher" }
 timeout = { type = "duration", default = "120s", min = "1s", max = "1h", summary = "how long a request waits for a channel to answer" }
 store = { type = "string", default = "", summary = "the Store a publish with set reads its files from: <out>/store, given by the daemon from [paths] out" }
+landing = { type = "object", default = {}, summary = "the store copy every landing makes (release.land-copy, run by wb land once the Set moves): channel, a channel of kind store, and artifacts, the artifacts to copy of each project's line as { <project> = [<artifact>, ...] }; a project not named is not copied, and with no channel nothing is" }
 
 [[command]]
 name = "check"
@@ -49,6 +50,16 @@ params.game_versions = { type = "list", items = "string", optional = true, summa
 params.loaders = { type = "list", items = "string", optional = true, summary = "modrinth, curseforge: the mod loaders" }
 params.dependencies = { type = "list", items = "string", optional = true, summary = "modrinth, curseforge: relations as type:project, type one of required, optional, embedded, incompatible (curseforge also tool)" }
 result.published = { type = "bool" }
+result.receipt = { type = "object" }
+
+[[command]]
+name = "land-copy"
+summary = "Copy into the store channel the files a landing's Set revision names for the lines it moved, as [modules.release.landing] lists them: the last step of wb land, which runs it once the Set has moved and again at the next landing while it has not succeeded. A file already there with the same bytes is kept, other bytes are refused before anything is written, each write is conditional and every file is read back. No quote: it copies only bytes a landed Set revision names, to a channel of kind store, so the landing is the yes."
+handler = "wb_release.commands:land_copy"
+timeout = "1h"
+resources = { cpu = 0.25 }
+params.landing = { type = "string", pattern = "^l[0-9]{14}[0-9a-f]{4}$", summary = "the landing, by the id of its record in <store>/landings" }
+result.copied = { type = "list" }
 result.receipt = { type = "object" }
 
 [[command]]

@@ -10,7 +10,11 @@ publishes it:
     abandoned    stopped before the Set moved; any landing refs it left are deleted by the next wb land
 
 The job holds lock ``set`` until the record says landed or abandoned, or until its deadline passes. A record left at
-set-pushed is finished by the next wb land without running a check; one left before it is cleaned up."""
+set-pushed is finished by the next wb land without running a check; one left before it is cleaned up.
+
+A landing whose Set moved may also owe a store copy (``copy``: pending, running, done or failed; see
+``release.land-copy``). The CLI runs it after the branches move, and every wb land runs again each copy still due,
+so a failed copy never undoes a landing and is never forgotten."""
 
 from __future__ import annotations
 
@@ -81,6 +85,15 @@ def with_refs(store: Path) -> list[dict]:
         if record.get("state") == "abandoned" and not record.get("refs_dropped"):
             found.append(record)
     return found
+
+
+COPY_DUE = ("pending", "running", "failed")
+
+
+def copies_due(store: Path) -> list[dict]:
+    """Landings whose Set moved and whose store copy has not succeeded."""
+    return [record for record in _every(store) if record.get("state") in ("set-pushed", "landed")
+            and (record.get("copy") or {}).get("state") in COPY_DUE]
 
 
 def _every(store: Path) -> list[dict]:

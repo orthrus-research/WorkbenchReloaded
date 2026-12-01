@@ -2,8 +2,11 @@
 set-named branch; one stopped before the Set moves leaves every branch as it was and the next landing removes its
 landing refs; one stopped after it is finished by the next landing without a check; two landings started together
 both land, the second waiting on lock set; a scrub refusal on a ref name publishes nothing; and the push gate takes
-a set-named branch only from a landing."""
+a set-named branch only from a landing. With [modules.release.landing] set, a landing copies the moved line's listed
+files into a store channel after its branches move, and a copy that fails leaves the landing standing and is run
+again by the next landing."""
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -804,6 +807,125 @@ class Reach(unittest.TestCase):
             self.lander().land({}, urls={"lib": "http://example.org/lib.git"})
         self.assertIn("not encrypted", str(raised.exception))
         self.assertEqual(git(self.home, "rev-parse", "main"), before)
+
+
+
+class StoreCopy(unittest.TestCase):
+    """The store copy a landing makes: the artifacts [modules.release.landing] lists of each moved line, copied by
+    release.land-copy into a fake bucket after the branches move; a refused copy leaves the landing as it is and is
+    run again by the next wb land; a dry landing copies nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "modules" / "release" / "tests"))
+        import fake_channels as fakes
+        cls.bucket = fakes.Bucket("fakeaccesskeyid0000", "fake-secret-access-key", "orthrus-maven")
+        cls.public = fakes.Public(cls.bucket)
+        cls.servers = [fakes.serve(cls.bucket), fakes.serve(cls.public)]
+        root = Path(tempfile.mkdtemp(prefix="wb-land-copy-"))
+        cls.lib, cls.lib_remote = project(root, "lib")
+        cls.home = root / "set.git"
+        git(root, "init", "-q", "--bare", "-b", "main", str(cls.home))
+        seed = root / "seed"
+        seed.mkdir()
+        git(seed, "init", "-q", "-b", "main")
+        (seed / "set.json").write_text(json.dumps(EMPTY_SET, indent=1) + "\n", encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "-q", "-m", "seed")
+        git(seed, "push", "-q", str(cls.home), "main")
+        secrets = root / "secrets"
+        secrets.mkdir()
+        (secrets / "key_id").write_text("fakeaccesskeyid0000", encoding="ascii")
+        (secrets / "secret").write_text("fake-secret-access-key", encoding="ascii")
+        out = root / "out"
+        cls.store = out / "store"
+        cls.d = Daemon(f"""
+            [workspace]
+            set = '{cls.home}'
+
+            [secrets.copy_key_id]
+            host = '{(secrets / "key_id").as_posix()}'
+            [secrets.copy_secret]
+            host = '{(secrets / "secret").as_posix()}'
+
+            [modules.ci]
+            store = '{cls.store.as_posix()}'
+            records = '{(out / "records").as_posix()}'
+
+            [modules.ci.projects.lib]
+            repo = '{cls.lib}'
+            jdk = ""
+
+            [modules.release]
+            store = '{cls.store.as_posix()}'
+            timeout = "30s"
+            landing = {{ channel = "store", artifacts = {{ lib = ["mod"] }} }}
+
+            [modules.release.channels.store]
+            kind = "store"
+            base_url = "{cls.bucket.url}"
+            bucket = "orthrus-maven"
+            public_url = "{cls.public.url}"
+            project = "store"
+            secret = "copy_secret"
+            key_id_secret = "copy_key_id"
+            """, root=root).start()
+        cls.c = cls.d.client
+        cls.said = []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.stop()
+        for server in cls.servers:
+            server.shutdown()
+            server.server_close()
+
+    def lander(self):
+        self.said.clear()
+        return Lander(Workspace(self.d.config), self.c, say=self.said.append)
+
+    @staticmethod
+    def key(text: str) -> str:
+        """The bucket key of the lib-1.jar a build of src.txt = text makes (the build copies src.txt into it)."""
+        return f"store/files/{hashlib.sha256(text.encode()).hexdigest()}/lib-1.jar"
+
+    def test_1_a_landing_copies_its_listed_files_after_its_branches_move(self):
+        commit = advance(self.lib, "c1")
+        result = self.lander().land({"lib": "HEAD"})
+        self.assertEqual(result["state"], "landed", self.said)
+        self.assertEqual(git(self.lib_remote, "rev-parse", "main"), commit)
+        self.assertEqual(result["copy"]["state"], "done", self.said)
+        self.assertEqual(self.bucket.objects[self.key("c1")]["body"], b"c1")
+        record = landings.read(self.store, result["landing"])
+        self.assertEqual((record["copy"]["state"], record["copy"]["tries"]), ("done", 1))
+        self.assertTrue(any(line.startswith("store copy: copied landing") for line in self.said), self.said)
+
+    def test_2_a_refused_copy_leaves_the_landing_and_the_next_landing_runs_it_again(self):
+        self.bucket.put(self.key("c2"), b"not these bytes")
+        commit = advance(self.lib, "c2")
+        result = self.lander().land({"lib": "HEAD"})
+        self.assertEqual(result["state"], "landed", self.said)
+        self.assertEqual(git(self.lib_remote, "rev-parse", "main"), commit, "the landing stands")
+        self.assertEqual(result["copy"]["state"], "failed", self.said)
+        self.assertTrue(any("next wb land runs the copy again" in line for line in self.said), self.said)
+        self.assertEqual(landings.read(self.store, result["landing"])["copy"]["state"], "failed")
+
+        del self.bucket.objects[self.key("c2")]  # whoever wrote those bytes takes them away
+        again = self.lander().land({"lib": "HEAD"})
+        self.assertEqual(again["state"], "unchanged")
+        record = landings.read(self.store, result["landing"])
+        self.assertEqual((record["copy"]["state"], record["copy"]["tries"]), ("done", 2), self.said)
+        self.assertEqual(self.bucket.objects[self.key("c2")]["body"], b"c2")
+        self.assertFalse(landings.copies_due(self.store))
+
+    def test_3_a_dry_landing_copies_nothing(self):
+        advance(self.lib, "c3")
+        writes = len(self.bucket.sent("PUT"))
+        result = self.lander().land({"lib": "HEAD"}, dry=True)
+        self.assertEqual(result["state"], "dry", self.said)
+        self.assertNotIn("copy", result)
+        self.assertEqual(len(self.bucket.sent("PUT")), writes)
+        self.assertNotIn(self.key("c3"), self.bucket.objects)
 
 
 if __name__ == "__main__":

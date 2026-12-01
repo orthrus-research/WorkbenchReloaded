@@ -25,6 +25,10 @@ What happens, in order:
    with plumbing in the Set's bare home and becomes the head (pushed fast-forward to the Set's remote when it has
    one; this is the commit point); each set-named branch is fast-forwarded and tagged when --tag names a tag; the
    landing refs are deleted.
+7. When [modules.release.landing] names a store channel, release.land-copy copies the artifacts it lists of each
+   moved line into it, from the Store by the SHA-256 the new set names, so a plain clone pinned to that revision
+   finds them in the mirror. A copy that fails leaves the landing as it is: it is recorded, and the next wb land runs
+   it again.
 
 A failure before the Set moves leaves every branch as it was. A failure after it leaves 'landed, branch behind',
 which the next wb land (or wb work sync) finishes from the record."""
@@ -45,6 +49,7 @@ from .workspace import GIT_ENV, Workspace, WorkspaceError, git
 
 
 SET = "set"  # the Set's own repository, as a ci project
+LAND_COPY = "release.land-copy"  # the store copy a landing makes once its Set moved
 
 
 def _say(text: str):
@@ -133,6 +138,11 @@ class Lander:
             self._drop_refs(record)
             landings.move(self.store, record["id"], "abandoned", refs_dropped=True)
             done.append(f"{record['id']} landing refs removed")
+        for record in landings.copies_due(self.store):
+            if self._copy_ready(record):
+                self.say(f"landing {record['id']} still owes its store copy: running it now")
+                copied = self.copy(record["id"])
+                done.append(f"{record['id']} store copy {copied['state'] if copied else 'not due'}")
         return done
 
     def _ended(self, record: dict) -> bool:
@@ -410,11 +420,64 @@ class Lander:
             self._abandon(record, "the Set moved under the landing")
             raise WorkspaceError("the Set moved while this landing was publishing; wb land again")
         self.export(new, record["set_json"], head=True)
-        record = landings.move(self.store, landing, "set-pushed", revision=new)
+        due = {"copy": {"state": "pending"}} if self._copies(record) else {}
+        record = landings.move(self.store, landing, "set-pushed", revision=new, **due)
         self.say(f"set {new[:12]}: {record['message'].splitlines()[0]}")
         if stop_after == "set":
             return {"state": "set-pushed", "landing": landing, "revision": new}
-        return self.finish(record)
+        result = self.finish(record)
+        copied = self.copy(landing)
+        return {**result, **({"copy": copied} if copied else {})}
+
+    # -- the store copy -----------------------------------------------------------------------------------------
+    def _copies(self, record: dict) -> bool:
+        """Whether this landing owes a store copy: one is configured and it moved a project's line."""
+        release = (self.workspace.values.get("modules") or {}).get("release") or {}
+        return bool((release.get("landing") or {}).get("channel")) and bool(set(record.get("projects") or {}) - {SET})
+
+    def _copy_ready(self, record: dict) -> bool:
+        """Whether a copy still due may run here: a failed one at once; a pending one once the landing's own job has
+        ended, since the CLI that published it runs it next; a running one once its copy job has ended."""
+        copy = record.get("copy") or {}
+        if copy.get("state") == "pending":
+            return self._ended(record)
+        if copy.get("state") != "running" or not copy.get("job"):
+            return True
+        try:
+            return self.client.job(copy["job"]).refresh().state in ("settled", "cancelled", "interrupted")
+        except Exception:  # an unknown job is not running the copy
+            return True
+
+    def copy(self, landing: str) -> dict | None:
+        """Runs the landing's store copy (release.land-copy) when it is due and records how it went; a copy that
+        fails never undoes the landing, and the next wb land runs it again."""
+        from wb_core import landing as landings
+        record = landings.read(self.store, landing) or {}
+        due = record.get("copy") or {}
+        if due.get("state") not in landings.COPY_DUE:
+            return None
+        tries = int(due.get("tries") or 0) + 1
+        job_id = None
+        try:
+            job = self.client.submit(LAND_COPY, {"landing": landing})
+            job_id = job.id
+            landings.move(self.store, landing, record["state"],
+                          copy={**due, "state": "running", "job": job_id, "tries": tries})
+            envelope = job.wait(None)
+            outcome, summary = envelope.get("outcome"), str(envelope.get("summary") or "")
+        except Exception as error:  # the landing stands whatever happens here
+            outcome, summary = "environment", str(error) or type(error).__name__
+        state = "done" if outcome == "ok" else "failed"
+        current = landings.read(self.store, landing) or record
+        landings.move(self.store, landing, current["state"],
+                      copy={"state": state, "job": job_id, "tries": tries, "summary": summary})
+        if state == "done":
+            self.say(f"store copy: {summary}")
+        else:
+            self.say(f"warning: the store copy of landing {landing} did not succeed ({outcome}: {summary}); the "
+                     "landing stands, and the next wb land runs the copy again"
+                     + (f" (wb show {job_id})" if job_id else ""))
+        return {"state": state, "job": job_id, "summary": summary}
 
     def _commit(self, record: dict) -> str:
         """The Set commit, made with plumbing in the bare home: the base's tree with set.json replaced, or, for a

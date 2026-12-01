@@ -22,6 +22,12 @@ when the Store's copy no longer hashes to it. The plan records the set revision 
 release's tag is made at that commit unless ``commit`` is given: the release is the last stage of the pipeline, not
 a rebuild.
 
+``release.land-copy`` is the one copy made without a quote, and it is not a publish under the rule above: it is the
+last step of ``wb land``, which the person runs and which itself pushes to remotes without a quote. It copies only
+the bytes a landed Set revision names for the lines that landing moved, only the artifacts ``[modules.release.landing]``
+lists for each project, and only to a channel of kind ``store``, whose paths are named by SHA-256 and written once.
+A ``release.publish`` to a store channel still waits for a yes.
+
 ``release.status`` reads what a channel holds for a version, compared with local files when given.
 """
 
@@ -40,6 +46,7 @@ from wb_core.module import Context, EnvironmentProblem, ParamError, canonical
 
 from . import channels
 from . import rules as rulebook
+from .mirror import HeldOtherBytes
 from .transport import SAFE_NAME, ChannelError, Http
 
 NOTES_LIMIT = 1 << 20
@@ -396,6 +403,108 @@ def status(ctx: Context, channel: str, version: str, files: list | None = None, 
 # ---------------------------------------------------------------------------------------------
 # shared
 
+def land_copy(ctx: Context, landing: str):
+    """The store copy of one landing: the artifacts [modules.release.landing] lists, of each line the landing moved,
+    from the Store by the SHA-256 its Set revision names, into the configured store channel. Refused unless the
+    landing's Set commit exists. Files already there with the same bytes are kept, so running it again is harmless."""
+    from wb_core import landing as landings
+    root = _store_root(ctx)
+    record = landings.read(root, landing)
+    if record is None:
+        raise ParamError(f"the Store holds no landing {landing}")
+    revision = str(record.get("revision") or "")
+    if record.get("state") not in ("set-pushed", "landed") or not revision:
+        raise ParamError(f"landing {landing} is {record.get('state')}: its Set commit was never made, so it names "
+                         "nothing to copy")
+    wanted = ctx.config.get("landing") or {}
+    channel = str(wanted.get("channel") or "")
+    lists = wanted.get("artifacts") or {}
+    if not channel:
+        ctx.summary(f"no store copy is configured ([modules.release.landing] names no channel), so nothing of "
+                    f"landing {landing} was copied")
+        return {"copied": [], "receipt": {}}
+    if not isinstance(lists, dict) or not all(isinstance(v, list) for v in lists.values()):
+        raise EnvironmentProblem("[modules.release.landing] artifacts must be { <project> = [<artifact>, ...] }")
+    chan = channels.load(ctx.config, channel)
+    if chan.kind != "store":
+        raise EnvironmentProblem(f"[modules.release.landing] channel = {channel!r} is a channel of kind {chan.kind}; "
+                                 "a landing copies only into a channel of kind store")
+    try:
+        doc = json.loads(record.get("set_json") or "")
+    except ValueError:
+        raise EnvironmentProblem(f"landing {landing}'s record carries no readable set.json") from None
+    picked, missing = [], []
+    for project in sorted(record.get("projects") or {}):
+        named = (((doc.get("projects") or {}).get(project) or {}).get("artifacts")) or {}
+        for key in lists.get(project) or []:
+            if key in named:
+                picked.append((project, str(key), named[key]))
+            else:
+                missing.append(f"{project}:{key}")
+    for item in missing:
+        ctx.finding(f"[modules.release.landing] lists {item}, which set {revision[:12]} does not name; it was not "
+                    "copied")
+    moved = ", ".join(sorted(record.get("projects") or {})) or "no line"
+    if not picked:
+        ctx.summary(f"landing {landing} moved {moved}, and [modules.release.landing] lists "
+                    + (f"only {', '.join(missing)}, which its set does not name" if missing else "no artifact of it")
+                    + "; nothing was copied")
+        return {"copied": [], "receipt": {}}
+    folder = ctx.work / "staged"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    sources = []
+    ctx.progress("stage", msg=f"copying {len(picked)} file(s) of set {revision[:12]} out of the Store")
+    for index, (project, key, entry) in enumerate(picked):
+        digest, name = str(entry.get("sha256") or ""), str(entry.get("file") or "")
+        if not SAFE_NAME.match(name):
+            raise EnvironmentProblem(f"{project}:{key}: set {revision[:12]} names the file {name!r}, which is not a "
+                                     "name a channel takes; nothing was copied")
+        kept = _kept(root, digest, name, f"{project}:{key}")
+        source = Source.measure(kept, ctx.host_path(str(kept)), folder / f"{index:02d}-{name}")
+        if source.sha256 != digest:
+            raise EnvironmentProblem(f"{project}:{key}: the Store's copy of {name} hashes to {source.sha256[:12]}, "
+                                     f"and set {revision[:12]} names {digest[:12]}; nothing was copied")
+        source.name = source.local_name = name
+        sources.append(source)
+    _mounted(ctx, chan)
+    token = ctx.secret(chan.secret)
+    key_id = ctx.secret(chan.settings["key_id_secret"])
+    client = channels.client(chan, _http(ctx), token, key_id)
+    receipt = channels.Receipt(channel=chan.name, kind=chan.kind, endpoint=chan.base_url, project=chan.project,
+                               version=landing, job=ctx.job, quote=None, plan_sha256=None, notes_sha256=None)
+    try:
+        client.publish(ctx, {}, sources, "", receipt)
+        receipt.complete = True
+    except HeldOtherBytes as error:
+        receipt.error = _redact(str(error), token, key_id)
+        _receipt(ctx, receipt)
+        ctx.finding(receipt.error)
+        ctx.summary(f"the store copy of landing {landing} was refused: {receipt.error}")
+        return {"copied": [], "receipt": receipt.as_dict()}
+    except BaseException as error:
+        receipt.error = _redact(str(error) or type(error).__name__, token, key_id)
+        _receipt(ctx, receipt)
+        if isinstance(error, ChannelError):
+            raise EnvironmentProblem(f"the store copy of landing {landing} stopped after {len(receipt.files)} of "
+                                     f"{len(sources)} file(s): {receipt.error} (see its receipt); the next wb land "
+                                     "tries again") from None
+        raise
+    _receipt(ctx, receipt)
+    copied = []
+    for (project, key, _), entry in zip(picked, receipt.files):
+        copied.append({"project": project, "artifact": key, "name": entry["name"], "sha256": entry["sha256"],
+                       "url": entry.get("url"), "kept": entry.get("kept"), "verified": entry.get("verified")})
+    differing = [c for c in copied if c["verified"] is False]
+    for item in differing:
+        ctx.finding(f"{item['name']} was copied, but {item['url']} does not serve its bytes")
+    written = sum(1 for c in copied if not c["kept"])
+    ctx.summary(f"copied landing {landing} (set {revision[:12]}: {moved}) to store channel {chan.name}: "
+                f"{written} file(s) written, {len(copied) - written} already there"
+                + (f"; {len(differing)} not served with its bytes" if differing else ""))
+    return {"copied": copied, "receipt": receipt.as_dict()}
+
+
 def _chosen(ctx: Context, files: list | None, spec: str | None, artifacts: list | None, *,
             stage: bool = False) -> tuple[list[Source], dict | None]:
     """The files a publish sends, and the set line they come from: the files given, or with ``set`` the Store's
@@ -414,11 +523,7 @@ def _set_sources(ctx: Context, spec: str, artifacts: list | None, *,
     """The Store's bytes a set line names, checked against the line's SHA-256 and named as the line names them."""
     from wb_core import setfile
     project, _, wanted = spec.partition("@")
-    configured = str(ctx.config.get("store") or "")
-    root = Path(configured)
-    if not configured or not root.is_dir():
-        where = f" at {ctx.host_path(configured)}" if configured else ""
-        raise EnvironmentProblem(f"no Store to publish from{where}: [paths] out names it (<out>/store)")
+    root = _store_root(ctx)
     sets = root.parent / "sets"
     revision = _revision(sets, wanted)
     try:
@@ -457,6 +562,15 @@ def _set_sources(ctx: Context, spec: str, artifacts: list | None, *,
         out.append(source)
     origin = {"revision": revision, "project": project, "commit": str(line.get("commit") or ""), "artifacts": order}
     return out, origin
+
+
+def _store_root(ctx: Context) -> Path:
+    configured = str(ctx.config.get("store") or "")
+    root = Path(configured)
+    if not configured or not root.is_dir():
+        where = f" at {ctx.host_path(configured)}" if configured else ""
+        raise EnvironmentProblem(f"no Store to publish from{where}: [paths] out names it (<out>/store)")
+    return root
 
 
 def _kept(root: Path, digest: str, name: str, what: str) -> Path:
@@ -543,7 +657,7 @@ def _mounted(ctx: Context, chan: channels.Channel):
     needed = [("secret", chan.secret)]
     if chan.kind == "curseforge" and chan.settings.get("status_url"):
         needed.append(("status_secret", chan.settings.get("status_secret")))
-    elif chan.kind == "mirror":
+    elif chan.kind in ("mirror", "store"):
         needed.append(("key_id_secret", chan.settings["key_id_secret"]))
     elif chan.kind == "central":
         from . import central

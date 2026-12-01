@@ -41,6 +41,10 @@ VERIFY_TRIES = 4
 VERIFY_WAIT = 2.0
 
 
+class HeldOtherBytes(ChannelError):
+    """A path the publish would write already holds other bytes: found by the survey, before anything is written."""
+
+
 # ---------------------------------------------------------------------------------------------
 # AWS Signature Version 4
 
@@ -281,9 +285,9 @@ class Mirror(_Client):
             ctx.check_cancel()
             held = self._held(path.key)
             if held is not None and held["sha256"] != path.sha256:
-                raise ChannelError(f"{path.key} already holds other bytes (sha256 {str(held['sha256'])[:12]}, not "
-                                   f"{path.sha256[:12]}); a published path is never replaced, so nothing was "
-                                   "uploaded")
+                raise HeldOtherBytes(f"{path.key} already holds other bytes (sha256 {str(held['sha256'])[:12]}, "
+                                     f"not {path.sha256[:12]}); a published path is never replaced, so nothing was "
+                                     "uploaded")
             plan_of[path.key] = "keep" if held is not None else "write"
         for index, path in enumerate(paths):
             ctx.check_cancel()

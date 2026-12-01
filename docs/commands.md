@@ -186,6 +186,7 @@ Publish built mod artifacts to GitHub releases, Modrinth, CurseForge, Maven repo
 |---|---|---|
 | `release.check` | container | Check files against the publication allow-list, with no network: production JARs (no dev or sources-only JAR), class versions and JVM attributes against the target, declared dependencies, versions that agree; one finding per violation. |
 | `release.publish` | container | Publish one version's files to one channel after an explicit yes on its plan (every file with its SHA-256 and size, the notes' digest, how it is released); asks again if anything differs when it runs, never publishes over a version the channel holds, and leaves a receipt. |
+| `release.land-copy` | container | Copy into the store channel the files a landing's Set revision names for the lines it moved, as [modules.release.landing] lists them: the last step of wb land, which runs it once the Set has moved and again at the next landing while it has not succeeded. A file already there with the same bytes is kept, other bytes are refused before anything is written, each write is conditional and every file is read back. No quote: it copies only bytes a landed Set revision names, to a channel of kind store, so the landing is the yes. |
 | `release.status` | container | What a channel already holds for a version (the release, its files and their digests), compared with local files when given; read-only. |
 
 ### `render`

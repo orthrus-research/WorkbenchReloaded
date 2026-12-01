@@ -10,6 +10,18 @@
   since only then is the container's 127.0.0.1 the loopback wb-host listens on. The CLI, the config and wb-host stay
   on Windows.
 
+- Every landing copies into the Store mirror what a plain clone needs from it. With `[modules.release.landing]`
+  naming a channel of kind `store` and, per project, the artifacts to copy (`artifacts = { orthlib = ["mod",
+  "mcp"] }`), `wb land` runs `release.land-copy` once the branches have moved: the listed artifacts of each line the
+  landing moved, from the Store by the SHA-256 the new set names, to `<prefix>/files/<sha256>/<name>`. A file already
+  there with the same bytes is kept, other bytes are a finding and nothing is written, every write is conditional and
+  every file is read back from the public URL. It takes no quote, since it copies only bytes a landed Set revision
+  names, to a store channel, and the landing is the yes; `release.publish` to a store channel still waits for one. A
+  copy that fails leaves the landing standing: the landing record keeps it as `copy` (pending, running, done or
+  failed), and every `wb land` runs again each copy still due. `--dry` copies nothing; a project not listed is not
+  copied. Before, the mirror was filled by hand with `release.publish set=...`, so a plain clone of a project pinned
+  to a new set revision could not build until someone remembered to copy its siblings' files.
+
 - A tour view may fly a route: `route` names a wb/route/v1 file (`drive.path` writes them; absolute, or beside the
   tour). After the view's capture, `lab.run` hands the route to the client's drive agent through its inbox, waits
   for its `WB ROUTE done` line, then for the capture once the game has settled at the route's end, filed as
