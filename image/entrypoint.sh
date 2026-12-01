@@ -61,7 +61,14 @@ if [ "$(id -u)" = "0" ]; then
     chown "${uid}:${step_gid}" "$steps"
     chmod 2770 "$steps"
     # The shared Gradle home: the step group's, group-writable and setgid (files steps made keep their owner), but for
-    # what Gradle runs, which stays Workbench's and closed to steps.
+    # what Gradle runs, which stays Workbench's and closed to steps. Its parent (the state's cache folder) is made
+    # Workbench's first: on a new state volume mkdir -p would leave it root's, and Workbench could make nothing else
+    # there (its Python environments).
+    parent="$(dirname "$gradle")"
+    if [ ! -d "$parent" ]; then
+      mkdir -p "$parent"
+      chown "${uid}:${gid}" "$parent"
+    fi
     mkdir -p "$gradle"
     chown "${uid}:${step_gid}" "$gradle"
     chmod 2775 "$gradle"
