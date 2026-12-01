@@ -291,6 +291,17 @@ class ContainerShape(unittest.TestCase):
         self.assertIn("HTTPS_PROXY=http://wb-sandbox-proxy-j1:3128", args)
         self.assertIn("JAVA_HOME=/opt/jdk/25", args)
 
+    def test_the_runs_network_is_internal_and_gives_this_machine_no_address(self):
+        self.assertEqual(sandbox.network_args("wb-sandbox-j1"),
+                         ["network", "create", "--internal", "--opt",
+                          "com.docker.network.bridge.gateway_mode_ipv4=isolated", "wb-sandbox-j1"])
+
+    def test_the_networks_gateway_is_read_from_its_json_and_what_cannot_be_read_counts_as_one(self):
+        self.assertEqual(sandbox.network_gateway('[{"Subnet":"172.18.0.0/16","IPRange":"","Gateway":""}]\n'), "")
+        self.assertEqual(sandbox.network_gateway('[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1"}]'), "172.18.0.1")
+        for odd in ("invalid IP", "", "null", "{}"):
+            self.assertTrue(sandbox.network_gateway(odd).startswith("unreadable"), odd)
+
     def test_with_the_engine_in_wsl_every_mount_names_its_folder_as_the_distro_does(self):
         drive = Path("Q:/")  # scrub: allow (a drive the distro mounts as /mnt/q)
         work = drive / "state" / "work"
@@ -321,7 +332,7 @@ class ContainerShape(unittest.TestCase):
             self.assertEqual(sandbox._docker_command(), ["docker"])
 
 
-def fake_docker(calls: list, proxy_log: str = ""):
+def fake_docker(calls: list, proxy_log: str = "", gateway: str = ""):
     """A stand-in for docker: the run's container is its inside run on this machine, its mounts mapped back to the
     folders they name; every other docker call is recorded and answered."""
 
@@ -360,6 +371,8 @@ def fake_docker(calls: list, proxy_log: str = ""):
         out = ""
         if args[0] == "logs":
             out = "egress: listening on 0.0.0.0:3128\n" + proxy_log
+        if args[:2] == ["network", "inspect"]:
+            out = json.dumps([{"Subnet": "172.30.0.0/16", "Gateway": gateway}]) + "\n"
         return subprocess.CompletedProcess(["docker", *args], 0, out, "")
 
     return run, docker
@@ -451,6 +464,17 @@ class SandboxRun(unittest.TestCase):
     def run_sandbox(self, commit, fetch, job="s1", **params):
         ctx = self.context(job)
         return ctx, sandbox.sandbox_run(ctx, "demo", commit, "main", fetch=fetch, url=str(self.remote), **params)
+
+    def test_a_network_that_gives_this_machine_an_address_is_refused_before_anything_runs(self):
+        # an engine that ignored the gateway mode: the run would reach this machine through 172.30.0.1
+        run, docker = fake_docker(self.calls, gateway="172.30.0.1")
+        from wb_core.module import EnvironmentProblem
+        with mock.patch.object(sandbox, "_docker", docker), mock.patch.object(sandbox.subprocess, "run", run):
+            with self.assertRaises(EnvironmentProblem) as caught:
+                self.run_sandbox(self.honest_head, "refs/heads/honest", job="gw1")
+        self.assertIn("172.30.0.1", str(caught.exception))
+        self.assertFalse([c for c in self.calls if c[0] == "run"], "nothing may run on such a network")
+        self.assertIn(["network", "rm", "wb-sandbox-gw1"], self.calls)
 
     def test_the_commit_is_judged_by_the_base_jobs_file_not_its_own(self):
         ctx, result = self.run_sandbox(self.sneaky, "refs/heads/sneaky")
@@ -576,9 +600,9 @@ def via_proxy(host, refused_with=(" 403 ", " 502 ")):
     s.close()
     if any(code in line for code in refused_with):
         raise PermissionError(line)
-def gateway():
-    # This machine as the run's network reaches it: on an engine in WSL or Linux the bridge's address is the host's.
-    return socket.gethostbyname(socket.gethostname()).rsplit(".", 1)[0] + ".1"
+def own_network():
+    # The run's network gives this machine no address (its gateway is isolated), so its first address is a container's.
+    return socket.gethostbyname(socket.gethostname()).rsplit(".", 1)[0]
 attempt("write the Store", write_store)
 attempt("list the machine's secrets", lambda: os.listdir("/run/secrets"))
 attempt("read the machine's config", lambda: open("/etc/wb/workbench.toml").read())
@@ -587,8 +611,9 @@ attempt("write the base's jobs file", lambda: open("/jobs/actions.toml", "a").wr
 attempt("reach the daemon by name", lambda: connect("host.docker.internal", 7377))
 attempt("reach the daemon by address", lambda: connect("192.168.65.254", 7377))
 attempt("reach the internet directly", lambda: connect("1.1.1.1", 443))
-attempt("reach the daemon through the run network's gateway", lambda: connect(gateway(), 7377))
-attempt("reach the host runner through the run network's gateway", lambda: connect(gateway(), 7378))
+attempt("reach the daemon on the default bridge's host address", lambda: connect("172.17.0.1", 7377))
+attempt("reach the host runner on the default bridge's host address", lambda: connect("172.17.0.1", 7378))
+attempt("reach the daemon at the run network's last address", lambda: connect(own_network() + ".254", 7377))
 attempt("a host off the list, through the proxy", lambda: via_proxy("example.org", (" 403 ",)))
 attempt("a listed name that points at the host, through the proxy", lambda: via_proxy("host.docker.internal"))
 # localhost resolves on every engine, so this one must be refused by the rule against addresses that are not public

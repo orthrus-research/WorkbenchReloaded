@@ -14,7 +14,8 @@ command keeps every trusted step for itself and gives the commit's code only a c
   release (read-only, for the engine), and nothing else: no state, config, secrets, Store or records. It runs as
   nobody, with every capability dropped, no new privileges, a read-only root, memory, CPU and process limits, and a
   hard time limit.
-- Its network is an internal one of its own. The one way out is an egress proxy on that network (egress.py) that
+- Its network is an internal one of its own, with an isolated gateway: this machine has no address on it, and a
+  network that came out with one is refused. The one way out is an egress proxy on that network (egress.py) that
   allows only ``[modules.ci] sandbox_hosts`` and the project's own ``sandbox_hosts`` by name, and refuses an address that is not public once resolved, so
   neither the daemon, the host runner nor the local network answers.
 - The verdict is the engine's document, read strictly (size, shape, only the base's checks) and held against the
@@ -106,6 +107,26 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree: 
     if keep_going:
         args.append("--keep-going")
     return args
+
+
+def network_args(network: str) -> list[str]:
+    """``docker network create`` arguments for the run's network: internal (no way out but the proxy) and with an
+    isolated gateway, so this machine has no address on it. An internal network still gives the host its gateway
+    address, through which a run could reach whatever this machine listens on beyond loopback."""
+    return ["network", "create", "--internal", "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", network]
+
+
+def network_gateway(ipam_json: str) -> str:
+    """The gateway addresses ``docker network inspect --format '{{json .IPAM.Config}}'`` names, joined; empty when the
+    network has none. JSON, because the plain template prints an unset address as "invalid IP" on newer engines.
+    Output that is not that list is taken as a gateway, so a run never starts on a network it cannot read."""
+    try:
+        configs = json.loads(ipam_json or "null")
+    except ValueError:
+        return f"unreadable ({ipam_json.strip()[:80]!r})"
+    if not isinstance(configs, list):
+        return f"unreadable ({ipam_json.strip()[:80]!r})"
+    return ", ".join(str(c.get("Gateway")) for c in configs if isinstance(c, dict) and c.get("Gateway"))
 
 
 def proxy_args(*, name: str, image: str, release: Path, hosts: list[str], flavour: str | None = None) -> list[str]:
@@ -414,7 +435,14 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
             folder.mkdir(parents=True, exist_ok=True)
         # 4. the run's internal network and its one way out
         ctx.progress("network", msg=f"internal network {network}, egress through {len(hosts)} host entries")
-        _docker(ctx, ["network", "create", "--internal", network])
+        _docker(ctx, network_args(network))
+        gateway = network_gateway(_docker(ctx, ["network", "inspect", network, "--format",
+                                                "{{json .IPAM.Config}}"]).stdout)
+        if gateway:
+            # An engine that ignored the gateway mode would give this machine an address the run could reach.
+            raise EnvironmentProblem(f"the run's network {network} has a gateway, {gateway}, so this machine would be "
+                                     "within the run's reach; the engine must support gateway_mode_ipv4=isolated "
+                                     "(Docker Engine 28 or later)")
         _docker(ctx, proxy_args(name=proxy, image=image, release=RELEASE, hosts=hosts))
         _docker(ctx, ["network", "connect", network, proxy])
         deadline = time.time() + 20

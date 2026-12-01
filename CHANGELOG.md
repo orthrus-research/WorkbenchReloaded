@@ -7,6 +7,8 @@
   the clone, the base's jobs file, the release (read-only), an output and a home folder, runs as nobody with no
   capabilities, a read-only root, limits and a time limit, and reaches the network only through an egress proxy that
   allows `sandbox_hosts` (`[modules.ci]` and the project's own) by name and refuses an address that is not public.
+  Its network is internal with an isolated gateway, so this machine has no address the run could reach (Docker
+  Engine 28 or later; a network that comes out with a gateway is refused before anything runs).
   The tree is checked out with no system or global git config, its logs are copied out as bounded regular files,
   and the verdict is kept by tree and base under `sandbox_root`, never in the Store or CI's records, so neither a
   landing nor the push gate counts it. Host checks and `{gradle}` checks are refused. It runs docker on the
