@@ -61,6 +61,20 @@ def _unchanged(before: dict[str, str], paths: list[Path]) -> None:
         raise EnvironmentProblem(f"inputs changed while the probes ran: {', '.join(changed)}")
 
 
+def _places(ctx: Context) -> tuple[Path, "step_users.StepUser | None"]:
+    """Where a probe's classes, runs and shared state go, and the step user its JVMs run as. In Workbench's container
+    the JVMs are a project's code, run as the step user, which cannot reach the job's own folders: they go in the
+    job's folder of the steps' area. Elsewhere they go in the job's work folder, as before."""
+    step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+    return (step_users.work_folder(ctx.job, "probe", step) if step else ctx.work), step
+
+
+def _clear(ctx: Context, root: Path, step) -> None:
+    """Removes the steps' area folder ``_places`` gave, the step user's files in it included."""
+    if step is not None:
+        step_users.remove(root, step, run=lambda args: ctx.run(args, timeout=600, log_output=False))
+
+
 def _verdict(run: jvm.Run, marker: str) -> tuple[bool, str]:
     if run.timed_out:
         return False, f"timed out after {run.seconds:.0f} s"
@@ -87,49 +101,53 @@ def jdk_matrix(ctx: Context, sources: list, classpath: list, release: int, jdks:
     compiler_key = compiler or (max(have, key=int) if have else wanted[-1])
     compiler_home = ctx.jdk(compiler_key)
     before = jvm.digests(files + entries)
-    logs, classes = ctx.out / "logs", ctx.work / "classes"
-    ctx.progress("compile", msg=f"{len(files)} source(s), --release {release}, JDK {compiler_key}")
-    compiled = jvm.javac(ctx, compiler_home, release, files, entries, classes, logs / "compile.log")
-    report = {"schema": "wb.probe.jdk-matrix/1", "release": release, "marker": marker,
-              "compiler": {"jdk": compiler_key, "runtime": jvm.runtime(compiler_home)},
-              "classpath": [ctx.host_path(p) for p in entries], "inputs": {ctx.host_path(p): d for p, d in before.items()},
-              "compile": {"exit": compiled.code, "log": "logs/compile.log"}, "runs": []}
-    if compiled.code != 0:
-        ctx.finding(f"the probes do not compile against the class path with --release {release}: "
-                    + (compiled.tail(2) or f"javac exited {compiled.code}"))
+    root, step = _places(ctx)
+    try:
+        logs, classes = ctx.out / "logs", root / "classes"
+        ctx.progress("compile", msg=f"{len(files)} source(s), --release {release}, JDK {compiler_key}")
+        compiled = jvm.javac(ctx, compiler_home, release, files, entries, classes, logs / "compile.log")
+        report = {"schema": "wb.probe.jdk-matrix/1", "release": release, "marker": marker,
+                  "compiler": {"jdk": compiler_key, "runtime": jvm.runtime(compiler_home)},
+                  "classpath": [ctx.host_path(p) for p in entries], "inputs": {ctx.host_path(p): d for p, d in before.items()},
+                  "compile": {"exit": compiled.code, "log": "logs/compile.log"}, "runs": []}
+        if compiled.code != 0:
+            ctx.finding(f"the probes do not compile against the class path with --release {release}: "
+                        + (compiled.tail(2) or f"javac exited {compiled.code}"))
+            path = _report(ctx, report)
+            return {"passed": False, "compiled": False, "jdks": {}, "runs": [], "report": ctx.host_path(path)}
+        path_list = os.pathsep.join(str(p) for p in [classes, *entries])
+        total = len(homes) * len(probes)
+        for key, home in homes.items():
+            for source, main in probes:
+                ctx.check_cancel()
+                ctx.progress("run", len(report["runs"]) / total, f"{main} on JDK {key}")
+                work = root / "runs" / f"{key}-{main}"
+                work.mkdir(parents=True, exist_ok=True)
+                log = f"logs/{key}-{main}.log"
+                done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
+                                     *_fill(args, work=work)], timeout=timeout, cwd=work, log=ctx.out / log,
+                               as_step=True)
+                passed, why = _verdict(done, marker)
+                report["runs"].append({"jdk": key, "runtime": jvm.runtime(home), "probe": main, "source": source.name,
+                                       "exit": done.code, "passed": passed, "why": why, "seconds": done.seconds,
+                                       "log": log})
+                ctx.measure("probe_seconds", done.seconds, unit="s", jdk=key, probe=main)
+                if not passed:
+                    ctx.finding(f"JDK {key}: {main} {why}")
+        _unchanged(before, files + entries)
+        per_jdk = {key: all(r["passed"] for r in report["runs"] if r["jdk"] == key) for key in homes}
+        report["jdks"] = per_jdk
         path = _report(ctx, report)
-        return {"passed": False, "compiled": False, "jdks": {}, "runs": [], "report": ctx.host_path(path)}
-    path_list = os.pathsep.join(str(p) for p in [classes, *entries])
-    total = len(homes) * len(probes)
-    for key, home in homes.items():
-        for source, main in probes:
-            ctx.check_cancel()
-            ctx.progress("run", len(report["runs"]) / total, f"{main} on JDK {key}")
-            work = ctx.work / "runs" / f"{key}-{main}"
-            work.mkdir(parents=True, exist_ok=True)
-            log = f"logs/{key}-{main}.log"
-            done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
-                                 *_fill(args, work=work)], timeout=timeout, cwd=work, log=ctx.out / log,
-                           as_step=True)
-            passed, why = _verdict(done, marker)
-            report["runs"].append({"jdk": key, "runtime": jvm.runtime(home), "probe": main, "source": source.name,
-                                   "exit": done.code, "passed": passed, "why": why, "seconds": done.seconds,
-                                   "log": log})
-            ctx.measure("probe_seconds", done.seconds, unit="s", jdk=key, probe=main)
-            if not passed:
-                ctx.finding(f"JDK {key}: {main} {why}")
-    _unchanged(before, files + entries)
-    per_jdk = {key: all(r["passed"] for r in report["runs"] if r["jdk"] == key) for key in homes}
-    report["jdks"] = per_jdk
-    path = _report(ctx, report)
-    if ctx.outcome == "ok":
-        ctx.summary(f"{len(probes)} probe(s) passed on JDK {', '.join(homes)} (--release {release})")
-    return {"passed": ctx.outcome == "ok", "compiled": True, "jdks": per_jdk,
-            "runs": [{k: r[k] for k in ("jdk", "probe", "exit", "passed", "why")} for r in report["runs"]],
-            "report": ctx.host_path(path)}
+        if ctx.outcome == "ok":
+            ctx.summary(f"{len(probes)} probe(s) passed on JDK {', '.join(homes)} (--release {release})")
+        return {"passed": ctx.outcome == "ok", "compiled": True, "jdks": per_jdk,
+                "runs": [{k: r[k] for k in ("jdk", "probe", "exit", "passed", "why")} for r in report["runs"]],
+                "report": ctx.host_path(path)}
 
 
-# -- probe.api-consumer -----------------------------------------------------------------------------
+    # -- probe.api-consumer -----------------------------------------------------------------------------
+    finally:
+        _clear(ctx, root, step)
 def _forbidden(api: Path, forbid: list[str]) -> list[str]:
     """Classes of the API JAR that refer to a forbidden package, as the audit reads references."""
     from orthrus_tools import classfile
@@ -189,41 +207,44 @@ def api_consumer(ctx: Context, api: str, consumer: list, libraries: list, releas
     report["missing"] = _missing(ctx, home, api_jar, libs, release, logs / "jdeps.log", timeout) if links else None
     for line in (report["missing"] or [])[:20]:
         ctx.finding(f"the API JAR depends on a class nothing provides: {line}")
-    classes = ctx.work / "consumer"
-    ctx.progress("compile", msg=f"{main} against the API JAR alone, --release {release}")
-    compiled = jvm.javac(ctx, home, release, files, [api_jar, *libs], classes, logs / "compile.log")
-    report["compile"] = {"exit": compiled.code, "log": "logs/compile.log"}
-    report["phases"] = []
-    if compiled.code != 0:
-        ctx.finding("the consumer does not compile against the API JAR alone: "
-                    + (compiled.tail(2) or f"javac exited {compiled.code}"))
-    else:
-        state = ctx.work / "state"
-        state.mkdir(parents=True, exist_ok=True)
-        step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
-        if step is not None:  # the phases' shared state, which their JVMs (the step user) write
-            step_users.shared_folder(state, step)
-        path_list = os.pathsep.join(str(p) for p in [classes, api_jar, *libs])
-        for index, phase in enumerate(phases, 1):
-            ctx.check_cancel()
-            ctx.progress("run", (index - 1) / len(phases), f"phase {phase} in a fresh JVM")
-            work = ctx.work / "phases" / f"{index}-{phase}"
-            work.mkdir(parents=True, exist_ok=True)
-            log = f"logs/{index}-{phase}.log"
-            done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
-                                 *_fill(args, phase=phase, state=state, api=api_jar, work=work)],
-                           timeout=timeout, cwd=work, log=ctx.out / log, as_step=True)
-            passed, why = _verdict(done, marker)
-            report["phases"].append({"phase": phase, "exit": done.code, "passed": passed, "why": why,
-                                     "seconds": done.seconds, "log": log})
-            if not passed:
-                ctx.finding(f"phase {phase}: {main} {why}")
-                break  # a later phase builds on this one
-    _unchanged(before, [api_jar, *libs, *files])
-    path = _report(ctx, report)
-    if ctx.outcome == "ok":
-        ctx.summary(f"{main} compiled against the API JAR alone (--release {release}) and passed "
-                    f"{len(phases)} phase(s) in fresh JVMs on JDK {jdk}")
-    return {"passed": ctx.outcome == "ok", "compiled": compiled.code == 0,
-            "phases": [{k: p[k] for k in ("phase", "exit", "passed", "why")} for p in report["phases"]],
-            "missing": report["missing"] or [], "forbidden": report["forbidden"], "report": ctx.host_path(path)}
+    root, step = _places(ctx)
+    try:
+        classes = root / "consumer"
+        ctx.progress("compile", msg=f"{main} against the API JAR alone, --release {release}")
+        compiled = jvm.javac(ctx, home, release, files, [api_jar, *libs], classes, logs / "compile.log")
+        report["compile"] = {"exit": compiled.code, "log": "logs/compile.log"}
+        report["phases"] = []
+        if compiled.code != 0:
+            ctx.finding("the consumer does not compile against the API JAR alone: "
+                        + (compiled.tail(2) or f"javac exited {compiled.code}"))
+        else:
+            state = root / "state"
+            state.mkdir(parents=True, exist_ok=True)
+            if step is not None:  # the phases' shared state, which their JVMs (the step user) write
+                step_users.shared_folder(state, step)
+            path_list = os.pathsep.join(str(p) for p in [classes, api_jar, *libs])
+            for index, phase in enumerate(phases, 1):
+                ctx.check_cancel()
+                ctx.progress("run", (index - 1) / len(phases), f"phase {phase} in a fresh JVM")
+                work = root / "phases" / f"{index}-{phase}"
+                work.mkdir(parents=True, exist_ok=True)
+                log = f"logs/{index}-{phase}.log"
+                done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
+                                     *_fill(args, phase=phase, state=state, api=api_jar, work=work)],
+                               timeout=timeout, cwd=work, log=ctx.out / log, as_step=True)
+                passed, why = _verdict(done, marker)
+                report["phases"].append({"phase": phase, "exit": done.code, "passed": passed, "why": why,
+                                         "seconds": done.seconds, "log": log})
+                if not passed:
+                    ctx.finding(f"phase {phase}: {main} {why}")
+                    break  # a later phase builds on this one
+        _unchanged(before, [api_jar, *libs, *files])
+        path = _report(ctx, report)
+        if ctx.outcome == "ok":
+            ctx.summary(f"{main} compiled against the API JAR alone (--release {release}) and passed "
+                        f"{len(phases)} phase(s) in fresh JVMs on JDK {jdk}")
+        return {"passed": ctx.outcome == "ok", "compiled": compiled.code == 0,
+                "phases": [{k: p[k] for k in ("phase", "exit", "passed", "why")} for p in report["phases"]],
+                "missing": report["missing"] or [], "forbidden": report["forbidden"], "report": ctx.host_path(path)}
+    finally:
+        _clear(ctx, root, step)

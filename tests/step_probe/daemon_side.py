@@ -151,4 +151,54 @@ report["env_writable_by_step"] = actions.run_step(
     ["sh", "-c", f"touch {folder}/pyvenv.cfg 2>/dev/null || touch {folder}/bin/planted"], Path("/tmp/probe-envw.log"),
     tree, env, base={}, stop=threading.Event(), user=(uid, gid))[0] == 0
 report["env_ready"] = (folder / "ready").exists()
+
+# probe and the world sampler, run for real by Workbench's code with a job's folders under the state's closed jobs/:
+# the step user must get what it reads (classes, run folders, the windows file) in the steps' area, or it cannot run
+# at all, as it could not live before this was so
+sys.path.insert(0, str(SRC / "modules/probe"))
+sys.path.insert(0, str(SRC / "modules/world"))
+from wb_core.module import Context, EnvironmentProblem  # noqa: E402
+
+
+def job_context(job: str) -> Context:
+    folder = Path("/var/lib/wb/jobs") / job
+    return Context({"job": job, "command": "probe", "module": "probe", "machine": "container",
+                    "work": str(folder / "work"), "out": str(folder / "out"), "module_config": {},
+                    "jdks": {"26": "/opt/jdk/26"}}, lambda *a, **k: None)
+
+
+from wb_probe import commands as probes  # noqa: E402
+
+source = Path("/tmp/probe-src/StepProbe.java")
+source.parent.mkdir(parents=True, exist_ok=True)
+source.write_text("public class StepProbe { public static void main(String[] a) throws Exception {\n"
+                  "  String uid = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(\"/proc/self/status\")));\n"
+                  "  System.out.println(uid.contains(\"Uid:\\t1100\") ? \"PROBE_OK as the step user\" : \"not the step user\"); } }\n")
+try:
+    matrix = probes.jdk_matrix(job_context("jprobe"), [str(source)], [], 17, ["26"], "", "PROBE_OK", [], [], 60)
+    report["probe_passed"], report["probe_why"] = matrix["passed"], [r["why"] for r in matrix["runs"]]
+except Exception as error:  # noqa: BLE001 - recorded, the test says what it expected
+    report["probe_passed"], report["probe_why"] = False, [f"{type(error).__name__}: {error}"]
+report["probe_area_left"] = (Path(os.environ.get("WB_STEPS_DIR", "/var/lib/wb-steps")) / "jobs" / "jprobe" / "probe").exists()
+
+from wb_world import sampler  # noqa: E402
+
+sampler_dir = Path("/tmp/probe-sampler")
+sampler_dir.mkdir(parents=True, exist_ok=True)
+(sampler_dir / "fake_sampler.py").write_text(
+    "import os, sys\n"
+    "try:\n"
+    "    open(sys.argv[1], encoding='utf-8').read(); said = 'READ-WINDOWS'\n"
+    "except OSError as error:\n"
+    "    said = 'NO-WINDOWS ' + type(error).__name__\n"
+    "print(f'uid={os.getuid()} {said}', flush=True)\n"
+    "sys.exit(3)\n")
+window = sampler.parse_window({"name": "w", "seed": 1, "columns": [0, 0, 8, 8], "layers": ["height"]}, {}, "probe")
+try:
+    sampler.run(job_context("jworld"), ["python3", "fake_sampler.py", "{windows}", "{out}"], sampler_dir, [window],
+                number=1, threads=1, order="forward", label="probe")
+    report["sampler_said"] = "the stand-in sampler unexpectedly passed"
+except EnvironmentProblem as error:
+    report["sampler_said"] = str(error)
+
 print(json.dumps(report))

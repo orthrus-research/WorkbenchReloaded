@@ -141,6 +141,12 @@ class InTheContainer(unittest.TestCase):
         self.assertTrue(report["env_runs_as_step"], context)
         self.assertFalse(report["env_writable_by_step"], context)
         self.assertTrue(report["env_ready"], context)
+        # probe and the world sampler, run for real with a job's folders under the closed jobs/: the step user gets what it
+        # reads in the steps' area (before, the probe could not load its own class and the sampler its windows file)
+        self.assertTrue(report["probe_passed"], context)
+        self.assertEqual(report["probe_why"], ["passed"], context)
+        self.assertFalse(report["probe_area_left"], context)
+        self.assertIn("uid=1100 READ-WINDOWS", report["sampler_said"], context)
 
 
 if __name__ == "__main__":
