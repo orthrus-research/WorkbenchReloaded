@@ -744,11 +744,15 @@ class Session:
         limit = float(self.p.get("limit") or 4 * 3600)
         deadline = time.monotonic() + limit
         observed = time.monotonic()
+        pending = ""  # a line still being written: the file's end, with no newline yet
         with commands.open(encoding="utf-8") as stream:
             while all(side.alive() for side in self.sides.values()):
                 self.ctx.check_cancel()
-                for line in stream:
-                    line = line.strip()
+                for chunk in stream:
+                    if not chunk.endswith("\n"):
+                        pending += chunk  # read while it was written: the rest comes on a later pass
+                        continue
+                    line, pending = (pending + chunk).strip(), ""
                     if line == "client" or line.startswith("client "):
                         self.relay.add(line[len("client"):])
                     elif line:
@@ -764,6 +768,11 @@ class Session:
                     self.ctx.finding(f"the open session reached its limit ({processes.span(limit)}); stopped")
                     break
                 time.sleep(0.5)
+        # The client may answer its last requests and exit within one pass of the loop (a fixture quits on "quit"):
+        # collect what came after the last pass, or the record would lose those answers.
+        self.relay.pump(post_next=False)
+        self.record["channel"]["requests"] = list(self.relay.records)
+        write_json(self.folder / SESSION, self.record)
         server = self.sides["server"]
         if not server.alive():
             raise Failed(f"the server exited {server.process.returncode} while the game was open", "server")
