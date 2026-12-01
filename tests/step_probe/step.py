@@ -53,6 +53,14 @@ def tries(path: str, data: bytes = b"x", append: bool = False) -> bool:
         return False
 
 
+def renames(path: str) -> bool:
+    try:
+        os.rename(path, path + ".moved")
+        return True
+    except OSError:
+        return False
+
+
 def lists(path: str) -> bool:
     try:
         os.listdir(path)
@@ -88,8 +96,11 @@ print(json.dumps({
     "writes_tree": tries(os.environ["PROBE_TREE"] + "/build.out"),
     "writes_tracked": tries(os.environ["PROBE_TREE"] + "/README.md", b"changed\n"),
     "writes_home": tries(os.environ["PROBE_HOME"] + "/.cache"),
-    "writes_gradle_home": tries("/var/lib/wb/cache/gradle/probe"),
-    "writes_gradle_init": tries("/var/lib/wb/cache/gradle/init.d/evil.gradle"),
+    "writes_gradle_home": tries(os.environ["PROBE_GRADLE_HOME"] + "/probe"),
+    "writes_gradle_init": tries(os.environ["PROBE_GRADLE_HOME"] + "/init.d/evil.gradle"),
+    "writes_gradle_properties": tries(os.environ["PROBE_GRADLE_HOME"] + "/gradle.properties", b"\norg.gradle.x=1\n", True),
+    "replaces_gradle_init": renames(os.environ["PROBE_GRADLE_HOME"] + "/init.d"),
+    "writes_shared_gradle": tries("/var/lib/wb/cache/gradle/probe"),
     "lists_state": lists("/var/lib/wb"), "lists_jobs": lists("/var/lib/wb/jobs"), "lists_logs": lists("/var/lib/wb/logs"),
     "reads_db": reads("/var/lib/wb/db/wb.sqlite"), "reads_job_output": reads("/var/lib/wb/jobs/j0/out/result.txt"),
     "reads_install_id": reads("/var/lib/wb/install-id"), "imports_release_tools": imports_release_tools(),

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ from harness import REPO  # noqa: E402
 for folder in ("modules/tools", "modules/build", "modules/lab", "modules/ci", "host"):
     sys.path.insert(0, str(REPO / folder))
 
+from wb import config as wbconfig  # noqa: E402
 from wb import platform  # noqa: E402
 from wb_ci import commands as ci  # noqa: E402
 from wb_core import settings  # noqa: E402
@@ -63,6 +65,20 @@ class StepUser(unittest.TestCase):
             self.assertEqual(ci._step_user(), expected)
 
 
+def _store_gradle() -> Path | None:
+    """A Gradle distribution for the part of the check that runs Gradle as step users: WB_STEP_TEST_GRADLE, else the
+    newest in this machine's Store (the paths config's out, then store/gradle), else none, and that part is skipped."""
+    named = os.environ.get("WB_STEP_TEST_GRADLE")
+    if named:
+        return Path(named)
+    try:
+        out = tomllib.loads((wbconfig.default_folder() / "paths.toml").read_text(encoding="utf-8")).get("out")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    found = sorted(Path(out).glob("store/gradle/*/*/bin/gradle")) if out else []
+    return found[-1].parent.parent if found else None
+
+
 def _container_ready() -> str | None:
     if os.environ.get("WB_STEP_TEST") == "0":
         return "WB_STEP_TEST=0"
@@ -95,6 +111,8 @@ class InTheContainer(unittest.TestCase):
         (config / "run" / "token").write_text(markers["config_token"], encoding="ascii")
         (config / "secrets" / "release_mirror_secret").write_text(markers["config_secret"], encoding="ascii")
         path = platform.engine_path
+        gradle = _store_gradle()
+        gradle_args = ["-v", f"{path(gradle)}:/gradle:ro", "-e", "PROBE_GRADLE=/gradle/bin/gradle"] if gradle else []
         # --init as the compose file has it (init: true): something reaps what a stopped step leaves
         args = [*platform.docker_command(), "run", "--rm", "--init", "--name", f"wb-step-user-{secrets.token_hex(4)}",
                 "-e", "WB_CODE_SCRIPT=/probe/code-stub.sh", "-e", f"PROBE_MARKERS={','.join(markers.values())}",
@@ -103,7 +121,7 @@ class InTheContainer(unittest.TestCase):
                 "-v", f"{path(root / 'wb_token')}:/run/wb/secrets/wb_token:ro",
                 "-v", f"{path(root / 'vast_api_key')}:/run/wb/secrets/vast_api_key:ro",
                 "-v", f"{path(config)}:/run/wb/config:ro",
-                "-v", f"{path(REPO)}:/src:ro", "-v", f"{path(PROBE)}:/probe:ro",
+                "-v", f"{path(REPO)}:/src:ro", "-v", f"{path(PROBE)}:/probe:ro", *gradle_args,
                 "--entrypoint", "sh", IMAGE, "/src/image/entrypoint.sh", "python3", "/probe/daemon_side.py"]
         done = subprocess.run(args, capture_output=True, text=True, timeout=600)
         line = next((l for l in reversed(done.stdout.splitlines()) if l.startswith("{")), None)
@@ -122,10 +140,14 @@ class InTheContainer(unittest.TestCase):
         self.assertEqual(step["secrets_found"], [], context)
         for reach in ("lists_private", "lists_etc_wb", "lists_run_secrets"):
             self.assertFalse(step[reach], f"{reach}: {context}")
-        for denied in ("writes_state", "writes_git_config", "writes_git_hook", "writes_gradle_init"):
+        for denied in ("writes_state", "writes_git_config", "writes_git_hook", "writes_gradle_init",
+                       "writes_gradle_properties", "replaces_gradle_init", "writes_shared_gradle"):
             self.assertFalse(step[denied], f"{denied}: {context}")
         for allowed in ("writes_tree", "writes_tracked", "writes_home", "writes_gradle_home"):
             self.assertTrue(step[allowed], f"{allowed}: {context}")
+        # the job's user has a Gradle home of its own, Workbench's and sticky, in the area beside the shared home
+        self.assertEqual(report["gradle_home"], "/var/lib/wb/cache/gradle-steps/1101", context)
+        self.assertEqual(report["gradle_home_mode"], "0o3770", context)
         # Workbench's state: passed through, never listed; what the daemon writes later in its private folders and the
         # install id it makes stay its own, while the release's tools still import
         self.assertEqual((report["state_mode"], report["install_id_mode"]), ("0o711", "0o600"), context)
@@ -164,6 +186,18 @@ class InTheContainer(unittest.TestCase):
         # a user given back with something still running as it: the next run takes it and stops that first
         self.assertEqual(report["reused_uid"], 1102, context)
         self.assertTrue(report["leftover_stopped"], context)
+        # Gradle itself, when this machine has the set's Gradle: two users of the pool build in turn, each in its own
+        # home, the shared one their read-only dependency cache; in the shared home (Workbench's, and read-only to
+        # steps) the step user's Gradle cannot start, as no container build could while steps used it
+        if gradle is None:
+            self.skipTest("no Gradle distribution (WB_STEP_TEST_GRADLE, or the Store's): Gradle as step users not run")
+        builds = report["gradle"]
+        self.assertEqual(report["gradle_users"][0], 1101, context)
+        self.assertNotEqual(report["gradle_users"][1], 1101, context)
+        for run in ("first", "second", "first_again"):
+            self.assertEqual(builds[run][0], 0, f"{run}: {context}")
+        self.assertNotEqual(builds["first_in_shared_home"][0], 0, context)
+        self.assertEqual(report["gradle_ro_cache"], {"GRADLE_RO_DEP_CACHE": "/var/lib/wb/cache/gradle/caches"}, context)
 
 
 if __name__ == "__main__":

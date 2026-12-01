@@ -52,11 +52,36 @@ subprocess.run([*git, "init", "-q"], check=True)
 subprocess.run([*git, "add", "-A"], check=True)
 subprocess.run([*git, "commit", "-q", "-m", "probe"], check=True)
 ci._open_to_steps(tree, gid)
-# as _gradle_home does before any step runs: what Gradle runs from its home is Workbench's and closed to steps
-gradle = Path("/var/lib/wb/cache/gradle")
-(gradle / "init.d").mkdir(parents=True, exist_ok=True)
-(gradle / "init.d" / "workbench.gradle").write_text("// Workbench's\n")
-ci._close_to_steps(gradle / "init.d")
+# The Gradle home, as ci.run makes it before any step runs: the shared home laid out as a live one is, everything in
+# it Workbench's (its daemon folder too, which Gradle sets to 700 and only an owner may), and the job's user given a
+# home of its own by _gradle_home, with what Gradle runs from it Workbench's and closed to steps
+from wb_core.module import Context as GradleContext  # noqa: E402
+
+shared_gradle = Path("/var/lib/wb/cache/gradle")
+(shared_gradle / "daemon" / "9.8.1").mkdir(parents=True, exist_ok=True)
+(shared_gradle / "caches" / "modules-2").mkdir(parents=True, exist_ok=True)
+ci._serve_repository = lambda ctx, home: {}  # toolchain's rescue repository is not this check's
+
+
+def gradle_ctx() -> GradleContext:
+    return GradleContext({"job": "jgradle", "command": "run", "module": "ci", "machine": "container",
+                          "work": "/tmp/jgradle/work", "out": "/tmp/jgradle/out", "module_config": {},
+                          "jdks": {"26": "/opt/jdk/26"}}, lambda *a, **k: None)
+
+
+def gradle_home_of(who) -> Path:
+    """The Gradle home _gradle_home gives ``who``, as the job that took that user would get it."""
+    taken = step_users._taken
+    step_users._taken = who
+    try:
+        return ci._gradle_home(gradle_ctx())[0]
+    finally:
+        step_users._taken = taken
+
+
+gradle_home = gradle_home_of(user)
+report["gradle_home"] = str(gradle_home)
+report["gradle_home_mode"] = oct(gradle_home.stat().st_mode & 0o7777)
 home = step_users.passage(steps / "homes", user) / "probe-j1"
 home.mkdir(parents=True)
 os.chown(home, -1, gid)
@@ -85,7 +110,7 @@ report["state_mode"] = oct(state.stat().st_mode & 0o777)
 
 log = Path("/tmp/probe-step.log")
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "PROBE_MARKERS": os.environ["PROBE_MARKERS"],
-       "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools)}
+       "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools), "PROBE_GRADLE_HOME": str(gradle_home)}
 code = actions.run_step(["python3", "/probe/step.py"], log, tree, env, base={}, stop=threading.Event(),
                         user=engine_user)[0]
 lines = log.read_text().splitlines()
@@ -255,4 +280,42 @@ time.sleep(0.5)
 report["reused_uid"] = again.uid
 report["leftover_stopped"] = leftover.poll() is not None
 leftover.kill()
+# Gradle itself, when the set's Gradle is mounted: the job's user, the second run's user, then the first again, each in
+# its own home with the shared home as its read-only dependency cache; and, as the control, the first user in the shared
+# home, which fails as it did live ("Could not set file mode 700" on the daemon folder Workbench made)
+gradle_bin = os.environ.get("PROBE_GRADLE")
+if gradle_bin:
+    def gradle_build(who, home: Path, label: str):
+        work_g = step_users.passage(steps / "trees", who) / f"gradle-{label}"
+        project = work_g / "P"
+        (project / "src" / "main" / "java" / "p").mkdir(parents=True)
+        os.chown(work_g, -1, who.gid)
+        os.chmod(work_g, 0o2750)
+        (project / "settings.gradle").write_text("rootProject.name = 'probe'\n")
+        (project / "build.gradle").write_text("plugins { id 'java' }\n"
+                                              "java { toolchain { languageVersion = JavaLanguageVersion.of(26) } }\n")
+        (project / "src" / "main" / "java" / "p" / "A.java").write_text("package p; public class A {}\n")
+        ci._open_to_steps(project, who.gid)
+        genv = {"PATH": os.environ["PATH"], "HOME": str(project), "JAVA_HOME": "/opt/jdk/26",
+                "GRADLE_USER_HOME": str(home), **ci._read_only_cache(gradle_ctx(), home)}
+        out = Path(f"/tmp/probe-gradle-{label}.log")
+        code = actions.run_step(["sh", gradle_bin, "--no-daemon", "-q", "--stacktrace", "build", "--console=plain"], out, project, genv,
+                                base={}, stop=threading.Event(), user=who.engine_user)[0]
+        text = out.read_text(errors="replace") if out.exists() else ""
+        lines_g = [l.strip() for l in text.splitlines()]
+        at = max((i for i, l in enumerate(lines_g) if l.startswith("Caused by")), default=0)
+        wrong = lines_g[at:at + 9]
+        return [code, wrong]
+
+    second = step_users.take(steps, step_users.pool(), user.group, wait=0)
+    report["gradle"] = {
+        "first": gradle_build(user, gradle_home, "first"),
+        "second": gradle_build(second, gradle_home_of(second), "second"),
+        "first_again": gradle_build(user, gradle_home, "first-again"),
+        "first_in_shared_home": gradle_build(user, shared_gradle, "shared"),
+    }
+    report["gradle_users"] = [user.uid, second.uid]
+    report["gradle_ro_cache"] = ci._read_only_cache(gradle_ctx(), gradle_home)
+    step_users.release(second)
+
 print(json.dumps(report))
