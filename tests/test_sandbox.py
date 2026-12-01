@@ -270,13 +270,16 @@ class Logs(unittest.TestCase):
 class ContainerShape(unittest.TestCase):
     def test_the_container_gets_five_mounts_no_capabilities_and_an_internal_network(self):
         args = sandbox.container_args(name="box", network="wb-sandbox-j1", image="img", release=Path("/rel"),
-                                      tree=Path("/w/tree/demo"), project_dir="demo", jobs=Path("/w/jobs/actions.toml"),
-                                      out=Path("/w/out"), home=Path("/w/home"), proxy="wb-sandbox-proxy-j1", jdk="25",
+                                      tree_volume="wb-sandbox-tree-j1", project_dir="demo",
+                                      jobs=Path("/w/jobs/actions.toml"), out=Path("/w/out"),
+                                      home_volume="wb-sandbox-home-j1", proxy="wb-sandbox-proxy-j1", jdk="25",
                                       memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False,
                                       flavour="native")
         text = " ".join(args)
         mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
         self.assertEqual(len(mounts), 5)
+        self.assertIn("type=volume,source=wb-sandbox-tree-j1,target=/work/demo", mounts)
+        self.assertIn("type=volume,source=wb-sandbox-home-j1,target=/sandbox/home", mounts)
         self.assertEqual(sorted(m.split("target=")[1].split(",")[0] for m in mounts),
                          ["/jobs", "/opt/wb/release", "/out", "/sandbox/home", "/work/demo"])
         self.assertTrue(all(m.endswith(",readonly") for m in mounts if "/jobs" in m or "/opt/wb/release" in m))
@@ -290,6 +293,21 @@ class ContainerShape(unittest.TestCase):
         self.assertIn("--no-healthcheck", args)
         self.assertIn("HTTPS_PROXY=http://wb-sandbox-proxy-j1:3128", args)
         self.assertIn("JAVA_HOME=/opt/jdk/25", args)
+
+    def test_the_volumes_are_filled_with_no_network_by_root_only_to_hand_them_to_nobody(self):
+        args = sandbox.populate_args(image="img", clone=Path("/w/tree/demo"), tree_volume="tv", home_volume="hv",
+                                     flavour="native")
+        pairs = [args[i:i + 2] for i in range(len(args) - 1)]
+        for wanted in (["--network", "none"], ["--user", "0:0"], ["--cap-drop", "ALL"],
+                       ["--security-opt", "no-new-privileges"]):
+            self.assertIn(wanted, pairs)
+        self.assertEqual(sorted(args[i + 1] for i, a in enumerate(args) if a == "--cap-add"),
+                         ["CHOWN", "DAC_OVERRIDE", "FOWNER"])
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--mount"],
+                         [f"type=bind,source={Path('/w/tree/demo')},target=/src,readonly", "type=volume,source=tv,target=/tree",
+                          "type=volume,source=hv,target=/home"])
+        self.assertEqual(args[-1], "cp -a /src/. /tree/ && chown -hR 65534:65534 /tree /home")
+        self.assertEqual(sandbox.volume_names("j1"), ("wb-sandbox-tree-j1", "wb-sandbox-home-j1"))
 
     def test_the_runs_network_is_internal_and_gives_this_machine_no_address(self):
         self.assertEqual(sandbox.network_args("wb-sandbox-j1"),
@@ -307,20 +325,24 @@ class ContainerShape(unittest.TestCase):
         work = drive / "state" / "work"
         common = dict(name="box", network="n", image="img", project_dir="demo", proxy="p", jdk="", memory_gb=1, cpus=1,
                       targets=["strict"], requirements=[], keep_going=False, flavour="wsl")
-        args = sandbox.container_args(release=drive / "wb" / "release", tree=work / "tree" / "demo",
-                                      jobs=work / "jobs" / "actions.toml", out=work / "out", home=work / "home",
+        args = sandbox.container_args(release=drive / "wb" / "release", tree_volume="tv",
+                                      jobs=work / "jobs" / "actions.toml", out=work / "out", home_volume="hv",
                                       **common)
-        sources = sorted(args[i + 1].split("source=")[1].split(",")[0] for i, a in enumerate(args) if a == "--mount")
-        self.assertEqual(sources, ["/mnt/q/state/work/home", "/mnt/q/state/work/jobs", "/mnt/q/state/work/out",
-                                   "/mnt/q/state/work/tree/demo", "/mnt/q/wb/release"])
+        sources = sorted(args[i + 1].split("source=")[1].split(",")[0] for i, a in enumerate(args)
+                         if a == "--mount" and args[i + 1].startswith("type=bind"))
+        self.assertEqual(sources, ["/mnt/q/state/work/jobs", "/mnt/q/state/work/out", "/mnt/q/wb/release"])
+        filled = sandbox.populate_args(image="img", clone=work / "tree" / "demo", tree_volume="tv", home_volume="hv",
+                                       flavour="wsl")
+        self.assertIn("type=bind,source=/mnt/q/state/work/tree/demo,target=/src,readonly", filled)
         proxy = sandbox.proxy_args(name="p", image="img", release=drive / "wb" / "release", hosts=["a.org"],
                                    flavour="wsl")
         self.assertIn("type=bind,source=/mnt/q/wb/release,target=/opt/wb/release,readonly", proxy)
         # A folder the distro cannot reach is the machine's problem, said by name, not a crash.
         from wb_core.module import EnvironmentProblem
         with self.assertRaises(EnvironmentProblem) as caught:
-            sandbox.container_args(release=drive / "wb" / "release", tree=Path("//server/share/tree/demo"),
-                                   jobs=work / "jobs" / "actions.toml", out=work / "out", home=work / "home", **common)
+            sandbox.container_args(release=drive / "wb" / "release", tree_volume="tv",
+                                   jobs=Path("//server/share/jobs/actions.toml"), out=work / "out", home_volume="hv",
+                                   **common)
         self.assertIn("sandbox_root", str(caught.exception))
 
     def test_docker_runs_through_wsl_when_the_engine_is_there(self):
@@ -334,7 +356,17 @@ class ContainerShape(unittest.TestCase):
 
 def fake_docker(calls: list, proxy_log: str = "", gateway: str = ""):
     """A stand-in for docker: the run's container is its inside run on this machine, its mounts mapped back to the
-    folders they name; every other docker call is recorded and answered."""
+    folders they name (a volume is a scratch folder, filled as the populate step fills it); every other docker call is
+    recorded and answered."""
+    volumes: dict[str, str] = {}
+
+    def mounts_of(cmd) -> dict:
+        found = {}
+        for i, a in enumerate(cmd):
+            if a == "--mount":
+                parts = dict(p.split("=", 1) for p in cmd[i + 1].split(",") if "=" in p)
+                found[parts["target"]] = volumes[parts["source"]] if parts.get("type") == "volume" else parts["source"]
+        return found
 
     def run(cmd, *args, **kwargs):
         if not cmd or cmd[0] != "docker":
@@ -342,11 +374,7 @@ def fake_docker(calls: list, proxy_log: str = "", gateway: str = ""):
         calls.append(cmd[1:])
         if cmd[1] != "run" or "--detach" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        mounts = {}
-        for i, a in enumerate(cmd):
-            if a == "--mount":
-                parts = dict(p.split("=", 1) for p in cmd[i + 1].split(",") if "=" in p)
-                mounts[parts["target"]] = parts["source"]
+        mounts = mounts_of(cmd)
         env = {k: v for k, v in os.environ.items()}
         for i, a in enumerate(cmd):
             if a == "--env":
@@ -369,6 +397,14 @@ def fake_docker(calls: list, proxy_log: str = "", gateway: str = ""):
     def docker(ctx, args, timeout=120, check=True):
         calls.append(args)
         out = ""
+        if args[:2] == ["volume", "create"]:
+            volumes[args[2]] = tempfile.mkdtemp(prefix=f"{args[2]}-")
+        if args[:2] == ["volume", "rm"]:
+            for name in args[3:]:
+                shutil.rmtree(volumes.pop(name, ""), ignore_errors=True)
+        if args[0] == "run" and "target=/src,readonly" in " ".join(args):
+            mounts = mounts_of(args)
+            shutil.copytree(mounts["/src"], mounts["/tree"], symlinks=True, dirs_exist_ok=True)
         if args[0] == "logs":
             out = "egress: listening on 0.0.0.0:3128\n" + proxy_log
         if args[:2] == ["network", "inspect"]:
@@ -473,8 +509,10 @@ class SandboxRun(unittest.TestCase):
             with self.assertRaises(EnvironmentProblem) as caught:
                 self.run_sandbox(self.honest_head, "refs/heads/honest", job="gw1")
         self.assertIn("172.30.0.1", str(caught.exception))
-        self.assertFalse([c for c in self.calls if c[0] == "run"], "nothing may run on such a network")
+        self.assertFalse([c for c in self.calls if c[0] == "run" and sandbox.INNER in c],
+                         "nothing may run on such a network")
         self.assertIn(["network", "rm", "wb-sandbox-gw1"], self.calls)
+        self.assertIn(["volume", "rm", "--force", "wb-sandbox-tree-gw1", "wb-sandbox-home-gw1"], self.calls)
 
     def test_the_commit_is_judged_by_the_base_jobs_file_not_its_own(self):
         ctx, result = self.run_sandbox(self.sneaky, "refs/heads/sneaky")

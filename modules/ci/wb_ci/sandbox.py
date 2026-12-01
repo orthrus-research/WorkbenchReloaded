@@ -10,8 +10,9 @@ command keeps every trusted step for itself and gives the commit's code only a c
 - The commit is fetched into a mirror of the project's remote that only this command writes; no checkout of the
   person's is touched. It is cloned plainly into a work folder, and the tree the verdict names is read there, by this
   command, before anything runs.
-- The container mounts the clone, the base's jobs file (read-only), an output folder, a home folder and Workbench's
-  release (read-only, for the engine), and nothing else: no state, config, secrets, Store or records. It runs as
+- The container mounts the clone (copied into a volume of the run's own, as its home is one), the base's jobs file
+  (read-only), an output folder and Workbench's release (read-only, for the engine), and nothing else: no state,
+  config, secrets, Store or records. The volumes are removed with the run. It runs as
   nobody, with every capability dropped, no new privileges, a read-only root, memory, CPU and process limits, and a
   hard time limit.
 - Its network is an internal one of its own, with an isolated gateway: this machine has no address on it, and a
@@ -70,13 +71,35 @@ def mount_source(path: Path, flavour: str | None = None) -> str:
                                  "[modules.ci] sandbox_root to a folder on a drive") from None
 
 
-def container_args(*, name: str, network: str, image: str, release: Path, tree: Path, project_dir: str, jobs: Path,
-                   out: Path, home: Path, proxy: str, jdk: str, memory_gb: int, cpus: int, targets: list[str],
-                   requirements: list[str], keep_going: bool, flavour: str | None = None) -> list[str]:
-    """``docker run`` arguments for the run's container: the five mounts and nothing more, as nobody, with every
-    capability dropped, no new privileges, a read-only root and limits, on the run's internal network, reaching out
-    only through ``proxy``. The image's healthcheck asks for the daemon, which is not here: it is switched off.
-    ``flavour`` is the machine's docker flavour (None: this machine's), which decides how the mounts name host folders."""
+def volume_names(tag: str) -> tuple[str, str]:
+    """The run's two volumes: its tree and its home."""
+    return f"wb-sandbox-tree-{tag}", f"wb-sandbox-home-{tag}"
+
+
+def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str,
+                  flavour: str | None = None) -> list[str]:
+    """``docker run`` arguments for the step that fills the run's volumes: the clone copied into the tree volume, links
+    as links, and both volumes given to nobody. It runs as root only to change owners, with no network and no
+    capability but those, and sees the clone read-only. The tree and home are volumes, not folders of this machine,
+    because an engine in WSL cannot change a mode on a drive folder for anyone but the folder's owner, which builds
+    do (Gradle sets 700 on its daemon folder), and a volume on the engine's own disk is faster to build in."""
+    return ["run", "--rm", "--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+            "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges",
+            "--no-healthcheck", "--mount", f"type=bind,source={mount_source(clone, flavour)},target=/src,readonly",
+            "--mount", f"type=volume,source={tree_volume},target=/tree",
+            "--mount", f"type=volume,source={home_volume},target=/home",
+            "--entrypoint", "sh", image, "-c", f"cp -a /src/. /tree/ && chown -hR {NOBODY} /tree /home"]
+
+
+def container_args(*, name: str, network: str, image: str, release: Path, tree_volume: str, project_dir: str,
+                   jobs: Path, out: Path, home_volume: str, proxy: str, jdk: str, memory_gb: int, cpus: int,
+                   targets: list[str], requirements: list[str], keep_going: bool,
+                   flavour: str | None = None) -> list[str]:
+    """``docker run`` arguments for the run's container: the five mounts and nothing more (its tree and home volumes,
+    the base's jobs file and the release read-only, the output folder), as nobody, with every capability dropped, no
+    new privileges, a read-only root and limits, on the run's internal network, reaching out only through ``proxy``.
+    The image's healthcheck asks for the daemon, which is not here: it is switched off. ``flavour`` is the machine's
+    docker flavour (None: this machine's), which decides how the mounts name host folders."""
     proxy_url = f"http://{proxy}:{PROXY_PORT}"
     java_options = (f"-Dhttp.proxyHost={proxy} -Dhttp.proxyPort={PROXY_PORT} -Dhttps.proxyHost={proxy} "
                     f"-Dhttps.proxyPort={PROXY_PORT} -Dhttp.nonProxyHosts=localhost|127.0.0.1")
@@ -91,10 +114,10 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree: 
             "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g",
             "--pids-limit", "4096", "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
             "--cpus", str(cpus), "--workdir", f"/work/{project_dir}",
-            "--mount", f"type=bind,source={mount_source(tree, flavour)},target=/work/{project_dir}",
+            "--mount", f"type=volume,source={tree_volume},target=/work/{project_dir}",
             "--mount", f"type=bind,source={mount_source(jobs.parent, flavour)},target=/jobs,readonly",
             "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
-            "--mount", f"type=bind,source={mount_source(home, flavour)},target=/sandbox/home",
+            "--mount", f"type=volume,source={home_volume},target=/sandbox/home",
             "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly"]
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
@@ -365,6 +388,7 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         raise EnvironmentProblem(f"{RELEASE} holds no actions engine (modules/tools/src) to mount into the sandbox")
     tag = re.sub(r"[^A-Za-z0-9_.-]", "-", ctx.job)
     network, proxy, box = f"wb-sandbox-{tag}", f"wb-sandbox-proxy-{tag}", f"wb-sandbox-run-{tag}"
+    tree_volume, home_volume = volume_names(tag)
     head_ref, base_ref = f"refs/sandbox/{tag}/head", f"refs/sandbox/{tag}/base"
     started = time.time()
     timed_out, exit_code, proxy_log = False, None, ""
@@ -430,10 +454,15 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
                              "the sandbox is not given them yet")
         requirements = [str(r) for r in entry.get("python") or config.data.get("project", {}).get("python") or []]
         jdk = str(entry["jdk"] if "jdk" in entry else ctx.config.get("jdk", "26"))
-        out, home = work / "out", work / "home"
-        for folder in (out, home):
-            folder.mkdir(parents=True, exist_ok=True)
-        # 4. the run's internal network and its one way out
+        out = work / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        # 4. the run's tree and home, as volumes of its own (the tree's id was read from the clone above)
+        ctx.progress("volumes", msg=f"the tree of {commit[:12]} into {tree_volume}")
+        for volume in (tree_volume, home_volume):
+            _docker(ctx, ["volume", "create", volume])
+        _docker(ctx, populate_args(image=image, clone=clone, tree_volume=tree_volume, home_volume=home_volume),
+                timeout=1800)
+        # 5. the run's internal network and its one way out
         ctx.progress("network", msg=f"internal network {network}, egress through {len(hosts)} host entries")
         _docker(ctx, network_args(network))
         gateway = network_gateway(_docker(ctx, ["network", "inspect", network, "--format",
@@ -453,10 +482,10 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
             if time.time() > deadline:
                 raise EnvironmentProblem(f"the egress proxy did not start: {(logs.stdout + logs.stderr)[-400:]}")
             time.sleep(0.3)
-        # 5. the checks, in the container
+        # 6. the checks, in the container
         ctx.progress("checks", msg=f"{' '.join(targets)} on {commit[:12]} by base {base_sha[:12]}'s {jobs_name}")
-        args = container_args(name=box, network=network, image=image, release=RELEASE, tree=clone,
-                              project_dir=project_dir, jobs=jobs, out=out, home=home, proxy=proxy, jdk=jdk,
+        args = container_args(name=box, network=network, image=image, release=RELEASE, tree_volume=tree_volume,
+                              project_dir=project_dir, jobs=jobs, out=out, home_volume=home_volume, proxy=proxy, jdk=jdk,
                               memory_gb=int(memory_gb), cpus=int(cpus), targets=targets, requirements=requirements,
                               keep_going=bool(keep_going))
         try:
@@ -471,7 +500,8 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         proxy_log = _docker(ctx, ["logs", proxy], check=False).stdout or ""
         document = read_document(out / "document.json", targets)
     finally:
-        for args in (["rm", "--force", box], ["rm", "--force", proxy], ["network", "rm", network]):
+        for args in (["rm", "--force", box], ["rm", "--force", proxy], ["network", "rm", network],
+                     ["volume", "rm", "--force", tree_volume, home_volume]):
             _docker(ctx, args, check=False)
         if (mirror / "HEAD").is_file():
             for ref in (head_ref, base_ref):
