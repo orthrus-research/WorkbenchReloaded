@@ -71,6 +71,15 @@ def mount_source(path: Path, flavour: str | None = None) -> str:
                                  "[modules.ci] sandbox_root to a folder on a drive") from None
 
 
+def dns_label(job: str) -> str:
+    """The job's id as a DNS label (lowercase letters, digits and hyphens), for the names of the run's docker objects.
+    The proxy's container name is the host name the run's tools are given as their proxy, and a job's id carries an
+    underscore and capitals: some HTTP clients refuse such a host (CleanroomGradle's, preparing Minecraft, did,
+    so its download failed without ever reaching the proxy) while Gradle's own took it."""
+    label = re.sub(r"[^a-z0-9-]+", "-", job.lower()).strip("-")
+    return label[:40].rstrip("-") or "run"  # wb-sandbox-proxy- and the label stay within a label's 63 characters
+
+
 def volume_names(tag: str) -> tuple[str, str]:
     """The run's two volumes: its tree and its home."""
     return f"wb-sandbox-tree-{tag}", f"wb-sandbox-home-{tag}"
@@ -390,9 +399,10 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
     image = _image(ctx)
     if not (RELEASE / "modules" / "tools" / "src").is_dir():
         raise EnvironmentProblem(f"{RELEASE} holds no actions engine (modules/tools/src) to mount into the sandbox")
-    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", ctx.job)
-    network, proxy, box = f"wb-sandbox-{tag}", f"wb-sandbox-proxy-{tag}", f"wb-sandbox-run-{tag}"
-    tree_volume, home_volume = volume_names(tag)
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", ctx.job)  # refs and the logs folder, by the job's own id
+    name = dns_label(ctx.job)  # the run's docker objects: the proxy's name is a host name inside the run
+    network, proxy, box = f"wb-sandbox-{name}", f"wb-sandbox-proxy-{name}", f"wb-sandbox-run-{name}"
+    tree_volume, home_volume = volume_names(name)
     head_ref, base_ref = f"refs/sandbox/{tag}/head", f"refs/sandbox/{tag}/base"
     started = time.time()
     timed_out, exit_code, proxy_log = False, None, ""
