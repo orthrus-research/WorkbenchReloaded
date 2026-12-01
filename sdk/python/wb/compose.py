@@ -128,6 +128,10 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
     warnings = warnings if warnings is not None else []
     from . import platform
     profile = profile or platform.profile()
+
+    def engine(path) -> str:  # a host path as the engine names it (an engine in WSL: /mnt/<drive>/...)
+        return platform.engine_path(path, profile.docker)
+
     core = config.table("core")
     api = core.get("api", {}) if isinstance(core.get("api"), dict) else {}
     port = int(api.get("port", DEFAULT_PORT))
@@ -138,10 +142,10 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
     volume = (core.get("image") or {}).get("volume", "wb-state")
     volumes = [f"{volume}:{STATE}"]
     if config.folder:
-        volumes.append(f"{config.folder}:/etc/wb:ro")
+        volumes.append(f"{engine(config.folder)}:/etc/wb:ro")
     layer_mounts = [f"/etc/wb-layers/{index}" for index in range(len(config.layers))]
     for layer, mount in zip(config.layers, layer_mounts):
-        volumes.append(f"{layer}:{mount}:ro")
+        volumes.append(f"{engine(layer)}:{mount}:ro")
     for name, root in wbconfig.roots(config).items():
         host = os.path.expanduser(root["host"])
         container = wbconfig.root_mount(name, root)
@@ -150,21 +154,21 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
             raise ComposeError(f"paths.roots.{name}.mode must be ro or rw")
         if not Path(host).exists():
             raise ComposeError(f"paths.roots.{name}.host {host} does not exist")
-        volumes.append(f"{host}:{container}:{mode}")
+        volumes.append(f"{engine(host)}:{container}:{mode}")
     if code is not None:
-        volumes.append(f"{code.host}:{RELEASE_MOUNT}:ro")
-    secrets = {"wb_token": {"file": str(run / "token")}}
+        volumes.append(f"{engine(code.host)}:{RELEASE_MOUNT}:ro")
+    secrets = {"wb_token": {"file": engine(run / "token")}}
     service_secrets = ["wb_token"]
     host_token = run / "host.token"
     if host_token.exists():
-        secrets["wb_host_token"] = {"file": str(host_token)}
+        secrets["wb_host_token"] = {"file": engine(host_token)}
         service_secrets.append("wb_host_token")
     for name, entry in (config.table("secrets") or {}).items():
         host = Path(os.path.expanduser(entry["host"]))
         if not host.exists():
             warnings.append(f"secret {name}: {host} does not exist; left out (commands that need it are inactive)")
             continue
-        secrets[name] = {"file": str(host)}
+        secrets[name] = {"file": engine(host)}
         service_secrets.append(name)
     service = {
         "image": image,
@@ -189,8 +193,8 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
         service["environment"]["WB_UID"] = str(os.getuid())
         service["environment"]["WB_GID"] = str(os.getgid())
     if profile.host_networking:
-        # A native Linux engine: share the host's network and listen on its loopback only. Nothing is published,
-        # and wb-host stays on 127.0.0.1 too.
+        # A native Linux engine, or one in WSL whose mirrored networking shares Windows' loopback: share the
+        # host's network and listen on its loopback only. Nothing is published, and wb-host stays on 127.0.0.1 too.
         service["network_mode"] = "host"
         service["environment"]["WB_API_LISTEN"] = "127.0.0.1"
         service["environment"]["WB_API_PORT"] = str(port)
@@ -224,17 +228,34 @@ def write(config: wbconfig.Config, warnings: list | None = None, release: Path |
 
 
 def docker(*args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], check=check, text=True, capture_output=capture)
+    from . import platform
+    return subprocess.run([*platform.docker_command(), *args], check=check, text=True, capture_output=capture)
+
+
+def check_engine(profile=None):
+    """Refuses an engine the container could not reach wb-host from: one in WSL needs mirrored networking, without
+    which the distro's 127.0.0.1 is not Windows' and the host runner is out of reach."""
+    from . import platform
+    profile = profile or platform.profile()
+    if profile.docker != "wsl":
+        return
+    mode = platform.wsl_networking()
+    if mode != "mirrored":
+        raise ComposeError(f"the engine runs in WSL with {mode or 'unknown'} networking; Workbench needs mirrored "
+                           "networking there (networkingMode=mirrored under [wsl2] in .wslconfig, then wsl --shutdown) "
+                           "so that the container and wb-host share one loopback")
 
 
 def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None) -> dict:
     """Starts the container on ``release`` (default: the release in service, else this checkout) and waits until
     it answers."""
+    from . import platform
+    check_engine()
     warnings: list[str] = []
     path, port = write(config, warnings, release)
     for warning in warnings:
         print(f"wb: {warning}", file=sys.stderr)
-    docker("compose", "-f", str(path), "up", "-d", "--remove-orphans")
+    docker("compose", "-f", platform.engine_path(path), "up", "-d", "--remove-orphans")
     from .client import Client, WbError
     client = Client()
     deadline = time.time() + wait
@@ -252,7 +273,8 @@ def down(config: wbconfig.Config):
     folder = config.folder or wbconfig.default_folder()
     path = folder / "run" / "compose.generated.yaml"
     if path.exists():
-        docker("compose", "-f", str(path), "down")
+        from . import platform
+        docker("compose", "-f", platform.engine_path(path), "down")
 
 
 def image_inputs(root: Path) -> list[Path]:
@@ -295,7 +317,8 @@ def inputs_digest(root: Path, tools: list[str] | None = None) -> str:
 def image_label(tag: str) -> str | None:
     """The inputs digest the image ``tag`` was built from: None when there is no such image, "" when it records
     none (an image from before the label)."""
-    done = subprocess.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", tag],
+    from . import platform
+    done = subprocess.run([*platform.docker_command(), "image", "inspect", "--format", "{{json .Config.Labels}}", tag],
                           capture_output=True, text=True)
     if done.returncode != 0:
         return None
@@ -332,11 +355,13 @@ def build(tag: str = "wb-core:dev", tools: list[str] | None = None, root: Path |
         if unknown:
             raise ComposeError(f"[core.image] tools names {unknown[0]}, which image/pins.toml does not pin "
                                f"(pinned: {', '.join(sorted(pinned)) or 'none'})")
-    command = ["docker", "build", "-f", str(root / "image" / "Dockerfile"), "-t", tag]
+    from . import platform
+    dockerfile = platform.engine_path(root / "image" / "Dockerfile")
+    command = [*platform.docker_command(), "build", "-f", dockerfile, "-t", tag]
     if tools:
         command += ["--build-arg", "TOOLS=" + ",".join(tools)]
     command += ["--label", f"{INPUTS_LABEL}={inputs_digest(root, tools)}"]
-    return subprocess.run([*command, str(root)]).returncode
+    return subprocess.run([*command, platform.engine_path(root)]).returncode
 
 
 if __name__ == "__main__":  # pragma: no cover

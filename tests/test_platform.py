@@ -46,6 +46,30 @@ class Compose(unittest.TestCase):
         self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
         self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
 
+    def test_wsl_engine_shares_the_loopback_and_names_drive_paths_its_way(self):
+        from unittest import mock
+        with mock.patch.object(platform, "engine_path", side_effect=lambda p, f=None: f"/engine{Path(p).as_posix()}"):
+            document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("windows", "wsl"))
+        service = document["services"]["wb"]
+        self.assertEqual(service["network_mode"], "host")
+        self.assertNotIn("ports", service)
+        self.assertNotIn("extra_hosts", service)
+        self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
+        self.assertEqual(service["volumes"][1], f"/engine{self.folder.as_posix()}:/etc/wb:ro")
+        self.assertEqual(document["secrets"]["wb_token"]["file"], f"/engine{(self.run / 'token').as_posix()}")
+        self.assertEqual(service["labels"]["cc.orthrus.wb.profile"], "windows/wsl")
+
+    def test_wsl_engine_without_mirrored_networking_is_refused(self):
+        from unittest import mock
+        with mock.patch.object(platform, "wsl_networking", return_value="nat"):
+            with self.assertRaises(compose.ComposeError) as raised:
+                compose.check_engine(platform.Profile("windows", "wsl"))
+        self.assertIn("mirrored", str(raised.exception))
+        with mock.patch.object(platform, "wsl_networking", return_value="mirrored"):
+            compose.check_engine(platform.Profile("windows", "wsl"))
+        compose.check_engine(platform.Profile("windows", "desktop"))  # asks WSL nothing
+
     def test_folders_workbench_writes_in_an_rw_root_are_given_to_its_user(self):
         out, src = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         (self.folder / "paths.toml").write_text(
@@ -68,6 +92,41 @@ class Compose(unittest.TestCase):
         environment = compose.generate(wbconfig.load(self.folder), self.run,
                                        platform.Profile("windows", "desktop"))["services"]["wb"]["environment"]
         self.assertNotIn("WB_OWNED_DIRS", environment)
+
+
+class Engines(unittest.TestCase):
+    """Where the docker CLI runs and how host paths reach it, per Docker flavour."""
+
+    def test_wsl_engine_paths_are_the_distros(self):
+        cases = {r"D:\work\ref": "/mnt/d/work/ref", "E:\\": "/mnt/e",  # scrub: allow
+                 "e:/a/b/": "/mnt/e/a/b", "C:": "/mnt/c"}  # scrub: allow
+        for host, engine in cases.items():
+            self.assertEqual(platform.engine_path(host, "wsl"), engine, host)
+        for host in (r"\\server\share\x", "relative\\x"):
+            with self.assertRaises(ValueError):
+                platform.engine_path(host, "wsl")
+        self.assertEqual(platform.engine_path(r"D:\work", "desktop"), r"D:\work")  # scrub: allow
+
+    def test_docker_runs_in_the_engines_distro(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"WB_WSL_DISTRO": "Lab"}):
+            self.assertEqual(platform.docker_command("wsl"), ["wsl.exe", "-d", "Lab", "--exec", "docker"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(platform.docker_command("wsl"), ["wsl.exe", "--exec", "docker"])
+        self.assertEqual(platform.docker_command("desktop"), ["docker"])
+        self.assertEqual(platform.docker_command("native"), ["docker"])
+
+    def test_windows_without_a_docker_cli_uses_wsl(self):
+        from unittest import mock
+        found = {"docker": None, "wsl.exe": r"C:\Windows\System32\wsl.exe"}  # scrub: allow
+        with mock.patch.object(platform, "os_name", return_value="windows"), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(platform.shutil, "which", side_effect=found.get):
+            self.assertEqual(platform.docker_flavour(), "wsl")
+            found["docker"] = r"C:\Program Files\Docker\docker.exe"  # scrub: allow
+            self.assertEqual(platform.docker_flavour(), "desktop")
+        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "wsl"}):
+            self.assertEqual(platform.docker_flavour(), "wsl")
 
 
 class ToolPaths(unittest.TestCase):

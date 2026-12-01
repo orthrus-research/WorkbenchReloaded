@@ -2,6 +2,14 @@
 
 ## 0.1.0 (unreleased)
 
+- Windows can run the container on an engine in a WSL distro, with no Docker Desktop: the `wsl` Docker flavour
+  (`WB_DOCKER_FLAVOUR=wsl`, and the default on Windows when there is no docker CLI) runs docker there through
+  `wsl.exe` (`WB_WSL_DISTRO` picks the distro, else WSL's default), names host paths in the distro's spelling (a
+  drive path as `/mnt/<drive>/...`) in the compose file, its secrets, image builds and backups, and shares the
+  distro's network as a native Linux engine does. `wb up` refuses the flavour unless WSL's networking is mirrored,
+  since only then is the container's 127.0.0.1 the loopback wb-host listens on. The CLI, the config and wb-host stay
+  on Windows.
+
 - A tour view may fly a route: `route` names a wb/route/v1 file (`drive.path` writes them; absolute, or beside the
   tour). After the view's capture, `lab.run` hands the route to the client's drive agent through its inbox, waits
   for its `WB ROUTE done` line, then for the capture once the game has settled at the route's end, filed as
