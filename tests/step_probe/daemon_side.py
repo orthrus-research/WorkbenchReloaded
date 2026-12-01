@@ -32,16 +32,20 @@ def status_of(pid: str) -> str:
         return "gone"
 
 
-report = {"uid": os.getuid(), "cap_eff": status("CapEff"), "groups": os.getgroups()}
-user = ci._step_user()
-report["step_user"] = list(user[:2]) if user else None
+report = {"uid": os.getuid(), "cap_eff": status("CapEff"), "groups": sorted(os.getgroups())}
+user = ci._step_user()  # this job's user of the pool, as ci.run takes it
+report["step_user"] = [user.uid, user.gid, user.group] if user else None
 if user is None:
     print(json.dumps(report))
     sys.exit(0)
-uid, gid, steps = user
-work = steps / "trees" / "probe-j1"
+from wb_core import steps as step_users  # noqa: E402
+
+uid, gid, steps, engine_user = user.uid, user.gid, user.area, user.engine_user
+work = step_users.passage(steps / "trees", user) / "probe-j1"
 tree = work / "Probe"
 tree.mkdir(parents=True)
+os.chown(work, -1, gid)
+os.chmod(work, 0o2750)
 git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(tree)]
 subprocess.run([*git, "init", "-q"], check=True)
 (tree / "README.md").write_text("probe\n")
@@ -53,7 +57,7 @@ gradle = Path("/var/lib/wb/cache/gradle")
 (gradle / "init.d").mkdir(parents=True, exist_ok=True)
 (gradle / "init.d" / "workbench.gradle").write_text("// Workbench's\n")
 ci._close_to_steps(gradle / "init.d")
-home = steps / "homes" / "probe-j1"
+home = step_users.passage(steps / "homes", user) / "probe-j1"
 home.mkdir(parents=True)
 os.chown(home, -1, gid)
 os.chmod(home, 0o2770)
@@ -83,7 +87,7 @@ log = Path("/tmp/probe-step.log")
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "PROBE_MARKERS": os.environ["PROBE_MARKERS"],
        "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools)}
 code = actions.run_step(["python3", "/probe/step.py"], log, tree, env, base={}, stop=threading.Event(),
-                        user=(uid, gid))[0]
+                        user=engine_user)[0]
 lines = log.read_text().splitlines()
 report["step_exit"] = code
 report["step"] = json.loads(next((l for l in reversed(lines) if l.startswith("{")), "{}"))
@@ -96,7 +100,7 @@ stop = threading.Event()
 started = time.monotonic()
 threading.Timer(1.5, stop.set).start()
 killed = actions.run_step(["sh", "-c", "sleep 120 & sleep 120"], Path("/tmp/probe-sleep.log"), tree, env, base={},
-                          stop=stop, user=(uid, gid))[0]
+                          stop=stop, user=engine_user)[0]
 report["stop_seconds"] = round(time.monotonic() - started, 1)
 report["stop_exit"] = killed
 time.sleep(0.5)
@@ -110,8 +114,8 @@ from types import SimpleNamespace  # noqa: E402
 
 marker = Path("/tmp/fsmonitor-ran")
 planted = actions.run_step(["sh", "-c", f"printf '[core]\\n\\tfsmonitor = touch {marker}\\n' > \"$HOME/.gitconfig\""],
-                           Path("/tmp/probe-plant.log"), tree, env, base={}, stop=threading.Event(), user=(uid, gid))[0]
-guarded = SimpleNamespace(step_user=(uid, gid), env={"HOME": str(home), "PATH": os.environ["PATH"]})
+                           Path("/tmp/probe-plant.log"), tree, env, base={}, stop=threading.Event(), user=engine_user)[0]
+guarded = SimpleNamespace(step_user=engine_user, env={"HOME": str(home), "PATH": os.environ["PATH"]})
 marker.unlink(missing_ok=True)
 actions.working_tree(tree, None, actions.own_git_environment(guarded))
 report["fsmonitor_planted"] = planted == 0
@@ -146,10 +150,10 @@ folder = python.parent.parent
 report["env_owner"] = folder.stat().st_uid
 report["env_python_owner"] = (folder / "pyvenv.cfg").stat().st_uid
 report["env_runs_as_step"] = actions.run_step([str(python), "-c", "print('ok')"], Path("/tmp/probe-env.log"), tree, env,
-                                              base={}, stop=threading.Event(), user=(uid, gid))[0] == 0
+                                              base={}, stop=threading.Event(), user=engine_user)[0] == 0
 report["env_writable_by_step"] = actions.run_step(
     ["sh", "-c", f"touch {folder}/pyvenv.cfg 2>/dev/null || touch {folder}/bin/planted"], Path("/tmp/probe-envw.log"),
-    tree, env, base={}, stop=threading.Event(), user=(uid, gid))[0] == 0
+    tree, env, base={}, stop=threading.Event(), user=engine_user)[0] == 0
 report["env_ready"] = (folder / "ready").exists()
 
 # probe and the world sampler, run for real by Workbench's code with a job's folders under the state's closed jobs/:
@@ -173,7 +177,7 @@ source = Path("/tmp/probe-src/StepProbe.java")
 source.parent.mkdir(parents=True, exist_ok=True)
 source.write_text("public class StepProbe { public static void main(String[] a) throws Exception {\n"
                   "  String uid = new String(java.nio.file.Files.readAllBytes(java.nio.file.Path.of(\"/proc/self/status\")));\n"
-                  "  System.out.println(uid.contains(\"Uid:\\t1100\") ? \"PROBE_OK as the step user\" : \"not the step user\"); } }\n")
+                  "  System.out.println(!uid.contains(\"Uid:\\t1000\\t\") && !uid.contains(\"Uid:\\t0\\t\") ?\"PROBE_OK as the step user\" : \"not the step user\"); } }\n")
 try:
     matrix = probes.jdk_matrix(job_context("jprobe"), [str(source)], [], 17, ["26"], "", "PROBE_OK", [], [], 60)
     report["probe_passed"], report["probe_why"] = matrix["passed"], [r["why"] for r in matrix["runs"]]
@@ -201,4 +205,54 @@ try:
 except EnvironmentProblem as error:
     report["sampler_said"] = str(error)
 
+# A second run, with a user of the pool of its own, its tree and home its group's: the first run's user cannot write
+# them, rename its folder or list the runs, while the second run's own steps write its tree
+other = step_users.take(steps, step_users.pool(), user.group, wait=0)
+report["other_user"] = [other.uid, other.gid, other.group]
+work_b = step_users.passage(steps / "trees", other) / "probe-j2"
+tree_b = work_b / "Probe"
+tree_b.mkdir(parents=True)
+(tree_b / "README.md").write_text("second run\n")
+os.chown(work_b, -1, other.gid)
+os.chmod(work_b, 0o2750)
+step_users.open_to_steps(tree_b, other)
+home_b = step_users.passage(steps / "homes", other) / "probe-j2"
+home_b.mkdir(parents=True)
+os.chown(home_b, -1, other.gid)
+os.chmod(home_b, 0o2770)
+attempts = r"""
+import json, os, sys
+tree_b, home_b, work_b, trees = sys.argv[1:5]
+def tries(fn):
+    try:
+        fn()
+        return True
+    except OSError:
+        return False
+print(json.dumps({
+    "writes_other_tree": tries(lambda: open(os.path.join(tree_b, "planted"), "w").write("x")),
+    "writes_other_tracked": tries(lambda: open(os.path.join(tree_b, "README.md"), "a").write("x")),
+    "writes_other_home": tries(lambda: open(os.path.join(home_b, ".planted"), "w").write("x")),
+    "renames_other_run": tries(lambda: os.rename(work_b, work_b + "-moved")),
+    "lists_runs": tries(lambda: os.listdir(trees)),
+    "writes_own_tree": tries(lambda: open(os.path.join(tree_b, "build.out"), "w").write("x")),
+}))
+"""
+cross = Path("/tmp/probe-cross.py")
+cross.write_text(attempts)
+for name, who in (("cross_from_first", engine_user), ("cross_from_second", other.engine_user)):
+    out = Path(f"/tmp/probe-{name}.log")
+    actions.run_step(["python3", str(cross), str(tree_b), str(home_b), str(work_b), str(steps / "trees")], out, tree,
+                     env, base={}, stop=threading.Event(), user=who)
+    report[name] = json.loads(next((l for l in reversed(out.read_text().splitlines()) if l.startswith("{")), "{}"))
+
+# A user given back with something still running as it: the next run that takes it stops that first
+leftover = subprocess.Popen([*actions.step_prefix(other.engine_user), "sleep", "300"])
+time.sleep(0.5)
+step_users.release(other)
+again = step_users.take(steps, step_users.pool(), user.group, wait=0)
+time.sleep(0.5)
+report["reused_uid"] = again.uid
+report["leftover_stopped"] = leftover.poll() is not None
+leftover.kill()
 print(json.dumps(report))

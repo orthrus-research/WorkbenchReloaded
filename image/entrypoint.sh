@@ -10,16 +10,18 @@
 #   - keep what only Workbench may read out of a check's reach (see below),
 # and then drops every privilege but those that start, and stop, a check's steps as a user of their own.
 #
-# A check's steps (ci.run) are a project's code. They run as the step user (WB_STEP_UID, WB_STEP_GID, default 1100),
-# which owns nothing of Workbench's:
+# A check's steps (ci.run) are a project's code. They run as a step user of a pool (WB_STEP_POOL users from
+# WB_STEP_UID, default 32 from 1101, each with a group of its own of the same number), one per run (wb_core.steps), with
+# the common step group (WB_STEP_GID, default 1100) as their one other group. A step user owns nothing of Workbench's:
 #   - the config folder, its shared layers and the secrets are mounted under /run/wb (sdk/python/wb/compose.py), made
 #     700 and Workbench's here: mounted files keep their drive's modes, so the folder above them keeps steps out.
 #     /etc/wb and /run/secrets, where older code looked, are links into it, which the same folder guards;
-#   - /var/lib/wb-steps (WB_STEPS_DIR) is the steps' area: the clean trees a run checks and each run's home, Workbench's
-#     and the step group's (2770), so Workbench makes them and steps write in them;
-#   - the Gradle home steps build with (WB_STEPS_GRADLE_HOME) is the step group's and group-writable, but for
-#     gradle.properties and init.d, which Gradle runs and only Workbench writes;
-#   - Workbench keeps setuid and setgid, to start a step as the step user, and kill, to stop it; the step itself
+#   - /var/lib/wb-steps (WB_STEPS_DIR) is the steps' area: the clean trees a run checks and each run's home, each the
+#     run's own group's (2770), so Workbench makes them, the run's steps write in them and no other run's may enter;
+#     the area and the folders above the runs' own are passed through only (0711), and the pool's locks are Workbench's;
+#   - the Gradle home steps build with (WB_STEPS_GRADLE_HOME) is the common step group's and group-writable, shared by
+#     every run, but for gradle.properties and init.d, which Gradle runs and only Workbench writes;
+#   - Workbench keeps setuid and setgid, to start a step as a step user, and kill, to stop it; the step itself
 #     starts with no capabilities and no way to gain one (setpriv --no-new-privs, in the actions engine).
 set -eu
 
@@ -60,8 +62,9 @@ close_state() {
 
 uid="${WB_UID:-1000}"
 gid="${WB_GID:-1000}"
-step_uid="${WB_STEP_UID:-1100}"
-step_gid="${WB_STEP_GID:-1100}"
+step_gid="${WB_STEP_GID:-1100}"     # the common step group: the shared Gradle home's
+step_uid="${WB_STEP_UID:-1101}"     # the pool's first user: each run takes one of WB_STEP_POOL users from here
+step_pool="${WB_STEP_POOL:-32}"
 steps="${WB_STEPS_DIR:-/var/lib/wb-steps}"
 gradle="${WB_STEPS_GRADLE_HOME:-/var/lib/wb/cache/gradle}"
 private=/run/wb
@@ -90,12 +93,28 @@ if [ "$(id -u)" = "0" ]; then
     rmdir /etc/wb && ln -s "$private/config" /etc/wb
   fi
   step_args=""
-  if [ "$step_uid" != "0" ] && [ "$step_uid" != "$uid" ] && [ "$step_gid" != "$gid" ]; then
+  step_last=$((step_uid + step_pool - 1))
+  if [ "$step_uid" -gt 0 ] && [ "$step_pool" -gt 0 ] && [ "$step_gid" != "$gid" ] && [ "$step_gid" != "0" ] \
+     && { [ "$uid" -lt "$step_uid" ] || [ "$uid" -gt "$step_last" ]; } \
+     && { [ "$gid" -lt "$step_uid" ] || [ "$gid" -gt "$step_last" ]; } \
+     && { [ "$step_gid" -lt "$step_uid" ] || [ "$step_gid" -gt "$step_last" ]; }; then
+    # The pool: one user per run, each with a group of its own of the same number. Workbench is a member of every one
+    # of their groups (below), so it can make a run's folders that run's group's; no run's user is in another's.
     getent group "$step_gid" >/dev/null 2>&1 || echo "wbstep:x:${step_gid}:" >> /etc/group
-    getent passwd "$step_uid" >/dev/null 2>&1 || echo "wbstep:x:${step_uid}:${step_gid}:Workbench check steps:${steps}:/usr/sbin/nologin" >> /etc/passwd  # scrub: allow (container path)
-    mkdir -p "$steps"
-    chown "${uid}:${step_gid}" "$steps"
-    chmod 2770 "$steps"
+    groups="$step_gid"
+    n="$step_uid"
+    while [ "$n" -le "$step_last" ]; do
+      getent group "$n" >/dev/null 2>&1 || echo "wbstep${n}:x:${n}:" >> /etc/group
+      getent passwd "$n" >/dev/null 2>&1 || echo "wbstep${n}:x:${n}:${n}:Workbench check steps:${steps}:/usr/sbin/nologin" >> /etc/passwd  # scrub: allow (container path)
+      groups="${groups},${n}"
+      n=$((n + 1))
+    done
+    # The steps' area and the folders above the runs' own: Workbench's, passed through and never listed or written by
+    # steps (0711), so one run's user cannot rename or remove another run's folder; the pool's locks are Workbench's.
+    mkdir -p "$steps" "$steps/trees" "$steps/homes" "$steps/jobs" "$steps/pool"
+    chown "${uid}:${step_gid}" "$steps" "$steps/trees" "$steps/homes" "$steps/jobs" "$steps/pool"
+    chmod 0711 "$steps" "$steps/trees" "$steps/homes" "$steps/jobs"
+    chmod 0700 "$steps/pool"
     # The shared Gradle home: the step group's, group-writable and setgid (files steps made keep their owner), but for
     # what Gradle runs, which stays Workbench's and closed to steps. Its parent (the state's cache folder) is made
     # Workbench's first: on a new state volume mkdir -p would leave it root's, and Workbench could make nothing else
@@ -118,8 +137,9 @@ if [ "$(id -u)" = "0" ]; then
       [ -e "$kept" ] && chown -R "${uid}:${gid}" "$kept" && chmod -R go-w "$kept"
     done
     close_state /var/lib/wb "$uid" "$gid"
-    step_args="WB_STEP_UID=${step_uid} WB_STEP_GID=${step_gid} WB_STEPS_DIR=${steps}"
-    exec setpriv --reuid="$uid" --regid="$gid" --groups="$step_gid" \
+    # WB_STEP_UID names the pool's first user too, for a release from before the pool, which runs every step as it.
+    step_args="WB_STEP_UIDS=${step_uid}-${step_last} WB_STEP_UID=${step_uid} WB_STEP_GID=${step_gid} WB_STEPS_DIR=${steps}"
+    exec setpriv --reuid="$uid" --regid="$gid" --groups="$groups" \
       --inh-caps=-all,+setuid,+setgid,+kill --ambient-caps=-all,+setuid,+setgid,+kill \
       --bounding-set=-all,+setuid,+setgid,+kill \
       env HOME=/home/wb $step_args "$@"  # scrub: allow

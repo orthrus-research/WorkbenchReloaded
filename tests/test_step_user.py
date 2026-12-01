@@ -50,12 +50,16 @@ class SecretsFolder(unittest.TestCase):
 
 class StepUser(unittest.TestCase):
     def test_only_the_containers_entrypoint_makes_steps_run_as_a_user_of_their_own(self):
+        from wb_core import steps
+        self.addCleanup(setattr, steps, "_taken", None)
+        steps._taken = None
         with mock.patch.dict(os.environ, {}, clear=False):
-            for key in ("WB_STEP_UID", "WB_STEP_GID", "WB_STEPS_DIR"):
+            for key in ("WB_STEP_UID", "WB_STEP_UIDS", "WB_STEP_GID", "WB_STEPS_DIR"):
                 os.environ.pop(key, None)
             self.assertIsNone(ci._step_user())
         with mock.patch.dict(os.environ, {"WB_STEP_UID": "1100", "WB_STEP_GID": "1100", "WB_STEPS_DIR": "/s"}):
-            expected = None if os.name != "posix" else (1100, 1100, Path("/s"))
+            os.environ.pop("WB_STEP_UIDS", None)
+            expected = None if os.name != "posix" else steps.StepUser(1100, 1100, Path("/s"), 1100)
             self.assertEqual(ci._step_user(), expected)
 
 
@@ -109,9 +113,11 @@ class InTheContainer(unittest.TestCase):
         context = json.dumps(report, indent=1)
         # Workbench: its uid, only the capabilities that start and stop a step, and the step group
         self.assertEqual((report["uid"], report["cap_eff"]), (1000, "00000000000000e0"), context)
-        self.assertEqual(report["step_user"], [1100, 1100], context)
+        # this job's user is the pool's first, with a group of its own and the common step group
+        self.assertEqual(report["step_user"], [1101, 1101, 1100], context)
+        self.assertTrue({1100, 1101, 1102}.issubset(report["groups"]), context)
         # the step: its own user, nothing to regain, no secret anywhere it can read
-        self.assertEqual((step["uid"], step["gid"], step["groups"]), (1100, 1100, []), context)
+        self.assertEqual((step["uid"], step["gid"], step["groups"]), (1101, 1101, [1100]), context)
         self.assertEqual((step["cap_eff"], step["no_new_privs"]), ("0000000000000000", "1"), context)
         self.assertEqual(step["secrets_found"], [], context)
         for reach in ("lists_private", "lists_etc_wb", "lists_run_secrets"):
@@ -146,7 +152,18 @@ class InTheContainer(unittest.TestCase):
         self.assertTrue(report["probe_passed"], context)
         self.assertEqual(report["probe_why"], ["passed"], context)
         self.assertFalse(report["probe_area_left"], context)
-        self.assertIn("uid=1100 READ-WINDOWS", report["sampler_said"], context)
+        self.assertRegex(report["sampler_said"], r"uid=11\d\d READ-WINDOWS", context)  # a step user, never Workbench
+        # a second run has a user of its own, and the first run's steps cannot touch its tree, home or folder
+        self.assertEqual(report["other_user"], [1102, 1102, 1100], context)
+        first, second = report["cross_from_first"], report["cross_from_second"]
+        for denied in ("writes_other_tree", "writes_other_tracked", "writes_other_home", "renames_other_run",
+                       "lists_runs"):
+            self.assertFalse(first[denied], f"{denied}: {context}")
+        self.assertTrue(second["writes_own_tree"], context)
+        self.assertFalse(first["writes_own_tree"], context)  # the same write as the first run's user: refused
+        # a user given back with something still running as it: the next run takes it and stops that first
+        self.assertEqual(report["reused_uid"], 1102, context)
+        self.assertTrue(report["leftover_stopped"], context)
 
 
 if __name__ == "__main__":

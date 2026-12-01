@@ -37,21 +37,77 @@ def git(cwd, *args):
 
 
 class TheStepUser(unittest.TestCase):
+    def setUp(self):
+        steps._taken = None  # a job takes its user once; each test is a job of its own
+        self.addCleanup(setattr, steps, "_taken", None)
+
     def test_only_a_posix_container_with_the_entrypoints_variables_has_one(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            for key in STEP_ENV:
+            for key in (*STEP_ENV, "WB_STEP_UIDS"):
                 os.environ.pop(key, None)
             self.assertIsNone(steps.user())
+        # an older image's one user, for every run, as it was
         with mock.patch.dict(os.environ, STEP_ENV), mock.patch.object(steps.os, "name", "posix"):
-            self.assertEqual(steps.user(), steps.StepUser(1100, 1100, Path("/var/lib/wb-steps")))
+            os.environ.pop("WB_STEP_UIDS", None)
+            self.assertEqual(steps.user(), steps.StepUser(1100, 1100, Path("/var/lib/wb-steps"), 1100))
+        steps._taken = None
         with mock.patch.dict(os.environ, STEP_ENV), mock.patch.object(steps.os, "name", "nt"):
             self.assertIsNone(steps.user())
+
+    def test_a_pool_hands_each_job_a_user_and_a_group_of_its_own(self):
+        self.assertEqual(steps.pool({"WB_STEP_UIDS": "1101-1104"}), [1101, 1102, 1103, 1104])
+        self.assertEqual(steps.pool({"WB_STEP_UIDS": "1101"}), [1101])
+        self.assertIsNone(steps.pool({}))
+        from wb_core.module import EnvironmentProblem
+        for bad in ("a-b", "0-3", "5-2"):
+            with self.assertRaises(EnvironmentProblem, msg=bad):
+                steps.pool({"WB_STEP_UIDS": bad})
+        taken = steps.StepUser(1101, 1101, Path("/s"), 1100)
+        pooled = {"WB_STEP_UIDS": "1101-1104", "WB_STEP_GID": "1100", "WB_STEPS_DIR": "/s"}
+        with mock.patch.dict(os.environ, pooled), mock.patch.object(steps.os, "name", "posix"), \
+                mock.patch.object(steps, "take", return_value=taken) as take:
+            self.assertEqual(steps.user(), taken)
+            self.assertEqual(steps.user(), taken, "a job asks once and keeps its user")
+            take.assert_called_once_with(Path("/s"), [1101, 1102, 1103, 1104], 1100)
+        self.assertEqual(taken.engine_user, (1101, 1101, 1100))
+        self.assertEqual(steps.StepUser(1100, 1100, Path("/s"), 1100).engine_user, (1100, 1100))
+
+    def test_what_a_run_before_left_running_as_a_user_is_found_by_its_uid(self):
+        proc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proc, True)
+        for pid, uid in ((10, 1101), (11, 1000), (12, 1101), (13, 1102)):
+            (proc / str(pid)).mkdir()
+            (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+                                                     encoding="ascii")
+        (proc / "self").mkdir()
+        self.assertEqual(sorted(steps.processes_of(1101, proc)), [10, 12])
+        self.assertEqual(steps.processes_of(1200, proc), [])
+
+    @unittest.skipUnless(os.name == "posix", "the pool's locks are POSIX file locks")
+    def test_a_taken_user_is_not_taken_again_and_its_leftovers_are_stopped(self):
+        area = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, area, True)
+        killed = []
+        with mock.patch.object(steps, "processes_of", side_effect=lambda uid, proc=None: [uid * 10]):
+            first = steps.take(area, [1101, 1102], 1100, wait=0, kill=lambda pid, sig: killed.append(pid))
+            second = steps.take(area, [1101, 1102], 1100, wait=0, kill=lambda pid, sig: killed.append(pid))
+        self.assertEqual((first.uid, first.gid, first.group, second.uid), (1101, 1101, 1100, 1102))
+        self.assertEqual(killed, [11010, 11020])
+        from wb_core.module import EnvironmentProblem
+        with self.assertRaises(EnvironmentProblem):
+            steps.take(area, [1101, 1102], 1100, wait=0)
+        self.assertEqual(oct((area / "pool").stat().st_mode & 0o777), "0o700")
 
     def test_the_core_and_the_engine_drop_to_the_step_user_the_same_way(self):
         step = steps.StepUser(1100, 1100, Path("/s"))
         with mock.patch.object(steps.shutil, "which", return_value=SETPRIV), \
                 mock.patch.object(actions.shutil, "which", return_value=SETPRIV):
             self.assertEqual(steps.prefix(step), [*actions.step_prefix((1100, 1100)), "sh", "-c", steps.UMASK, "sh"])
+            pooled = steps.StepUser(1101, 1101, Path("/s"), 1100)
+            self.assertEqual(steps.prefix(pooled),
+                             [*actions.step_prefix((1101, 1101, 1100)), "sh", "-c", steps.UMASK, "sh"])
+            self.assertIn("--groups=1100", steps.prefix(pooled))
+            self.assertIn("--clear-groups", steps.prefix(step))
             self.assertEqual(steps.command(["java", "-jar", "x.jar"], step)[-3:], ["java", "-jar", "x.jar"])
         self.assertEqual(steps.command(["java"], None), ["java"])
         from wb_core.module import EnvironmentProblem
@@ -70,7 +126,8 @@ class TheEngine(unittest.TestCase):
     def test_orthrus_step_user_names_a_user_and_its_steps_lose_the_callers_variables(self):
         self.assertIsNone(actions.step_user_from_env({}))
         self.assertEqual(actions.step_user_from_env({"ORTHRUS_STEP_USER": "1100:1101"}), (1100, 1101))
-        for bad in ("1100", "0:1100", "a:b"):
+        self.assertEqual(actions.step_user_from_env({"ORTHRUS_STEP_USER": "1101:1101:1100"}), (1101, 1101, 1100))
+        for bad in ("1100", "0:1100", "a:b", "1:2:3:4", "1101:1101:0"):
             with self.assertRaises(actions.ToolError, msg=bad):
                 actions.step_user_from_env({"ORTHRUS_STEP_USER": bad})
         env = actions.step_environment({"PATH": "/bin", "WB_TOKEN": "t", "ORTHRUS_STEP_USER": "1:1",
