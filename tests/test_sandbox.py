@@ -236,6 +236,52 @@ class EgressOrder(unittest.TestCase):
         self.assertEqual(egress.connection_order(["fe80::1%eth0", "10.0.0.1"]), ["10.0.0.1", "fe80::1%eth0"])
 
 
+class GitFailures(unittest.TestCase):
+    """A git that fails says how: the exit code (a Windows NTSTATUS in hex), and the base's jobs file is "missing"
+    only when git says the path is not in the commit; any other failure is tried again, then the machine's problem."""
+
+    def test_an_exit_code_reads_as_a_person_would(self):
+        self.assertEqual(sandbox.ci.exit_text(128), "exit 128")
+        self.assertEqual(sandbox.ci.exit_text(3221225794), "exit 0xC0000142")
+        self.assertEqual(sandbox.ci.exit_text(-1073741502), "exit 0xC0000142")
+        self.assertEqual(sandbox.ci.exit_text(None), "no exit code")
+
+    def test_only_a_silent_ntstatus_counts_as_a_start_that_failed(self):
+        self.assertTrue(sandbox.ci.silent_start_failure(3221225794, ""))
+        self.assertTrue(sandbox.ci.silent_start_failure(-1073741502, "  \n"))
+        self.assertFalse(sandbox.ci.silent_start_failure(3221225794, "fatal: something"))
+        self.assertFalse(sandbox.ci.silent_start_failure(128, ""))
+
+    def fake(self, *answers):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            code, out, err = answers[min(len(calls), len(answers)) - 1]
+            return subprocess.CompletedProcess(cmd, code, out, err)
+        return run, calls
+
+    def test_a_path_the_commit_does_not_have_is_missing_at_once(self):
+        run, calls = self.fake((128, b"", b"fatal: path 'project.toml' does not exist in 'abc'"))
+        self.assertIsNone(sandbox.read_base_file(Path("m.git"), "a" * 40, "project.toml", run=run))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_failure_that_passes_is_tried_again(self):
+        run, calls = self.fake((3221225794, b"", b""), (0, b"[jobs]\n", b""))
+        with mock.patch.object(sandbox.time, "sleep"):
+            self.assertEqual(sandbox.read_base_file(Path("m.git"), "a" * 40, "actions.toml", run=run), b"[jobs]\n")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_failure_that_stays_is_the_machines_problem_with_gits_words_not_a_missing_file(self):
+        from wb_core.module import EnvironmentProblem
+        run, calls = self.fake((128, b"", b"fatal: unable to read 1234abcd"))
+        with mock.patch.object(sandbox.time, "sleep"), self.assertRaises(EnvironmentProblem) as caught:
+            sandbox.read_base_file(Path("m.git"), "a" * 40, "actions.toml", run=run)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("exit 128", str(caught.exception))
+        self.assertIn("unable to read", str(caught.exception))
+
+
 class Verdicts(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(prefix="wb-verdict-"))
