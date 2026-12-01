@@ -105,7 +105,10 @@ def proxy_args(*, name: str, image: str, release: Path, hosts: list[str]) -> lis
 def read_document(path: Path, targets: list[str]) -> dict:
     """The verdict from the container's document, read as untrusted input: a bounded JSON object whose jobs are judged
     only for ``targets``. Returns {"status", "checks": {target: status}, "summary"}; a target the document does not
-    report is "missing"."""
+    report is "missing". A link in its place is refused unread: the folder is the container's to write."""
+    if path.is_symlink():
+        return {"status": "invalid", "checks": {t: "missing" for t in targets},
+                "summary": "the document is a link, which is not followed"}
     if not path.is_file():
         return {"status": "missing", "checks": {t: "missing" for t in targets},
                 "summary": "the container left no document"}
@@ -154,6 +157,40 @@ def refused_hosts(log: str) -> list[str]:
     return list(found)
 
 
+LOG_FILE_LIMIT = 64 * 1024 * 1024  # a log larger than this is cut to its last part
+LOG_TOTAL_LIMIT = 256 * 1024 * 1024  # what one run's logs may take in all
+
+
+def copy_logs(source: Path, target: Path, file_limit: int = LOG_FILE_LIMIT, total_limit: int = LOG_TOTAL_LIMIT) -> dict:
+    """Copies the run's logs out of the container's output folder as untrusted files: regular files only (a link is
+    skipped, never followed, so a step cannot have a file of this machine's copied out as its log), each cut to its
+    last ``file_limit`` bytes, and nothing more once ``total_limit`` is reached. Returns what was copied and skipped."""
+    copied, skipped, total = 0, [], 0
+    for folder, dirs, files in os.walk(source, followlinks=False):
+        here = Path(folder)
+        dirs[:] = [d for d in dirs if not (here / d).is_symlink()]
+        for name in files:
+            path = here / name
+            relative = path.relative_to(source)
+            if path.is_symlink() or not path.is_file():
+                skipped.append(f"{relative.as_posix()} (not a regular file)")
+                continue
+            size = path.stat().st_size
+            take = min(size, file_limit)
+            if total + take > total_limit:
+                skipped.append(f"{relative.as_posix()} (over the logs' limit)")
+                continue
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "rb") as handle:
+                if size > take:
+                    handle.seek(size - take)
+                destination.write_bytes(handle.read(take))
+            copied += 1
+            total += take
+    return {"copied": copied, "skipped": skipped, "bytes": total}
+
+
 def uses_gradle(config, targets: list[str]) -> list[str]:
     """The targets whose steps name ``{gradle}``: they build on the Set's Gradle and the Store."""
     named = []
@@ -193,8 +230,20 @@ def _image(ctx: Context) -> str:
                              "sandbox_image names none; start Workbench (wb up) or set sandbox_image")
 
 
-def _git(ctx: Context, args: list[str], check: bool = True) -> str:
-    done = subprocess.run(["git", *args], capture_output=True, text=True, env={**os.environ, **ci.GIT_SAFE})
+def _isolated_env(empty_config: Path) -> dict:
+    """git's environment for the clone of an untrusted tree: no system or global config, so no filter, hook path or
+    other command this machine's config defines can be started by what the tree's .gitattributes name (Git for
+    Windows' system config defines the LFS filter, for one). The mirror's fetch keeps the machine's config: it needs
+    its TLS and proxy settings, and it checks nothing out."""
+    empty_config.parent.mkdir(parents=True, exist_ok=True)
+    empty_config.write_text("", encoding="utf-8")
+    return {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(empty_config), "GIT_TERMINAL_PROMPT": "0",
+            "GIT_LFS_SKIP_SMUDGE": "1"}
+
+
+def _git(ctx: Context, args: list[str], check: bool = True, env: dict | None = None) -> str:
+    done = subprocess.run(["git", *args], capture_output=True, text=True,
+                          env={**os.environ, **ci.GIT_SAFE, **(env or {})})
     if check and done.returncode != 0:
         raise EnvironmentProblem(f"git {args[0] if args[0] != '--git-dir' else args[2]} failed: "
                                  f"{(done.stderr or done.stdout).strip()[-400:]}")
@@ -303,13 +352,17 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         project_dir = entry["source"].name
         clone = work / "tree" / project_dir
         clone.parent.mkdir(parents=True, exist_ok=True)
-        _git(ctx, ["init", "--quiet", str(clone)])
+        # The tree is untrusted from here on: git runs with no system or global config, so nothing this machine's
+        # config defines (a filter, a hook path) can be started by what the tree's .gitattributes name.
+        isolated = _isolated_env(work / "git-empty-config")
+        _git(ctx, ["init", "--quiet", "--template=", str(clone)], env=isolated)
         # The committed bytes, as a Linux checkout has them: this host's line-ending conversion (Git for Windows
         # converts to CRLF by default) would hand the container scripts it cannot run. .gitattributes still applies.
-        _git(ctx, ["-C", str(clone), "config", "core.autocrlf", "false"])
-        _git(ctx, ["-C", str(clone), "fetch", "--quiet", "--no-tags", str(mirror), f"{head_ref}:refs/sandbox/head"])
-        _git(ctx, ["-C", str(clone), "checkout", "--quiet", "--detach", commit])
-        if _git(ctx, ["-C", str(clone), "rev-parse", "HEAD^{tree}"]) != tree:
+        _git(ctx, ["-C", str(clone), "config", "core.autocrlf", "false"], env=isolated)
+        _git(ctx, ["-C", str(clone), "fetch", "--quiet", "--no-tags", str(mirror), f"{head_ref}:refs/sandbox/head"],
+             env=isolated)
+        _git(ctx, ["-C", str(clone), "checkout", "--quiet", "--detach", commit], env=isolated)
+        if _git(ctx, ["-C", str(clone), "rev-parse", "HEAD^{tree}"], env=isolated) != tree:
             raise EnvironmentProblem(f"the clone of {commit[:12]} is not tree {tree[:12]}")
         try:
             config = ci.engine.load(clone, jobs)
@@ -369,8 +422,12 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
                 _git(ctx, ["--git-dir", str(mirror), "update-ref", "-d", ref], check=False)
     passed, failed = judge(document, exit_code, timed_out)
     refused = refused_hosts(proxy_log)
+    required = config.required()
+    # A run narrowed to some checks says so: its pass is not the gate list's, and the GitHub side must not read it as one.
+    covers_gate = set(required) <= set(targets)
     verdict = {"project": project, "commit": commit, "tree": tree, "base": base_sha, "base_ref": base,
                "jobs_file": jobs_name, "checks": document["checks"], "passed": passed,
+               "required": required, "covers_gate": covers_gate,
                "document": document["status"], "exit_code": exit_code, "timed_out": timed_out,
                "refused_hosts": refused, "image": image, "job": ctx.job, "started": round(started),
                "seconds": round(time.time() - started, 1)}
@@ -379,10 +436,13 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
     target.write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     ctx.output("verdict", target)
     logs = root / "runs" / project / tag
-    if (work / "out" / "runs").is_dir():
-        logs.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(work / "out" / "runs", logs, dirs_exist_ok=True)
-        ctx.output("logs", logs)
+    runs = work / "out" / "runs"
+    if runs.is_dir() and not runs.is_symlink():
+        copied = copy_logs(runs, logs)
+        for item in copied["skipped"][:20]:
+            ctx.log.warning(f"log not kept: {item}")
+        if copied["copied"]:
+            ctx.output("logs", logs)
     if not keep:
         _remove(work)
     for host_port in refused:
@@ -394,7 +454,8 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         ctx.finding(f"{project} {commit[:12]} by base {base_sha[:12]}: "
                     f"{', '.join(failed) or document['summary'] or 'the run'} did not pass in the sandbox")
     else:
-        ctx.summary(f"{project} {commit[:12]} by base {base_sha[:12]}: {', '.join(targets)} passed in the sandbox")
+        ctx.summary(f"{project} {commit[:12]} by base {base_sha[:12]}: {', '.join(targets)} passed in the sandbox"
+                    + ("" if covers_gate else f" (not the whole gate list: {', '.join(required)})"))
     return {"project": project, "commit": commit, "tree": tree, "base": base_sha, "checks": document["checks"],
             "passed": [n for n, s in document["checks"].items() if s == "passed"], "failed": failed,
-            "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out}
+            "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out, "covers_gate": covers_gate}

@@ -223,6 +223,49 @@ class Verdicts(unittest.TestCase):
                          json.dumps({"verdict": "refused", "host": "b.test", "port": 443}), "[1]"])
         self.assertEqual(sandbox.refused_hosts(log), ["b.test:443"])
 
+    def test_a_document_that_is_a_link_is_not_followed(self):
+        secret = self.folder / "elsewhere.json"
+        secret.write_text(json.dumps({"status": "ok", "result": {"jobs": {"a": {"status": "passed"}}}}), encoding="utf-8")
+        try:
+            os.symlink(secret, self.path)
+        except (OSError, NotImplementedError):
+            self.skipTest("this machine cannot make a link without privileges")
+        self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "invalid")
+
+
+class Logs(unittest.TestCase):
+    """The run's logs leave the container's folder as untrusted files: regular files only, each and all bounded."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="wb-logs-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.source, self.target = self.root / "runs", self.root / "kept"
+        (self.source / "job").mkdir(parents=True)
+
+    def test_a_long_log_keeps_its_end_and_the_total_is_bounded(self):
+        (self.source / "job" / "01.log").write_bytes(b"a" * 100 + b"THE END")
+        (self.source / "job" / "02.log").write_bytes(b"b" * 50)
+        (self.source / "job" / "03.log").write_bytes(b"c" * 50)
+        done = sandbox.copy_logs(self.source, self.target, file_limit=20, total_limit=45)
+        self.assertEqual((self.target / "job" / "01.log").read_bytes(), b"a" * 13 + b"THE END")
+        self.assertEqual(done["copied"], 2)
+        self.assertEqual(done["bytes"], 40)
+        self.assertEqual(len(done["skipped"]), 1)
+        self.assertIn("over the logs' limit", done["skipped"][0])
+
+    def test_a_link_is_skipped_never_followed(self):
+        host_file = self.root / "host-secret.txt"
+        host_file.write_text("a file of this machine's", encoding="utf-8")
+        try:
+            os.symlink(host_file, self.source / "job" / "01.log")
+            os.symlink(self.root, self.source / "job" / "folder", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("this machine cannot make a link without privileges")
+        done = sandbox.copy_logs(self.source, self.target)
+        self.assertEqual(done["copied"], 0)
+        self.assertFalse((self.target / "job" / "01.log").exists())
+        self.assertFalse((self.target / "job" / "folder").exists())
+
 
 class ContainerShape(unittest.TestCase):
     def test_the_container_gets_five_mounts_no_capabilities_and_an_internal_network(self):
@@ -323,6 +366,13 @@ class SandboxRun(unittest.TestCase):
         (cls.remote / "README.md").write_bytes(b"demo, better still\n")
         git(cls.remote, "commit", "-q", "-am", "honest, again")
         cls.honest_head = git(cls.remote, "rev-parse", "HEAD")
+        # one whose .gitattributes name a filter, which a machine's config could define as any command
+        git(cls.remote, "checkout", "-q", "main")
+        git(cls.remote, "checkout", "-q", "-b", "filtered")
+        (cls.remote / ".gitattributes").write_bytes(b"README.md filter=hostile\n")
+        git(cls.remote, "add", "-A")
+        git(cls.remote, "commit", "-q", "-m", "filtered")
+        cls.filtered_head = git(cls.remote, "rev-parse", "HEAD")
         git(cls.remote, "checkout", "-q", "main")
         cls.config = cls.root / "machine-config"
         cls.config.mkdir()
@@ -336,6 +386,12 @@ class SandboxRun(unittest.TestCase):
         # A host that converts line endings, as Git for Windows does by default; the sandbox's clone must not.
         global_config = self.base_folder / "gitconfig"
         global_config.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+        # ... and whose config defines a filter as a command, as Git for Windows' defines the LFS one
+        self.smudged = self.base_folder / "smudged"
+        python, marker = Path(sys.executable).as_posix(), self.smudged.as_posix()
+        REAL_RUN(["git", "config", "--file", str(global_config), "filter.hostile.smudge",
+                  f"{python} -c \"import sys, shutil; open('{marker}', 'a').write('ran'); "
+                  "shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\""], check=True)
         patcher = mock.patch.dict(os.environ, {"WB_CONFIG": str(self.config), "GIT_CONFIG_GLOBAL": str(global_config)})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -396,6 +452,25 @@ class SandboxRun(unittest.TestCase):
         sandbox.sandbox_run(ctx, "demo", self.honest_head, "main", fetch="refs/heads/honest", url=str(self.remote))
         proxy = next(c for c in self.calls if c[0] == "run" and "--detach" in c)
         self.assertEqual(proxy[proxy.index("--hosts") + 1], "repo.maven.apache.org,maven.example.org")
+
+    def test_no_command_of_this_machines_git_config_runs_on_the_untrusted_tree(self):
+        # the control: with this machine's config, the tree's .gitattributes start the configured command
+        with mock.patch.object(sandbox, "_isolated_env", lambda path: {}):
+            self.run_sandbox(self.filtered_head, "refs/heads/filtered", job="f1")
+        self.assertTrue(self.smudged.exists(), "the control did not run the filter, so the test proves nothing")
+        self.smudged.unlink()
+        ctx, result = self.run_sandbox(self.filtered_head, "refs/heads/filtered", job="f2")
+        self.assertFalse(self.smudged.exists())
+        self.assertEqual(ctx.outcome, "ok", ctx.summary_text)
+
+    def test_a_run_narrowed_to_some_checks_says_it_is_not_the_gate_list(self):
+        ctx, result = self.run_sandbox(self.honest_head, "refs/heads/honest", job="n1", checks=["strict"])
+        self.assertEqual(ctx.outcome, "ok")
+        self.assertFalse(result["covers_gate"])
+        self.assertIn("not the whole gate list", ctx.summary_text)
+        verdict = json.loads(Path(result["verdict"]).read_text(encoding="utf-8"))
+        self.assertEqual((verdict["required"], verdict["covers_gate"]), (["strict", "lf"], False))
+        self.assertTrue(self.run_sandbox(self.honest_head, "refs/heads/honest", job="n2")[1]["covers_gate"])
 
     def test_a_ref_that_moved_on_from_the_commit_asked_for_is_refused(self):
         from wb_core.module import ParamError
