@@ -6,10 +6,8 @@ child job with ci's own configuration; its result is signed only if it names the
 gate checks again. While the run is out the lease is renewed every five minutes; when the gate says the run was
 superseded, the job is cancelled.
 
-What a signature vouches for: that this install ran the leased commit's checks and reported this result. Host jobs
-take their configuration from the daemon, which runs in the container beside ci.run's steps, so a check's code that
-could change the daemon could change what the sandbox runs. Until those steps run without that reach, a runner is as
-trustworthy as the projects whose checks its Workbench runs."""
+What a signature vouches for: that this install ran the leased commit's checks and reported this result; it is
+worth as much as the install."""
 
 from __future__ import annotations
 

@@ -55,10 +55,8 @@ stays there, outside every folder Workbench's container mounts (the runner refus
 (`github.runner`) leases a run, runs `ci.sandbox-run` on it as a child job, and signs the verdict only when the result
 names the leased commit and base.
 
-What a runner's signature vouches for is that install's word. Its host jobs take their configuration from
-Workbench's daemon, which runs in the container beside `ci.run`'s steps, so a check's code that could change the
-daemon could change what the sandbox runs. Until those steps run without that reach, list a runner only on a machine
-whose Workbench runs projects you trust, and revoke it (`active = 0`) the moment that is in doubt.
+A runner's signature is that Workbench install's word, and worth as much as the install. List a runner only on a
+machine you trust, and revoke it (`active = 0`) the moment that is in doubt.
 
 ### Requests
 
