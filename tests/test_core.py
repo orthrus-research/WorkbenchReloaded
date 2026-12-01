@@ -102,8 +102,8 @@ class ConfigMerge(unittest.TestCase):
         run.mkdir(exist_ok=True)
         (run / "token").write_text("t", encoding="ascii")
         service = compose.generate(config, run, platform.Profile("windows", "desktop"))["services"]["wb"]
-        self.assertIn(f"{shared.resolve()}:/etc/wb-layers/0:ro", service["volumes"])
-        self.assertEqual(service["environment"]["WB_CONFIG_LAYERS"], "/etc/wb-layers/0")
+        self.assertIn(f"{shared.resolve()}:/run/wb/layers/0:ro", service["volumes"])
+        self.assertEqual(service["environment"]["WB_CONFIG_LAYERS"], "/run/wb/layers/0")
         (shared / "workbench.toml").write_text("[core.config]\nlayers = ['elsewhere']\n", encoding="utf-8")
         with self.assertRaises(wbconfig.ConfigError):
             wbconfig.load(self.folder)

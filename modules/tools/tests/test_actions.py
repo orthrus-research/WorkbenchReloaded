@@ -844,5 +844,81 @@ class GateTest(Project):
         self.assertEqual(code, cli.OK)
 
 
+class StepUserTest(Project):
+    """Steps run as a user of their own (Workbench's container): started through setpriv with no capabilities, and
+    what they made copied by this process only from inside the checkouts, never through a link."""
+
+    config = "[jobs.build]\nartifacts = ['out/*.jar']\nsteps = [{ name = \"pass\", run = " + PASS + " }]\n"
+
+    def test_no_step_user_starts_the_command_as_it_is(self):
+        self.assertEqual(actions.step_prefix(None), [])
+
+    def test_a_step_user_is_started_through_setpriv_with_nothing_to_regain(self):
+        with mock.patch.object(actions.shutil, "which", return_value="/usr/bin/setpriv"):
+            prefix = actions.step_prefix((1100, 1100))
+        self.assertEqual(prefix, ["/usr/bin/setpriv", "--reuid=1100", "--regid=1100", "--clear-groups",
+                                  "--inh-caps=-all", "--ambient-caps=-all", "--no-new-privs", "--"])
+        with mock.patch.object(actions.shutil, "which", return_value="/usr/bin/setpriv"):
+            with self.assertRaises(cli.ToolError):
+                actions.step_prefix((0, 1100))
+        with mock.patch.object(actions.shutil, "which", return_value=None):
+            with self.assertRaises(cli.ToolError):
+                actions.step_prefix((1100, 1100))
+
+    def test_the_step_runs_behind_the_prefix_with_a_group_writable_umask(self):
+        seen = {}
+
+        def popen(command, **kwargs):
+            seen.update(command=command, umask=kwargs.get("umask"))
+            raise OSError("not started")
+
+        log = Path(self.temporary.name) / "step.log"
+        with mock.patch.object(actions, "step_prefix", return_value=["setpriv", "--"]), \
+                mock.patch.object(actions.subprocess, "Popen", popen):
+            code = actions.run_step(["build", "it"], log, self.root, {}, user=(1100, 1100))[0]
+        self.assertEqual((code, seen["command"], seen["umask"]), (127, ["setpriv", "--", "build", "it"], 0o002))
+        with mock.patch.object(actions.subprocess, "Popen", popen):
+            actions.run_step(["build"], log, self.root, {})
+        self.assertEqual((seen["command"], seen["umask"]), (["build"], None))
+
+    def test_an_artifact_a_step_made_is_copied_from_inside_the_checkout_only(self):
+        config = self.load()
+        config.step_user = (1100, 1100)
+        (self.root / "out").mkdir()
+        (self.root / "out" / "tool.jar").write_bytes(b"jar")
+        run = Path(self.temporary.name) / "run"
+        kept = actions.keep_artifacts(config, "build", {}, run)
+        self.assertEqual((run / "build" / "artifacts" / "tool.jar").read_bytes(), b"jar")
+        self.assertEqual(kept["tool.jar"]["bytes"], 3)
+
+    def test_an_artifact_that_is_a_link_is_never_followed(self):
+        config = self.load()
+        config.step_user = (1100, 1100)
+        secret = Path(self.temporary.name) / "secret.txt"
+        secret.write_bytes(b"a secret of the machine")
+        (self.root / "out").mkdir()
+        try:
+            (self.root / "out" / "tool.jar").symlink_to(secret)
+        except OSError:
+            self.skipTest("this machine does not let the test make a link")
+        run = Path(self.temporary.name) / "run"
+        with self.assertRaises(cli.ToolError):
+            actions.keep_artifacts(config, "build", {}, run)
+        self.assertFalse((run / "build" / "artifacts" / "tool.jar").exists())
+        config.step_user = None  # run as the steps' own user, as before: copied as it always was
+        actions.keep_artifacts(config, "build", {}, run)
+
+    def test_an_artifact_outside_the_checkouts_is_refused(self):
+        outside = Path(tempfile.mkdtemp())  # the fixture's checkout is its whole temporary folder
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "tool.jar").write_bytes(b"jar")
+        self.write_config(f"[jobs.build]\nartifacts = ['{outside.as_posix()}/*.jar']\n"
+                          f"steps = [{{ name = \"pass\", run = {PASS} }}]\n")
+        config = self.load()
+        config.step_user = (1100, 1100)
+        with self.assertRaises(cli.ToolError):
+            actions.keep_artifacts(config, "build", {}, Path(self.temporary.name) / "run")
+
+
 if __name__ == "__main__":
     unittest.main()

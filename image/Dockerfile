@@ -91,7 +91,7 @@ RUN printf '#!/bin/sh\n. /opt/wb/code.sh\nwb_pick_code read || exit 3\nexec pyth
  && du -sh /opt/jdk | sed 's/^/jdks: /'
 ENV PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     PYTHONDONTWRITEBYTECODE=1 \
-    WB_CONFIG=/etc/wb \
+    WB_CONFIG=/run/wb/config \
     WB_IN_CONTAINER=1 \
     WB_STATE_DIR=/var/lib/wb \
     JAVA_HOME=/opt/jdk/26 \
@@ -100,11 +100,12 @@ ENV PATH=/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
     JAVA_HOME_25_X64=/opt/jdk/25 \
     JAVA_HOME_26_X64=/opt/jdk/26 \
     JAVA_HOME_27_X64=/opt/jdk/27
-# No USER: the entrypoint drops to the host's user (WB_UID, WB_GID; default 1000) before Workbench starts. The
+# No USER: the entrypoint drops to the host's user (WB_UID, WB_GID; default 1000) before Workbench starts, and keeps
+# a check's steps to a user of their own (WB_STEP_UID, WB_STEP_GID; default 1100). The
 # daemon's commit is the release's (its RELEASE.json), which the entrypoint exports as WB_COMMIT.
 WORKDIR /var/lib/wb
 VOLUME ["/var/lib/wb"]
 EXPOSE 7377
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD \
-  python3 -c "import urllib.request as u;t=open('/run/secrets/wb_token').read().strip();r=u.Request('http://127.0.0.1:7377/v1/health',headers={'Authorization':'Bearer '+t});u.urlopen(r,timeout=4)" || exit 1
+  python3 -c "import os,urllib.request as u;p=os.environ.get('WB_SECRETS_DIR','/run/wb/secrets')+'/wb_token';p=p if os.path.exists(p) else '/run/secrets/wb_token';t=open(p).read().strip();r=u.Request('http://127.0.0.1:7377/v1/health',headers={'Authorization':'Bearer '+t});u.urlopen(r,timeout=4)" || exit 1
 ENTRYPOINT ["/opt/wb/entrypoint.sh", "python3", "-m", "wb_core"]

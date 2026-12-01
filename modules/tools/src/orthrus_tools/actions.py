@@ -113,6 +113,8 @@ class Config:
     python: str | None = None
     identity: dict[str, Any] | None = None
     stop: threading.Event | None = None
+    # (uid, gid): run each step as this user, with no capabilities and no way to gain one (see ``step_prefix``).
+    step_user: tuple[int, int] | None = None
 
     @property
     def env(self) -> Any:
@@ -798,6 +800,23 @@ def step_log_name(index: int, name: str) -> str:
     return f"{index:02d}-" + (re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "step") + ".log"
 
 
+def step_prefix(user: tuple[int, int] | None) -> list[str]:
+    """What a step's command is started through to run as ``user`` (uid, gid): setpriv drops to that user with no
+    supplementary groups, no capabilities (inheritable and ambient cleared; nothing permitted once the uid changes)
+    and no_new_privs, so neither a setuid program nor a file capability gives one back. The caller must hold
+    CAP_SETUID and CAP_SETGID, and CAP_KILL to stop the step. None: the step runs as this process does."""
+    if user is None:
+        return []
+    setpriv = shutil.which("setpriv")
+    if setpriv is None:
+        raise ToolError(USAGE, "steps are to run as a user of their own, and setpriv is not on PATH")
+    uid, gid = int(user[0]), int(user[1])
+    if uid <= 0 or gid <= 0:
+        raise ToolError(USAGE, f"a step user is never root: uid {uid}, gid {gid}")
+    return [setpriv, f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+            "--no-new-privs", "--"]
+
+
 def run_step(
     command: list[str],
     log: Path,
@@ -807,21 +826,25 @@ def run_step(
     *,
     base: Any = None,
     stop: threading.Event | None = None,
+    user: tuple[int, int] | None = None,
 ) -> tuple[int, float, list[Any], int | None]:
     """(exit code, seconds, timing records, peak RSS in bytes). A step may print ``timing {json}``
     lines, which the summary keeps and ``actions report`` tabulates. A command that cannot start
     exits 127. The step's environment is ``base`` (None: this process's) with ``env`` over it.
-    When ``stop`` is set while the step runs, the step and what it started are killed. The peak is
+    When ``stop`` is set while the step runs, the step and what it started are killed. With ``user`` the step runs
+    as that user (``step_prefix``), with umask 002, so what it makes in the folders it shares with the run's other
+    steps (setgid, the step group's) stays theirs to change; its log is still written by this process. The peak is
     the most resident memory the step's process tree held at once while it ran
     (``processes.tree``); None where it could not be read."""
     started = time.monotonic()
     timings: list[Any] = []
+    prefix = step_prefix(user)
     with log.open("w", encoding="utf-8", errors="replace") as stream:
         stream.write("$ " + " ".join(command) + "\n\n")
         stream.flush()
         try:
             process = subprocess.Popen(
-                command,
+                [*prefix, *command],
                 cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -832,6 +855,7 @@ def run_step(
                 env={**(os.environ if base is None else base), "PYTHONUNBUFFERED": "1", **env},
                 # A step that may be stopped leads a session of its own, so killing its group reaches what it started.
                 start_new_session=stop is not None and os.name != "nt",
+                **({"umask": 0o002} if user is not None else {}),
             )
         except OSError as error:
             stream.write(f"cannot start {command[0]}: {error}\n")
@@ -936,7 +960,7 @@ def run_job(
             out.line(f"    [{name}] {line}")
 
         code, seconds, timings, peak = run_step(command, log, cwd, env, echo if verbose else None,
-                                                base=config.env, stop=config.stop)
+                                                base=config.env, stop=config.stop, user=config.step_user)
         entry: dict[str, Any] = {
             "name": step["name"],
             "exitCode": code,
@@ -979,6 +1003,24 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _copy_step_file(config: Config, source: Path, destination: Path) -> None:
+    """Copies a file the run's steps made, when they ran as a user of their own: this process may read what they may
+    not (the run's secrets, Workbench's state), so a link is never followed, and a file outside the run's checkouts
+    is refused. The last part is opened with O_NOFOLLOW, so a link put in its place after the check is not followed
+    either."""
+    roots = [Path(os.path.realpath(config.root)), *[Path(os.path.realpath(r.path)) for r in config.repositories]]
+    real = Path(os.path.realpath(source))
+    if source.is_symlink() or not any(real == root or real.is_relative_to(root) for root in roots):
+        raise ToolError(FINDING, f"its artifact {source} is a link or lies outside the run's checkouts; a file the "
+                                 "steps made is copied only from inside them, and never through a link")
+    try:
+        handle = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as error:
+        raise ToolError(FINDING, f"its artifact {source} cannot be opened as a plain file: {error}") from None
+    with os.fdopen(handle, "rb") as reader, destination.open("wb") as writer:
+        shutil.copyfileobj(reader, writer)
+
+
 def keep_artifacts(config: Config, name: str, values: dict[str, Any], run_dir: Path) -> dict[str, dict[str, Any]]:
     """Copy the files a passed job's ``artifacts`` globs match (relative to the root, or absolute; ``**`` crosses
     folders) into ``<run>/<job>/artifacts``, each with its SHA-256, so what a run built stays with the run that
@@ -997,7 +1039,10 @@ def keep_artifacts(config: Config, name: str, values: dict[str, Any], run_dir: P
                 raise ToolError(FINDING, f"two of its artifacts are named {source.name}")
             target.mkdir(parents=True, exist_ok=True)
             destination = target / source.name
-            shutil.copy2(source, destination)
+            if config.step_user is not None:
+                _copy_step_file(config, source, destination)
+            else:
+                shutil.copy2(source, destination)
             kept[source.name] = {
                 "sha256": file_sha256(destination),
                 "bytes": destination.stat().st_size,
@@ -1606,6 +1651,7 @@ def execute(
     python: str | None = None,
     identity: dict[str, Any] | None = None,
     stop: threading.Event | None = None,
+    step_user: tuple[int, int] | None = None,
     if_needed: bool = False,
     keep_going: bool = False,
     dry_run: bool = False,
@@ -1622,12 +1668,13 @@ def execute(
     another project's files were laid out (``tools``: {project: folder}), which the CLI reads from WB_SET_IDENTITY,
     WB_JDK_IDENTITY, WB_USES_IDENTITY and WB_TOOLS_ROOTS. When ``stop`` is set the running
     steps are killed and ``Stopped`` is raised after the run's summary is written; KeyboardInterrupt is not caught.
-    Steps still run as processes of their own; only the engine runs in the caller."""
+    Steps still run as processes of their own; only the engine runs in the caller. ``step_user`` (uid, gid) runs
+    every step as that user (``step_prefix``)."""
     out = Output("actions", True, io.StringIO(), io.StringIO())
     out.command = "run"
     try:
         loaded = load(root.resolve(), config, environ=environ)
-        loaded.python, loaded.identity, loaded.stop = python, identity, stop
+        loaded.python, loaded.identity, loaded.stop, loaded.step_user = python, identity, stop, step_user
         if runs is not None:
             loaded.runs = runs
         arguments = argparse.Namespace(

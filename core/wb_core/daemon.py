@@ -1,6 +1,6 @@
 """``python -m wb_core``: load the config folder and the modules, recover, run startup hooks, serve /v1.
 
-Config comes from WB_CONFIG (in the image: /etc/wb). Modules come from the ``wb.modules`` entry points,
+Config comes from WB_CONFIG (in the image: /run/wb/config). Modules come from the ``wb.modules`` entry points,
 from WB_MODULE_PATH, and from the repository's own ``modules/`` folder.
 """
 
@@ -25,7 +25,7 @@ from .settings import SettingsError, resolve
 
 
 def load(config_folder: str | None = None):
-    config = wbconfig.load(config_folder or os.environ.get("WB_CONFIG") or "/etc/wb")
+    config = wbconfig.load(config_folder or os.environ.get("WB_CONFIG") or "/run/wb/config")
     modules = discover([REPO_ROOT / "modules"])
     settings = resolve(config, {m.name: m.config for m in modules})
     # The platform profile `wb up` chose (wb.platform): where to listen, and how to reach wb-host.
@@ -47,7 +47,7 @@ def load(config_folder: str | None = None):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wb-core", description="The Workbench daemon.")
-    parser.add_argument("--config", help="config folder (default: WB_CONFIG or /etc/wb)")
+    parser.add_argument("--config", help="config folder (default: WB_CONFIG or /run/wb/config)")
     parser.add_argument("--check", action="store_true", help="check the config and modules, then exit")
     args = parser.parse_args(argv)
     try:
@@ -72,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         hub.close()
         return 0
-    token_path = Path(core["api"]["token_file"])
+    from .settings import mounted_secret, secrets_dir
+    token_path = Path(core["api"]["token_file"] or mounted_secret("wb_token") or secrets_dir() / "wb_token")
     token = token_path.read_text(encoding="ascii").strip() if token_path.is_file() else os.environ.get("WB_TOKEN")
     if not token:
         hub.error(f"no API token at {token_path}; refusing to serve without one (D14)")

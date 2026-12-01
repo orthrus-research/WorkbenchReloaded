@@ -29,6 +29,7 @@ SUITES = [
     ["tests/test_gc.py"],
     ["tests/test_artifacts.py"],
     ["tests/test_platform.py"],
+    ["tests/test_step_user.py"],
     ["tests/test_checks.py"],
     ["tests/test_runs.py"],
     ["tests/test_ci.py"],
