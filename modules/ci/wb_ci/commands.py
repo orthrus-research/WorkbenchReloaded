@@ -43,7 +43,8 @@ STEP_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC
             "TMPDIR", "TEMP", "TMP", "PYTHONDONTWRITEBYTECODE",
             "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
             "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
-PROJECT_KEYS = {"repo", "config", "jdk", "env", "python", "workflow", "gate"}  # gate = false: pushes are only scrubbed
+PROJECT_KEYS = {"repo", "config", "jdk", "env", "python", "workflow", "gate",  # gate = false: pushes are only scrubbed
+                "sandbox_hosts"}  # more hosts its sandboxed runs may reach (ci.sandbox-run)
 REPOSITORY_SCRIPT = "workbench-repository.gradle"  # in the Gradle home's init.d: toolchain's rescue repository
 COLD_SCRIPT = "workbench-cold.gradle"  # in the Gradle home's init.d: a cold run's builds use no build cache
 COLD_INIT = b"""// Written by Workbench's ci module. A cold run (WB_COLD set) builds every task: no build cache is read or written.

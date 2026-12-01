@@ -1,0 +1,400 @@
+"""ci.sandbox-run: a commit from a source Workbench does not trust (a pull request from a fork) checked in a throwaway
+container, by the checks of a base commit, with nothing of Workbench's within its reach.
+
+ci.run's steps run in Workbench's worker, which reads the machine's config and secrets and writes the Store and CI's
+records. A check is the project's own code, so a commit from outside run there could forge a pass or read a key. This
+command keeps every trusted step for itself and gives the commit's code only a container that holds nothing:
+
+- The checks come from ``base``: its jobs file (project.toml, else actions.toml) is read from the base commit and
+  given to the engine. The commit's own jobs file is never read, so changing it cannot narrow what it is judged by.
+- The commit is fetched into a mirror of the project's remote that only this command writes; no checkout of the
+  person's is touched. It is cloned plainly into a work folder, and the tree the verdict names is read there, by this
+  command, before anything runs.
+- The container mounts the clone, the base's jobs file (read-only), an output folder, a home folder and Workbench's
+  release (read-only, for the engine), and nothing else: no state, config, secrets, Store or records. It runs as
+  nobody, with every capability dropped, no new privileges, a read-only root, memory, CPU and process limits, and a
+  hard time limit.
+- Its network is an internal one of its own. The one way out is an egress proxy on that network (egress.py) that
+  allows only ``[modules.ci] sandbox_hosts`` and the project's own ``sandbox_hosts`` by name, and refuses an address that is not public once resolved, so
+  neither the daemon, the host runner nor the local network answers.
+- The verdict is the engine's document, read strictly (size, shape, only the base's checks) and held against the
+  container's exit code. It is kept in the controller's own folder by tree and base, never in the Store or CI's
+  records, so a landing and the push gate never count it.
+- Host checks never run here. Checks that build with ``{gradle}`` need the Set's Gradle and the Store, which the
+  sandbox is not given yet; they are refused, not run without them.
+
+The commit's code can still make its own checks pass by changing the build: the verdict says what the base's checks
+reported on that tree, and a review reads the change."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from wb_core.module import Context, EnvironmentProblem, ParamError
+
+from . import commands as ci
+
+RELEASE = Path(__file__).resolve().parents[3]  # the release this job runs from: mounted read-only for the engine
+INNER = "/opt/wb/release/modules/ci/wb_ci/sandbox_inner.py"
+EGRESS = "/opt/wb/release/modules/ci/wb_ci/egress.py"
+PROXY_PORT = 3128
+NOBODY = "65534:65534"
+COMMIT_ID = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+DOCUMENT_LIMIT = 8 * 1024 * 1024  # a document larger than this is no verdict
+JOB_STATUSES = {"passed", "failed", "skipped"}
+DEFAULT_IMAGE = "wb-core:dev"
+
+
+# ---------------------------------------------------------------------------------------------
+# what the run is: pure, so the tests can read it
+
+def container_args(*, name: str, network: str, image: str, release: Path, tree: Path, project_dir: str, jobs: Path,
+                   out: Path, home: Path, proxy: str, jdk: str, memory_gb: int, cpus: int, targets: list[str],
+                   requirements: list[str], keep_going: bool) -> list[str]:
+    """``docker run`` arguments for the run's container: the five mounts and nothing more, as nobody, with every
+    capability dropped, no new privileges, a read-only root and limits, on the run's internal network, reaching out
+    only through ``proxy``. The image's healthcheck asks for the daemon, which is not here: it is switched off."""
+    proxy_url = f"http://{proxy}:{PROXY_PORT}"
+    java_options = (f"-Dhttp.proxyHost={proxy} -Dhttp.proxyPort={PROXY_PORT} -Dhttps.proxyHost={proxy} "
+                    f"-Dhttps.proxyPort={PROXY_PORT} -Dhttp.nonProxyHosts=localhost|127.0.0.1")
+    env = {"HOME": "/sandbox/home", "GRADLE_USER_HOME": "/sandbox/home/gradle", "HTTP_PROXY": proxy_url,
+           "HTTPS_PROXY": proxy_url, "http_proxy": proxy_url, "https_proxy": proxy_url,
+           "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1", "JAVA_TOOL_OPTIONS": java_options,
+           "PYTHONDONTWRITEBYTECODE": "1", "WB_SANDBOX": "1"}
+    if jdk:
+        env["JAVA_HOME"] = f"/opt/jdk/{jdk}"
+        env["PATH"] = f"/opt/jdk/{jdk}/bin:/opt/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    args = ["run", "--rm", "--name", name, "--network", network, "--no-healthcheck", "--user", NOBODY, "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g",
+            "--pids-limit", "4096", "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
+            "--cpus", str(cpus), "--workdir", f"/work/{project_dir}",
+            "--mount", f"type=bind,source={tree},target=/work/{project_dir}",
+            "--mount", f"type=bind,source={jobs.parent},target=/jobs,readonly",
+            "--mount", f"type=bind,source={out},target=/out",
+            "--mount", f"type=bind,source={home},target=/sandbox/home",
+            "--mount", f"type=bind,source={release},target=/opt/wb/release,readonly"]
+    for key, value in env.items():
+        args += ["--env", f"{key}={value}"]
+    args += ["--entrypoint", "python3", image, INNER, "--root", f"/work/{project_dir}", "--config",
+             f"/jobs/{jobs.name}", "--out", "/out"]
+    for target in targets:
+        args += ["--target", target]
+    for name_ in requirements:
+        args += ["--requirements", name_]
+    if keep_going:
+        args.append("--keep-going")
+    return args
+
+
+def proxy_args(*, name: str, image: str, release: Path, hosts: list[str]) -> list[str]:
+    """``docker run`` arguments for the run's egress proxy: on the default bridge (the internal network is connected
+    after), as nobody, with nothing mounted but the release."""
+    return ["run", "--detach", "--name", name, "--network", "bridge", "--no-healthcheck", "--user", NOBODY, "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "256", "--memory", "256m",
+            "--mount", f"type=bind,source={release},target=/opt/wb/release,readonly",
+            "--entrypoint", "python3", image, EGRESS, "--port", str(PROXY_PORT), "--hosts", ",".join(hosts)]
+
+
+def read_document(path: Path, targets: list[str]) -> dict:
+    """The verdict from the container's document, read as untrusted input: a bounded JSON object whose jobs are judged
+    only for ``targets``. Returns {"status", "checks": {target: status}, "summary"}; a target the document does not
+    report is "missing"."""
+    if not path.is_file():
+        return {"status": "missing", "checks": {t: "missing" for t in targets},
+                "summary": "the container left no document"}
+    size = path.stat().st_size
+    if size > DOCUMENT_LIMIT:
+        return {"status": "invalid", "checks": {t: "missing" for t in targets},
+                "summary": f"the document is {size} bytes, over the {DOCUMENT_LIMIT} a verdict may take"}
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return {"status": "invalid", "checks": {t: "missing" for t in targets},
+                "summary": f"the document is not JSON: {error}"[:300]}
+    if not isinstance(document, dict):
+        return {"status": "invalid", "checks": {t: "missing" for t in targets}, "summary": "the document is no object"}
+    status = document.get("status")
+    status = status if status in ("ok", "finding", "usage", "environment") else "invalid"
+    result = document.get("result") if isinstance(document.get("result"), dict) else {}
+    jobs = result.get("jobs") if isinstance(result.get("jobs"), dict) else {}
+    checks = {}
+    for target in targets:
+        job = jobs.get(target)
+        value = job.get("status") if isinstance(job, dict) else None
+        checks[target] = value if value in JOB_STATUSES else "missing"
+    summary = document.get("summary")
+    return {"status": status, "checks": checks, "summary": str(summary)[:300] if isinstance(summary, str) else ""}
+
+
+def judge(document: dict, exit_code: int | None, timed_out: bool) -> tuple[bool, list[str]]:
+    """Whether the run passed, and the checks that did not: every target passed, the document says ok and the
+    container exited 0. The worse of the document and the exit code wins."""
+    failed = [name for name, status in document["checks"].items() if status != "passed"]
+    passed = not timed_out and exit_code == 0 and document["status"] == "ok" and not failed
+    return passed, failed
+
+
+def refused_hosts(log: str) -> list[str]:
+    """The hosts the egress proxy refused, from its JSON lines (anything else on its stdout is ignored)."""
+    found: dict[str, None] = {}
+    for line in log.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("verdict") == "refused" and record.get("host"):
+            found[f"{record['host']}:{record.get('port')}"] = None
+    return list(found)
+
+
+def uses_gradle(config, targets: list[str]) -> list[str]:
+    """The targets whose steps name ``{gradle}``: they build on the Set's Gradle and the Store."""
+    named = []
+    for target in targets:
+        job = config.jobs.get(target) or {}
+        if "{gradle}" in json.dumps(job.get("steps") or []):
+            named.append(target)
+    return named
+
+
+# ---------------------------------------------------------------------------------------------
+# the run
+
+def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
+    try:
+        done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise EnvironmentProblem("docker is not on this machine's PATH; the sandbox needs it") from None
+    if check and done.returncode != 0:
+        raise EnvironmentProblem(f"docker {args[0]} failed: {(done.stderr or done.stdout).strip()[-400:]}")
+    return done
+
+
+def _image(ctx: Context) -> str:
+    """The image the sandbox runs: [modules.ci] sandbox_image, else the one Workbench's daemon runs."""
+    configured = str(ctx.config.get("sandbox_image") or "")
+    if configured:
+        return configured
+    done = _docker(ctx, ["ps", "--filter", "label=com.docker.compose.project=wb", "--filter",
+                         "label=com.docker.compose.service=wb", "--format", "{{.Image}}"], check=False)
+    image = next((line.strip() for line in (done.stdout or "").splitlines() if line.strip()), "")
+    if image:
+        return image
+    if _docker(ctx, ["image", "inspect", DEFAULT_IMAGE], check=False).returncode == 0:
+        return DEFAULT_IMAGE
+    raise EnvironmentProblem("no image to run the sandbox in: the daemon is not running and [modules.ci] "
+                             "sandbox_image names none; start Workbench (wb up) or set sandbox_image")
+
+
+def _git(ctx: Context, args: list[str], check: bool = True) -> str:
+    done = subprocess.run(["git", *args], capture_output=True, text=True, env={**os.environ, **ci.GIT_SAFE})
+    if check and done.returncode != 0:
+        raise EnvironmentProblem(f"git {args[0] if args[0] != '--git-dir' else args[2]} failed: "
+                                 f"{(done.stderr or done.stdout).strip()[-400:]}")
+    return done.stdout.strip()
+
+
+def _remote(ctx: Context, entry: dict, url: str) -> str:
+    if url:
+        return url
+    found = _git(ctx, ["--git-dir", str(ci._git_dir(ctx, entry["source"])), "remote", "get-url", "origin"],
+                 check=False)
+    if not found:
+        raise ParamError("the project's checkout has no origin remote; give the remote with url=")
+    return found
+
+
+def _fetch(ctx: Context, mirror: Path, url: str, what: str, into: str):
+    """Fetches ``what`` (a ref, a branch name or a commit id) of ``url`` into the mirror as ``into``."""
+    if COMMIT_ID.match(what):
+        source = what
+    elif what.startswith("refs/"):
+        source = what
+    else:
+        source = f"refs/heads/{what}"
+    _git(ctx, ["--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url,
+               f"+{source}:{into}"])
+
+
+def _remove(folder: Path):
+    """Removes a work folder whole: git keeps its objects read-only, which a plain removal leaves behind on Windows."""
+    import stat
+
+    def again(function, path, _error):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+        except OSError:
+            pass
+
+    if folder.exists():
+        shutil.rmtree(folder, onexc=again)
+
+
+def _verdict_path(root: Path, project: str, tree: str, base: str, job: str) -> Path:
+    return root / "verdicts" / project / tree / f"{base[:12]}.{job}.json"
+
+
+def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str = "", url: str = "",
+                checks: list | None = None, keep_going: bool = False, memory_gb: int = 8, cpus: int = 4,
+                minutes: int = 90, keep: bool = False):
+    commit, base, fetch = str(commit).strip().lower(), str(base).strip(), str(fetch).strip()
+    if not COMMIT_ID.match(commit):
+        raise ParamError(f"commit must be a full commit id (40 or 64 hex digits), not {commit[:80]!r}: the verdict is "
+                         "bound to exactly the commit it names")
+    if not (COMMIT_ID.match(base.lower()) or REF.match(base)) or ".." in base:
+        raise ParamError(f"base {base[:80]!r} is neither a branch nor a full commit id")
+    if fetch and (not REF.match(fetch) or ".." in fetch):
+        raise ParamError(f"fetch {fetch[:80]!r} is not a ref")
+    if memory_gb < 1 or cpus < 1 or minutes < 1:
+        raise ParamError("memory_gb, cpus and minutes must each be at least 1")
+    entry = ci._project(ctx, project)
+    hosts = list(dict.fromkeys([*(str(h) for h in ctx.config.get("sandbox_hosts") or []),
+                                *(str(h) for h in entry.get("sandbox_hosts") or [])]))
+    remote = _remote(ctx, entry, str(url or ""))
+    root = ci._folder(ctx, "sandbox_root", ci._state() / "ci" / "sandbox")
+    mirror = root / "mirrors" / f"{project}.git"
+    work = root / "work" / f"{project}-{ctx.job}"
+    image = _image(ctx)
+    if not (RELEASE / "modules" / "tools" / "src").is_dir():
+        raise EnvironmentProblem(f"{RELEASE} holds no actions engine (modules/tools/src) to mount into the sandbox")
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "-", ctx.job)
+    network, proxy, box = f"wb-sandbox-{tag}", f"wb-sandbox-proxy-{tag}", f"wb-sandbox-run-{tag}"
+    head_ref, base_ref = f"refs/sandbox/{tag}/head", f"refs/sandbox/{tag}/base"
+    started = time.time()
+    timed_out, exit_code, proxy_log = False, None, ""
+    try:
+        # 1. the commit and the base, into a mirror only this command writes
+        if not (mirror / "HEAD").is_file():
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            _git(ctx, ["init", "--quiet", "--bare", str(mirror)])
+        ctx.progress("fetch", msg=f"{project} {commit[:12]} and base {base} from its remote")
+        _fetch(ctx, mirror, remote, fetch or commit, head_ref)
+        _fetch(ctx, mirror, remote, base, base_ref)
+        if _git(ctx, ["--git-dir", str(mirror), "cat-file", "-t", commit], check=False) != "commit":
+            raise ParamError(f"{commit[:12]} is not a commit the remote gave for {fetch or commit}")
+        head_sha = _git(ctx, ["--git-dir", str(mirror), "rev-parse", "--verify", f"{head_ref}^{{commit}}"])
+        if head_sha != commit:
+            # What was asked for is one commit: a ref that moved on since names another, which nobody asked to run.
+            raise ParamError(f"{fetch} is at {head_sha[:12]} now, not {commit[:12]}: the commit moved on; ask again "
+                             "for the commit it is at")
+        base_sha = _git(ctx, ["--git-dir", str(mirror), "rev-parse", "--verify", f"{base_ref}^{{commit}}"])
+        tree = _git(ctx, ["--git-dir", str(mirror), "rev-parse", "--verify", f"{commit}^{{tree}}"])
+        # 2. the base's jobs file, never the commit's
+        for jobs_name in ci._jobs_names(entry):
+            shown = subprocess.run(["git", "--git-dir", str(mirror), "show", f"{base_sha}:{jobs_name}"],
+                                   capture_output=True, env={**os.environ, **ci.GIT_SAFE})
+            if shown.returncode == 0:
+                break
+        else:
+            raise ParamError(f"base {base_sha[:12]} has no {ci._jobs_name(entry)}, so there are no checks to judge "
+                             "the commit by")
+        jobs = work / "jobs" / Path(jobs_name).name
+        jobs.parent.mkdir(parents=True, exist_ok=True)
+        jobs.write_bytes(shown.stdout)
+        # 3. a plain clone of the commit (no objects borrowed from anywhere the container cannot see)
+        project_dir = entry["source"].name
+        clone = work / "tree" / project_dir
+        clone.parent.mkdir(parents=True, exist_ok=True)
+        _git(ctx, ["init", "--quiet", str(clone)])
+        # The committed bytes, as a Linux checkout has them: this host's line-ending conversion (Git for Windows
+        # converts to CRLF by default) would hand the container scripts it cannot run. .gitattributes still applies.
+        _git(ctx, ["-C", str(clone), "config", "core.autocrlf", "false"])
+        _git(ctx, ["-C", str(clone), "fetch", "--quiet", "--no-tags", str(mirror), f"{head_ref}:refs/sandbox/head"])
+        _git(ctx, ["-C", str(clone), "checkout", "--quiet", "--detach", commit])
+        if _git(ctx, ["-C", str(clone), "rev-parse", "HEAD^{tree}"]) != tree:
+            raise EnvironmentProblem(f"the clone of {commit[:12]} is not tree {tree[:12]}")
+        try:
+            config = ci.engine.load(clone, jobs)
+        except ci.engine.ToolError as error:
+            raise ParamError(f"{jobs_name} at base {base_sha[:12]}: {error}") from None
+        targets = [str(c) for c in checks] if checks else config.required()
+        unknown = [t for t in targets if t not in config.jobs]
+        if unknown:
+            raise ParamError(f"base {base_sha[:12]} has no check {', '.join(unknown)} (has: {', '.join(config.jobs)})")
+        host = [t for t in targets if ci.engine.on_host(config.jobs[t])]
+        if host:
+            raise ParamError(f"{', '.join(host)} run(s) on the host, which a sandboxed run never does")
+        gradle = uses_gradle(config, targets)
+        if gradle:
+            raise ParamError(f"{', '.join(gradle)} build(s) with {{gradle}}, which needs the Set's Gradle and the Store; "
+                             "the sandbox is not given them yet")
+        requirements = [str(r) for r in entry.get("python") or config.data.get("project", {}).get("python") or []]
+        jdk = str(entry["jdk"] if "jdk" in entry else ctx.config.get("jdk", "26"))
+        out, home = work / "out", work / "home"
+        for folder in (out, home):
+            folder.mkdir(parents=True, exist_ok=True)
+        # 4. the run's internal network and its one way out
+        ctx.progress("network", msg=f"internal network {network}, egress through {len(hosts)} host entries")
+        _docker(ctx, ["network", "create", "--internal", network])
+        _docker(ctx, proxy_args(name=proxy, image=image, release=RELEASE, hosts=hosts))
+        _docker(ctx, ["network", "connect", network, proxy])
+        deadline = time.time() + 20
+        while True:
+            logs = _docker(ctx, ["logs", proxy], check=False)
+            if "egress: listening" in (logs.stdout or ""):
+                break
+            if time.time() > deadline:
+                raise EnvironmentProblem(f"the egress proxy did not start: {(logs.stdout + logs.stderr)[-400:]}")
+            time.sleep(0.3)
+        # 5. the checks, in the container
+        ctx.progress("checks", msg=f"{' '.join(targets)} on {commit[:12]} by base {base_sha[:12]}'s {jobs_name}")
+        args = container_args(name=box, network=network, image=image, release=RELEASE, tree=clone,
+                              project_dir=project_dir, jobs=jobs, out=out, home=home, proxy=proxy, jdk=jdk,
+                              memory_gb=int(memory_gb), cpus=int(cpus), targets=targets, requirements=requirements,
+                              keep_going=bool(keep_going))
+        try:
+            done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=int(minutes) * 60)
+            exit_code = done.returncode
+            ctx.log.info(f"sandbox container exited {exit_code}")
+            for line in (done.stdout or "").splitlines()[-200:]:
+                ctx.log.info(line)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _docker(ctx, ["kill", box], check=False)
+        proxy_log = _docker(ctx, ["logs", proxy], check=False).stdout or ""
+        document = read_document(out / "document.json", targets)
+    finally:
+        for args in (["rm", "--force", box], ["rm", "--force", proxy], ["network", "rm", network]):
+            _docker(ctx, args, check=False)
+        if (mirror / "HEAD").is_file():
+            for ref in (head_ref, base_ref):
+                _git(ctx, ["--git-dir", str(mirror), "update-ref", "-d", ref], check=False)
+    passed, failed = judge(document, exit_code, timed_out)
+    refused = refused_hosts(proxy_log)
+    verdict = {"project": project, "commit": commit, "tree": tree, "base": base_sha, "base_ref": base,
+               "jobs_file": jobs_name, "checks": document["checks"], "passed": passed,
+               "document": document["status"], "exit_code": exit_code, "timed_out": timed_out,
+               "refused_hosts": refused, "image": image, "job": ctx.job, "started": round(started),
+               "seconds": round(time.time() - started, 1)}
+    target = _verdict_path(root, project, tree, base_sha, ctx.job)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    ctx.output("verdict", target)
+    logs = root / "runs" / project / tag
+    if (work / "out" / "runs").is_dir():
+        logs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(work / "out" / "runs", logs, dirs_exist_ok=True)
+        ctx.output("logs", logs)
+    if not keep:
+        _remove(work)
+    for host_port in refused:
+        ctx.reason("egress", host_port, "the sandbox's egress proxy refused it",
+                   "add the host to [modules.ci] sandbox_hosts if the build needs it")
+    if timed_out:
+        ctx.finding(f"{project} {commit[:12]}: the sandbox ran out of its {minutes} minutes")
+    elif not passed:
+        ctx.finding(f"{project} {commit[:12]} by base {base_sha[:12]}: "
+                    f"{', '.join(failed) or document['summary'] or 'the run'} did not pass in the sandbox")
+    else:
+        ctx.summary(f"{project} {commit[:12]} by base {base_sha[:12]}: {', '.join(targets)} passed in the sandbox")
+    return {"project": project, "commit": commit, "tree": tree, "base": base_sha, "checks": document["checks"],
+            "passed": [n for n, s in document["checks"].items() if s == "passed"], "failed": failed,
+            "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out}

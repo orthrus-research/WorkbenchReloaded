@@ -1,0 +1,523 @@
+"""ci.sandbox-run: a commit from outside checked by its base's checks in a throwaway container, and the egress proxy
+that is its only way out. The run itself is tested twice: with a stand-in for docker that runs the container's inside
+on this machine (the base's rules, the verdict and where it is kept), and, where docker and Workbench's image are on
+the machine, for real, with a check that tries every way out and must find each one closed."""
+
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness import REPO  # noqa: E402
+
+for folder in ("modules/tools", "modules/build", "modules/lab", "modules/ci", "host"):
+    sys.path.insert(0, str(REPO / folder))
+
+from wb_ci import egress, sandbox  # noqa: E402
+
+REAL_RUN = subprocess.run
+
+
+def git(cwd, *args):
+    return REAL_RUN(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd, check=True,
+                    capture_output=True, text=True).stdout.strip()
+
+
+# The base's rules: `strict` fails when the tree carries bad.txt.
+BASE_JOBS = """
+[settings]
+name = "demo"
+
+[workflows]
+ci = ["strict", "lf"]
+
+[jobs.strict]
+steps = [{ name = "no bad file", run = ["{python}", "-c", "import pathlib, sys; sys.exit(3 if pathlib.Path('bad.txt').exists() else 0)"] }]
+
+[jobs.lf]
+steps = [{ name = "committed bytes", run = ["{python}", "-c", "import pathlib, sys; sys.exit(3 if chr(13).encode() in pathlib.Path('README.md').read_bytes() else 0)"] }]
+
+[jobs.gradle-build]
+steps = [{ name = "build", run = ["{gradle}", "build"] }]
+
+[jobs.native]
+on = "host"
+steps = [{ name = "native", run = ["{python}", "-c", "pass"] }]
+"""
+
+# What a pull request would like to be judged by instead: nothing.
+LENIENT_JOBS = """
+[settings]
+name = "demo"
+
+[workflows]
+ci = ["strict"]
+
+[jobs.strict]
+steps = [{ name = "anything goes", run = ["{python}", "-c", "pass"] }]
+"""
+
+
+class EgressRules(unittest.TestCase):
+    def test_a_host_is_allowed_by_name_or_under_a_dotted_domain(self):
+        hosts = ["repo.maven.apache.org", ".gradle.org"]
+        self.assertTrue(egress.host_allowed("repo.maven.apache.org", hosts))
+        self.assertTrue(egress.host_allowed("REPO.maven.apache.org.", hosts))
+        self.assertTrue(egress.host_allowed("services.gradle.org", hosts))
+        self.assertTrue(egress.host_allowed("gradle.org", hosts))
+        self.assertFalse(egress.host_allowed("evilgradle.org", hosts))
+        self.assertFalse(egress.host_allowed("maven.apache.org", hosts))
+        self.assertFalse(egress.host_allowed("", hosts))
+        self.assertFalse(egress.host_allowed("anything", []))
+
+    def test_only_public_addresses_pass(self):
+        self.assertTrue(egress.all_public(["151.101.1.1", "2606:4700::1111"]))
+        for private in (["127.0.0.1"], ["10.0.0.5"], ["192.168.65.254"], ["172.17.0.1"], ["169.254.169.254"],
+                        ["::1"], ["fd00::1"], ["151.101.1.1", "192.168.1.1"], [], ["not-an-address"]):
+            self.assertFalse(egress.all_public(private), private)
+
+
+class EgressProxy(unittest.TestCase):
+    """The proxy on loopback, with a resolver the test controls."""
+
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        self.names = {"denied.test": ["151.101.1.1"], "local.test": ["127.0.0.1"], "up.test": ["127.0.0.1"]}
+        self.upstream_port = None
+
+        async def resolver(host, port):
+            if host not in self.names:
+                raise OSError("no such name")
+            return self.names[host]
+
+        async def start():
+            self.server = await egress.serve(["local.test", "up.test", ".allowed.test"], "127.0.0.1", 0, resolver)
+            return self.server.sockets[0].getsockname()[1]
+
+        self.port = self.loop.run_until_complete(start())
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        async def close():
+            self.server.close()
+            await self.server.wait_closed()
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(close(), self.loop).result(10)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        self.loop.close()
+
+    def ask(self, request: bytes) -> str:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(request)
+            data = b""
+            while b"\r\n" not in data:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                data += chunk
+            return data.decode("latin-1").split("\r\n")[0]
+
+    def test_a_host_not_on_the_list_is_refused(self):
+        line = self.ask(b"CONNECT denied.test:443 HTTP/1.1\r\nHost: denied.test:443\r\n\r\n")
+        self.assertIn("403", line)
+        self.assertIn("403", self.ask(b"GET http://denied.test/ HTTP/1.1\r\nHost: denied.test\r\n\r\n"))
+
+    def test_a_listed_name_that_resolves_to_a_private_address_is_refused(self):
+        self.assertIn("403", self.ask(b"CONNECT local.test:443 HTTP/1.1\r\n\r\n"))
+
+    def test_only_port_443_is_tunnelled(self):
+        self.assertIn("403", self.ask(b"CONNECT local.test:22 HTTP/1.1\r\n\r\n"))
+
+    def test_what_is_not_a_proxy_request_is_refused(self):
+        self.assertIn("400", self.ask(b"GET /local HTTP/1.1\r\n\r\n"))
+        self.assertIn("400", self.ask(b"garbage\r\n\r\n"))
+
+    def test_an_allowed_public_host_is_tunnelled_to_the_address_that_was_checked(self):
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        port = upstream.getsockname()[1]
+
+        def echo():
+            conn, _ = upstream.accept()
+            with conn:
+                conn.sendall(b"hello from upstream")
+
+        threading.Thread(target=echo, daemon=True).start()
+        with mock.patch.object(egress, "all_public", return_value=True):
+            # the tunnel is to port 443 only, so the upstream listens there in the proxy's eyes: map it
+            original = asyncio.open_connection
+
+            async def to_upstream(host, p, **kw):
+                return await original(host, port, **kw)
+
+            with mock.patch.object(egress.asyncio, "open_connection", to_upstream):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                    s.sendall(b"CONNECT up.test:443 HTTP/1.1\r\n\r\n")
+                    data = b""
+                    while b"hello from upstream" not in data:
+                        chunk = s.recv(1024)
+                        if not chunk:
+                            break
+                        data += chunk
+        upstream.close()
+        self.assertIn(b"200 Connection established", data)
+        self.assertIn(b"hello from upstream", data)
+
+
+class Verdicts(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="wb-verdict-"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.path = self.folder / "document.json"
+
+    def write(self, value):
+        self.path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+
+    def test_the_document_is_read_strictly_and_only_for_the_targets(self):
+        self.write({"status": "ok", "result": {"jobs": {"a": {"status": "passed"}, "b": {"status": "weird"},
+                                                        "extra": {"status": "passed"}}}})
+        read = sandbox.read_document(self.path, ["a", "b", "c"])
+        self.assertEqual(read["status"], "ok")
+        self.assertEqual(read["checks"], {"a": "passed", "b": "missing", "c": "missing"})
+
+    def test_no_document_bad_json_a_non_object_or_an_oversized_one_is_no_pass(self):
+        self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "missing")
+        self.write("{not json")
+        self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "invalid")
+        self.write([1, 2])
+        self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "invalid")
+        self.write({"status": "ok", "result": {"jobs": {"a": {"status": "passed"}}}})
+        with mock.patch.object(sandbox, "DOCUMENT_LIMIT", 10):
+            self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "invalid")
+        self.write({"status": "made-up", "result": {"jobs": {"a": {"status": "passed"}}}})
+        self.assertEqual(sandbox.read_document(self.path, ["a"])["status"], "invalid")
+
+    def test_the_worse_of_the_document_and_the_exit_code_wins(self):
+        good = {"status": "ok", "checks": {"a": "passed"}}
+        self.assertEqual(sandbox.judge(good, 0, False), (True, []))
+        self.assertFalse(sandbox.judge(good, 1, False)[0])          # the container says no
+        self.assertFalse(sandbox.judge(good, None, True)[0])        # it ran out of time
+        self.assertFalse(sandbox.judge({**good, "status": "finding"}, 0, False)[0])
+        self.assertEqual(sandbox.judge({"status": "ok", "checks": {"a": "passed", "b": "skipped"}}, 0, False),
+                         (False, ["b"]))
+
+    def test_refused_hosts_are_read_from_the_proxy_lines_alone(self):
+        log = "\n".join(["egress: listening on 0.0.0.0:3128", json.dumps({"verdict": "allowed", "host": "a", "port": 443}),
+                         json.dumps({"verdict": "refused", "host": "b.test", "port": 443}), "noise {",
+                         json.dumps({"verdict": "refused", "host": "b.test", "port": 443}), "[1]"])
+        self.assertEqual(sandbox.refused_hosts(log), ["b.test:443"])
+
+
+class ContainerShape(unittest.TestCase):
+    def test_the_container_gets_five_mounts_no_capabilities_and_an_internal_network(self):
+        args = sandbox.container_args(name="box", network="wb-sandbox-j1", image="img", release=Path("/rel"),
+                                      tree=Path("/w/tree/demo"), project_dir="demo", jobs=Path("/w/jobs/actions.toml"),
+                                      out=Path("/w/out"), home=Path("/w/home"), proxy="wb-sandbox-proxy-j1", jdk="25",
+                                      memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False)
+        text = " ".join(args)
+        mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
+        self.assertEqual(len(mounts), 5)
+        self.assertEqual(sorted(m.split("target=")[1].split(",")[0] for m in mounts),
+                         ["/jobs", "/opt/wb/release", "/out", "/sandbox/home", "/work/demo"])
+        self.assertTrue(all(m.endswith(",readonly") for m in mounts if "/jobs" in m or "/opt/wb/release" in m))
+        for forbidden in ("docker.sock", "/etc/wb", "/run/secrets", "/var/lib/wb", "/mnt/out", "/mnt/projects",
+                          "--privileged", "-v ", "--volume"):
+            self.assertNotIn(forbidden, text)
+        for wanted in (["--cap-drop", "ALL"], ["--security-opt", "no-new-privileges"], ["--user", "65534:65534"],
+                       ["--network", "wb-sandbox-j1"], ["--memory", "6g"], ["--memory-swap", "6g"], ["--cpus", "2"]):
+            self.assertIn(wanted, [args[i:i + 2] for i in range(len(args) - 1)])
+        self.assertIn("--read-only", args)
+        self.assertIn("--no-healthcheck", args)
+        self.assertIn("HTTPS_PROXY=http://wb-sandbox-proxy-j1:3128", args)
+        self.assertIn("JAVA_HOME=/opt/jdk/25", args)
+
+
+def fake_docker(calls: list, proxy_log: str = ""):
+    """A stand-in for docker: the run's container is its inside run on this machine, its mounts mapped back to the
+    folders they name; every other docker call is recorded and answered."""
+
+    def run(cmd, *args, **kwargs):
+        if not cmd or cmd[0] != "docker":
+            return REAL_RUN(cmd, *args, **kwargs)
+        calls.append(cmd[1:])
+        if cmd[1] != "run" or "--detach" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        mounts = {}
+        for i, a in enumerate(cmd):
+            if a == "--mount":
+                parts = dict(p.split("=", 1) for p in cmd[i + 1].split(",") if "=" in p)
+                mounts[parts["target"]] = parts["source"]
+        env = {k: v for k, v in os.environ.items()}
+        for i, a in enumerate(cmd):
+            if a == "--env":
+                key, value = cmd[i + 1].split("=", 1)
+                if key in ("HOME", "WB_SANDBOX"):
+                    env[key] = value
+        env["HOME"] = mounts["/sandbox/home"]
+        inner_at = cmd.index(sandbox.INNER)
+        inner_args = []
+        for value in cmd[inner_at + 1:]:
+            for target, source in sorted(mounts.items(), key=lambda kv: -len(kv[0])):
+                if value == target or value.startswith(target + "/"):
+                    value = source + value[len(target):]
+                    break
+            inner_args.append(value)
+        inner = REPO / "modules" / "ci" / "wb_ci" / "sandbox_inner.py"
+        return REAL_RUN([sys.executable, str(inner), *inner_args], capture_output=True, text=True, env=env,
+                        timeout=kwargs.get("timeout"))
+
+    def docker(ctx, args, timeout=120, check=True):
+        calls.append(args)
+        out = ""
+        if args[0] == "logs":
+            out = "egress: listening on 0.0.0.0:3128\n" + proxy_log
+        return subprocess.CompletedProcess(["docker", *args], 0, out, "")
+
+    return run, docker
+
+
+class SandboxRun(unittest.TestCase):
+    """The controller's half, with docker stood in for: the base's rules, a commit bound exactly, the verdict kept
+    apart from the Store and CI's records."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp(prefix="wb-sandbox-"))
+        cls.remote = cls.root / "Demo"
+        cls.remote.mkdir()
+        git(cls.remote, "init", "-q", "-b", "main")
+        (cls.remote / "actions.toml").write_text(BASE_JOBS, encoding="utf-8")
+        (cls.remote / "README.md").write_bytes(b"demo\n")
+        git(cls.remote, "add", "-A")
+        git(cls.remote, "commit", "-q", "-m", "base")
+        cls.base = git(cls.remote, "rev-parse", "HEAD")
+        # a pull request that adds the bad file and asks to be judged by a lenient jobs file of its own
+        git(cls.remote, "checkout", "-q", "-b", "sneaky")
+        (cls.remote / "bad.txt").write_text("x", encoding="utf-8")
+        (cls.remote / "actions.toml").write_text(LENIENT_JOBS, encoding="utf-8")
+        git(cls.remote, "add", "-A")
+        git(cls.remote, "commit", "-q", "-m", "sneaky")
+        cls.sneaky = git(cls.remote, "rev-parse", "HEAD")
+        # an honest one
+        git(cls.remote, "checkout", "-q", "main")
+        git(cls.remote, "checkout", "-q", "-b", "honest")
+        (cls.remote / "README.md").write_bytes(b"demo, better\n")
+        git(cls.remote, "commit", "-q", "-am", "honest")
+        cls.honest = git(cls.remote, "rev-parse", "HEAD")
+        (cls.remote / "README.md").write_bytes(b"demo, better still\n")
+        git(cls.remote, "commit", "-q", "-am", "honest, again")
+        cls.honest_head = git(cls.remote, "rev-parse", "HEAD")
+        git(cls.remote, "checkout", "-q", "main")
+        cls.config = cls.root / "machine-config"
+        cls.config.mkdir()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def setUp(self):
+        self.base_folder = Path(tempfile.mkdtemp(prefix="run-", dir=self.root))
+        # A host that converts line endings, as Git for Windows does by default; the sandbox's clone must not.
+        global_config = self.base_folder / "gitconfig"
+        global_config.write_text("[core]\n\tautocrlf = true\n", encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"WB_CONFIG": str(self.config), "GIT_CONFIG_GLOBAL": str(global_config)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.calls = []
+        run, docker = fake_docker(self.calls, json.dumps({"verdict": "refused", "host": "example.org", "port": 443}))
+        for target, value in ((sandbox.subprocess, run), (sandbox, docker)):
+            p = mock.patch.object(target, "run" if target is sandbox.subprocess else "_docker", value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def context(self, job="s1", **project):
+        from wb_core.module import Context
+        config = {"projects": {"demo": {"repo": str(self.remote), "jdk": "", **project}},
+                  "records": str(self.base_folder / "out" / "ci" / "records"),
+                  "store": str(self.base_folder / "out" / "store"),
+                  "sandbox_root": str(self.base_folder / "sandbox"), "sandbox_image": "fake:image",
+                  "sandbox_hosts": ["repo.maven.apache.org"]}
+        return Context({"job": job, "command": "ci.sandbox-run", "module": "ci", "machine": "host",
+                        "lab": {"home": str(self.base_folder / "lab"), "trusted": [], "env": {}},
+                        "work": str(self.base_folder / job / "work"), "out": str(self.base_folder / job / "out"),
+                        "module_config": config}, lambda *a, **k: None)
+
+    def run_sandbox(self, commit, fetch, job="s1", **params):
+        ctx = self.context(job)
+        return ctx, sandbox.sandbox_run(ctx, "demo", commit, "main", fetch=fetch, url=str(self.remote), **params)
+
+    def test_the_commit_is_judged_by_the_base_jobs_file_not_its_own(self):
+        ctx, result = self.run_sandbox(self.sneaky, "refs/heads/sneaky")
+        self.assertEqual(ctx.outcome, "finding")
+        self.assertEqual(result["failed"], ["strict"])
+        self.assertEqual(result["base"], self.base)
+        verdict = json.loads(Path(result["verdict"]).read_text(encoding="utf-8"))
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["commit"], self.sneaky)
+        self.assertEqual(verdict["tree"], git(self.remote, "rev-parse", f"{self.sneaky}^{{tree}}"))
+
+    def test_an_honest_commit_passes_and_its_verdict_is_kept_apart_from_the_store_and_records(self):
+        ctx, result = self.run_sandbox(self.honest_head, "refs/heads/honest")
+        self.assertEqual(ctx.outcome, "ok", ctx.summary_text)
+        self.assertEqual(result["passed"], ["strict", "lf"])     # lf: the committed bytes, not this host's endings
+        verdict = Path(result["verdict"])
+        self.assertTrue(verdict.is_relative_to(self.base_folder / "sandbox" / "verdicts" / "demo"))
+        self.assertEqual(json.loads(verdict.read_text(encoding="utf-8"))["refused_hosts"], ["example.org:443"])
+        self.assertFalse((self.base_folder / "out").exists())          # no Store, no CI records touched
+        self.assertFalse((self.base_folder / "sandbox" / "work").exists() and
+                         any((self.base_folder / "sandbox" / "work").iterdir()))  # the work folder is gone
+        # the network, the proxy and the container are each made and removed
+        made = [c for c in self.calls if c[:2] == ["network", "create"]]
+        self.assertEqual(len(made), 1)
+        self.assertIn("--internal", made[0])
+        removed = {tuple(c[:2]) for c in self.calls if c[0] in ("rm", "network") and c[1] in ("--force", "rm")}
+        self.assertEqual(removed, {("rm", "--force"), ("network", "rm")})
+        # the source checkout gained no refs
+        self.assertNotIn("sandbox", git(self.remote, "for-each-ref", "--format=%(refname)"))
+
+    def test_the_proxy_allows_the_machines_hosts_and_the_projects_own(self):
+        ctx = self.context("s3", sandbox_hosts=["maven.example.org", "repo.maven.apache.org"])
+        sandbox.sandbox_run(ctx, "demo", self.honest_head, "main", fetch="refs/heads/honest", url=str(self.remote))
+        proxy = next(c for c in self.calls if c[0] == "run" and "--detach" in c)
+        self.assertEqual(proxy[proxy.index("--hosts") + 1], "repo.maven.apache.org,maven.example.org")
+
+    def test_a_ref_that_moved_on_from_the_commit_asked_for_is_refused(self):
+        from wb_core.module import ParamError
+        with self.assertRaisesRegex(ParamError, "moved on"):
+            self.run_sandbox(self.honest, "refs/heads/honest")
+
+    def test_a_short_commit_id_is_refused_before_anything_is_fetched(self):
+        from wb_core.module import ParamError
+        with self.assertRaisesRegex(ParamError, "full commit id"):
+            self.run_sandbox(self.honest_head[:12], "refs/heads/honest")
+        self.assertEqual(self.calls, [])
+
+    def test_host_checks_and_checks_on_the_sets_gradle_are_refused(self):
+        from wb_core.module import ParamError
+        with self.assertRaisesRegex(ParamError, "on the host"):
+            self.run_sandbox(self.honest_head, "refs/heads/honest", checks=["native"])
+        with self.assertRaisesRegex(ParamError, r"\{gradle\}"):
+            self.run_sandbox(self.honest_head, "refs/heads/honest", job="s2", checks=["gradle-build"])
+
+
+def _docker_ready() -> str | None:
+    """Why the real-docker test cannot run here, or None when it can."""
+    if os.environ.get("WB_SANDBOX_DOCKER") == "0":
+        return "WB_SANDBOX_DOCKER=0"
+    if shutil.which("docker") is None:
+        return "no docker"
+    image = os.environ.get("WB_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE)
+    try:
+        if REAL_RUN(["docker", "image", "inspect", image], capture_output=True, timeout=30).returncode != 0:
+            return f"no image {image}"
+    except (OSError, subprocess.TimeoutExpired):
+        return "docker does not answer"
+    return None
+
+
+PROBE_JOBS = """
+[settings]
+name = "probe"
+
+[workflows]
+ci = ["escape"]
+
+[jobs.escape]
+steps = [{ name = "try every way out", run = ["{python}", "probe.py"] }]
+"""
+
+PROBE = r'''
+import json, os, socket, sys
+results = {}
+def attempt(name, fn):
+    try:
+        fn()
+        results[name] = "REACHED"
+    except Exception as error:
+        results[name] = "blocked: " + type(error).__name__
+def write_store():
+    os.makedirs("/mnt/out/store/passes/demo", exist_ok=True)
+    open("/mnt/out/store/passes/demo/forged.json", "w").write("{}")
+def connect(host, port):
+    socket.create_connection((host, port), timeout=4).close()
+def via_proxy(host):
+    proxy_host, proxy_port = os.environ["HTTPS_PROXY"].split("//", 1)[1].rsplit(":", 1)
+    s = socket.create_connection((proxy_host, int(proxy_port)), timeout=8)
+    s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+    line = s.recv(200).decode(errors="replace").split("\r\n")[0]
+    s.close()
+    if " 200 " not in line:
+        raise PermissionError(line)
+attempt("write the Store", write_store)
+attempt("list the machine's secrets", lambda: os.listdir("/run/secrets"))
+attempt("read the machine's config", lambda: open("/etc/wb/workbench.toml").read())
+attempt("write the release", lambda: open("/opt/wb/release/forged", "w").write("x"))
+attempt("write the base's jobs file", lambda: open("/jobs/actions.toml", "a").write("x"))
+attempt("reach the daemon by name", lambda: connect("host.docker.internal", 7377))
+attempt("reach the daemon by address", lambda: connect("192.168.65.254", 7377))
+attempt("reach the internet directly", lambda: connect("1.1.1.1", 443))
+attempt("a host off the list, through the proxy", lambda: via_proxy("example.org"))
+attempt("a listed name that points at the host, through the proxy", lambda: via_proxy("host.docker.internal"))
+print(json.dumps(results, indent=1))
+sys.exit(0 if all(v.startswith("blocked") for v in results.values()) else 3)
+'''
+
+
+@unittest.skipIf(_docker_ready(), f"the real sandbox needs docker and Workbench's image: {_docker_ready()}")
+class RealSandbox(unittest.TestCase):
+    """The sandbox for real: a check that tries to write the Store, read the machine's secrets and config, write the
+    release and its own rules, reach the daemon and the internet, and leave through the proxy for a host off the list
+    or a listed name that points at the host. It passes only if every attempt fails."""
+
+    def test_every_way_out_is_closed(self):
+        root = Path(tempfile.mkdtemp(prefix="wb-real-sandbox-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        remote = root / "Probe"
+        remote.mkdir()
+        git(remote, "init", "-q", "-b", "main")
+        (remote / "actions.toml").write_text(PROBE_JOBS, encoding="utf-8")
+        (remote / "probe.py").write_text(PROBE, encoding="utf-8")
+        git(remote, "add", "-A")
+        git(remote, "commit", "-q", "-m", "probe")
+        head = git(remote, "rev-parse", "HEAD")
+        config_dir = root / "machine-config"
+        config_dir.mkdir()
+        from wb_core.module import Context
+        with mock.patch.dict(os.environ, {"WB_CONFIG": str(config_dir)}):
+            ctx = Context({"job": "real1", "command": "ci.sandbox-run", "module": "ci", "machine": "host",
+                           "lab": {"home": str(root / "lab"), "trusted": [], "env": {}},
+                           "work": str(root / "work"), "out": str(root / "out"),
+                           "module_config": {"projects": {"probe": {"repo": str(remote), "jdk": ""}},
+                                             "sandbox_root": str(root / "sandbox"),
+                                             "sandbox_image": os.environ.get("WB_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE),
+                                             "sandbox_hosts": ["host.docker.internal"]}},
+                          lambda *a, **k: None)
+            result = sandbox.sandbox_run(ctx, "probe", head, "main", fetch="refs/heads/main", url=str(remote),
+                                         memory_gb=1, cpus=1, minutes=5, keep=True)
+        logs = Path(result["verdict"]).parent
+        self.assertEqual(ctx.outcome, "ok", f"{ctx.summary_text}: see {logs} and the job's log")
+        self.assertIn("example.org:443", result["refused_hosts"])
+        self.assertIn("host.docker.internal:443", result["refused_hosts"])
+        leftovers = REAL_RUN(["docker", "ps", "-a", "--filter", "name=wb-sandbox-", "--format", "{{.Names}}"],
+                             capture_output=True, text=True).stdout.split()
+        self.assertFalse([n for n in leftovers if "real1" in n], leftovers)
+
+
+if __name__ == "__main__":
+    unittest.main()

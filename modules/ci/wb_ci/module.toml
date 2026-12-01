@@ -16,6 +16,9 @@ store = { type = "string", default = "", summary = "old: the Store (what produci
 store_hosts = { type = "list", items = "string", default = [], summary = "the hosts a URL the Set names may be fetched from (platform JDKs, Gradle, third-party files); a URL on any other host is refused" }
 pin_cache = { type = "string", default = "", summary = "old: the pin cache (pinned files by SHA-256, WB_PIN_CACHE in every job) is <out>/cache/pins under [paths] out; read for one more release, then the key goes; empty: <out>/cache/pins, or <state>/cache/pins without [paths] out" }
 python_cache = { type = "string", default = "", summary = "where projects' Python environments are cached by requirements; empty: <state>/cache/python" }
+sandbox_hosts = { type = "list", items = "string", default = [".gradle.org", "repo.maven.apache.org", "repo1.maven.org", "maven.cleanroommc.com", "maven.minecraftforge.net", "download.eclipse.org", "libraries.minecraft.net", ".mojang.com", "resources.download.minecraft.net", "pypi.org", "files.pythonhosted.org", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"], summary = "the only hosts a sandboxed run (ci.sandbox-run) may reach, through its egress proxy: a name, or .example.org for a domain and its subdomains; a name that resolves to an address that is not public is refused as well" }
+sandbox_image = { type = "string", default = "", summary = "the image ci.sandbox-run runs commits in; empty: the image Workbench's daemon runs" }
+sandbox_root = { type = "string", default = "", summary = "where ci.sandbox-run keeps its mirrors, work folders, logs and verdicts, apart from the Store and CI's records; empty: <state>/ci/sandbox" }
 
 [config.projects]
 type = "object"
@@ -33,6 +36,7 @@ env = { type = "object", entries = "string", optional = true, summary = "more en
 python = { type = "list", items = "string", optional = true, summary = "its jobs' {python}: an environment built from these requirements files (default: project.toml's [project] python)" }
 workflow = { type = "string", optional = true, summary = "kept for older config; the jobs file names its own workflow" }
 gate = { type = "bool", optional = true, summary = "false: its pushes are only scrubbed, never refused for a missing pass" }
+sandbox_hosts = { type = "list", items = "string", optional = true, summary = "more hosts its sandboxed runs may reach beyond [modules.ci] sandbox_hosts: the repositories its own build fetches from" }
 
 [[command]]
 name = "run"
@@ -84,6 +88,33 @@ result.commit = { type = "string" }
 result.passed = { type = "list" }
 result.failed = { type = "list" }
 result.leased = { type = "list" }
+
+[[command]]
+name = "sandbox-run"
+summary = "Check a commit from a source Workbench does not trust (a pull request) by a base commit's checks, in a throwaway container that reaches nothing of Workbench's (no state, config, secrets, Store or records) and only sandbox_hosts on the network; the verdict is kept by tree and base, never as a pass."
+handler = "wb_ci.sandbox:sandbox_run"
+runs_on = ["host"]
+requires = { binary = ["git", "docker"] }
+# One run of a project at a time: they share its mirror. The container's own limits are the params below.
+resources = { cpu = 1, mem_gb = 1, locks = ["ci-sandbox:{project}"] }
+timeout = "3h"
+params.project = { type = "string", summary = "a name under [modules.ci.projects]" }
+params.commit = { type = "string", summary = "the full commit id to check: the verdict is bound to exactly this commit" }
+params.base = { type = "string", summary = "a branch or full commit id of the project's remote whose jobs file judges the commit; the commit's own jobs file is never read" }
+params.fetch = { type = "string", default = "", summary = "a ref of the remote that holds the commit, such as refs/pull/12/head, which must be at the commit; empty: the commit id itself" }
+params.url = { type = "string", default = "", summary = "the remote to fetch from; empty: the origin of the project's checkout" }
+params.checks = { type = "list", items = "string", default = [], summary = "the checks to run, by name; empty: the base's gate list" }
+params.keep_going = { type = "bool", default = false }
+params.memory_gb = { type = "int", default = 8, summary = "the container's memory limit" }
+params.cpus = { type = "int", default = 4, summary = "the container's CPU limit" }
+params.minutes = { type = "int", default = 90, summary = "the container is stopped after this many minutes, and the run does not pass" }
+params.keep = { type = "bool", default = false, summary = "keep the work folder after the run" }
+result.commit = { type = "string" }
+result.tree = { type = "string" }
+result.base = { type = "string" }
+result.passed = { type = "list" }
+result.failed = { type = "list" }
+result.verdict = { type = "string" }
 
 [[command]]
 name = "gate"

@@ -32,6 +32,7 @@ SUITES = [
     ["tests/test_checks.py"],
     ["tests/test_runs.py"],
     ["tests/test_ci.py"],
+    ["tests/test_sandbox.py"],
     ["tests/test_plan.py"],
     ["tests/test_host.py"],
     ["modules/vast/tests/test_vast.py"],
