@@ -22,8 +22,11 @@ command keeps every trusted step for itself and gives the commit's code only a c
 - The verdict is the engine's document, read strictly (size, shape, only the base's checks) and held against the
   container's exit code. It is kept in the controller's own folder by tree and base, never in the Store or CI's
   records, so a landing and the push gate never count it.
-- Host checks never run here. Checks that build with ``{gradle}`` need the Set's Gradle and the Store, which the
-  sandbox is not given yet; they are refused, not run without them.
+- Host checks never run here. A check that builds with ``{gradle}`` gets the set's inputs, read-only under /set:
+  this machine's set revision (the head it last exported, never one the commit names), its Gradle and platform
+  JDKs and the set's plugins from the Store, and a Store of the run's own holding only the files the base's
+  [uses] reads, each checked against its SHA-256. Nothing is fetched into or written to the Store; the rescue
+  repository and the pin cache are not given, as on the host.
 - docker is this machine's engine as wb.platform finds it: Docker Desktop's or a native CLI, or on Windows an engine
   in a WSL distro, reached through wsl.exe with every mounted folder named as the distro names it (/mnt/<drive>/...).
   The sandbox's own folders must then be on a drive.
@@ -33,12 +36,14 @@ reported on that tree, and a review reads the change."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from wb import platform as wb_platform
@@ -107,12 +112,13 @@ def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str
 def container_args(*, name: str, network: str, image: str, release: Path, tree_volume: str, project_dir: str,
                    jobs: Path, out: Path, home_volume: str, proxy: str, jdk: str, memory_gb: int, cpus: int,
                    targets: list[str], requirements: list[str], keep_going: bool,
-                   flavour: str | None = None) -> list[str]:
+                   flavour: str | None = None, set_inputs: "SetInputs | None" = None) -> list[str]:
     """``docker run`` arguments for the run's container: the five mounts and nothing more (its tree and home volumes,
     the base's jobs file and the release read-only, the output folder), as nobody, with every capability dropped, no
     new privileges, a read-only root and limits, on the run's internal network, reaching out only through ``proxy``.
     The image's healthcheck asks for the daemon, which is not here: it is switched off. ``flavour`` is the machine's
-    docker flavour (None: this machine's), which decides how the mounts name host folders."""
+    docker flavour (None: this machine's), which decides how the mounts name host folders. ``set_inputs``, for a
+    check that builds with {gradle}, adds the set's inputs under /set, every one read-only, and their environment."""
     proxy_url = f"http://{proxy}:{PROXY_PORT}"
     java_options = (f"-Dhttp.proxyHost={proxy} -Dhttp.proxyPort={PROXY_PORT} -Dhttps.proxyHost={proxy} "
                     f"-Dhttps.proxyPort={PROXY_PORT} -Dhttp.nonProxyHosts=localhost|127.0.0.1")
@@ -132,6 +138,10 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree_v
             "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
             "--mount", f"type=volume,source={home_volume},target=/sandbox/home",
             "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly"]
+    if set_inputs is not None:
+        for source, target in set_inputs.mounts:
+            args += ["--mount", f"type=bind,source={mount_source(source, flavour)},target={target},readonly"]
+        env.update(set_inputs.env)
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
     args += ["--entrypoint", "python3", image, INNER, "--root", f"/work/{project_dir}", "--config",
@@ -263,12 +273,139 @@ def copy_logs(source: Path, target: Path, file_limit: int = LOG_FILE_LIMIT, tota
     return {"copied": copied, "skipped": skipped, "bytes": total}
 
 
+# ---------------------------------------------------------------------------------------------
+# a check that builds with {gradle}: the set's inputs, read-only
+
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+PLAIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+SET_ROOT = "/set"
+
+
+@dataclass
+class SetInputs:
+    """What a {gradle} check is given: (host folder, container path) mounts, all read-only, and their environment."""
+    revision: str
+    mounts: list = field(default_factory=list)
+    env: dict = field(default_factory=dict)
+    files: list = field(default_factory=list)  # (what, sha256, file) the run's Store holds
+
+
+def set_files(doc: dict, uses: dict, consumer: str) -> list[tuple[str, str, str]]:
+    """The Store files a project's build reads through the set (what, sha256, file): for each entry of its [uses], a
+    line's artifacts (the ones it names, else all), a hold for this consumer in a line's place, and a third entry kept
+    as a file (one with module notation is fetched as a dependency, through the proxy). Nothing else the Store keeps
+    is given to a sandboxed run: not another project's artifacts, not CI's records."""
+    projects, third, holds = doc.get("projects") or {}, doc.get("third") or {}, doc.get("holds") or {}
+    found: dict[str, tuple[str, str, str]] = {}
+
+    def add(what: str, item):
+        if not isinstance(item, dict):
+            return
+        sha, file = str(item.get("sha256") or ""), str(item.get("file") or "")
+        if SHA256.match(sha) and PLAIN_NAME.match(file):
+            found[f"{sha}/{file}"] = (what, sha, file)
+
+    for name, spec in (uses or {}).items():
+        if name in projects:
+            artifacts = (projects[name] or {}).get("artifacts") or {}
+            wanted = spec.get("artifacts") if isinstance(spec, dict) and spec.get("artifacts") else list(artifacts)
+            for artifact in wanted:
+                item = artifacts.get(artifact)
+                for key in (f"{name}:{artifact}@{consumer}", f"{name}:{artifact}"):
+                    held = ((holds.get(key) or {}).get("artifacts") or {}).get(artifact)
+                    if held:
+                        item = held
+                        break
+                add(f"{name} {artifact}", item)
+        elif name in third and not (third[name] or {}).get("module"):
+            add(name, third[name])
+    return sorted(found.values())
+
+
+def launcher_args(gradle: str, jdks: list[str]) -> list[str]:
+    """{gradle} in the container: the set's Gradle with the set's arguments, every path one of the run's /set mounts."""
+    args = ["sh", gradle, f"-Pset.dir={SET_ROOT}/export", f"-Pset.store={SET_ROOT}/store",
+            f"-Pset.plugins=file://{SET_ROOT}/store/plugins", "-Pset.exact=true",
+            "-Porg.gradle.java.installations.auto-detect=false", "-Porg.gradle.java.installations.auto-download=false"]
+    if jdks:
+        args.append(f"-Porg.gradle.java.installations.paths={','.join(jdks)}")
+    return args
+
+
+def _copy_checked(source: Path, target: Path, sha256: str):
+    """Copies a Store file into the run's Store, refusing bytes that are not its SHA-256."""
+    digest = hashlib.sha256()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(source, "rb") as reading, open(target, "wb") as writing:
+        for chunk in iter(lambda: reading.read(1 << 20), b""):
+            digest.update(chunk)
+            writing.write(chunk)
+    if digest.hexdigest() != sha256:
+        target.unlink(missing_ok=True)
+        raise EnvironmentProblem(f"the Store's {source} is not its SHA-256 {sha256[:12]}: run wb run store.verify")
+
+
+def prepare_set_inputs(*, store: Path, sets: Path, revision: str, uses: dict, consumer: str, work: Path,
+                       jobs_dir: Path) -> SetInputs:
+    """The set's inputs for a {gradle} check: the set revision's export, its Gradle distribution and platform JDKs
+    and the set's plugins from the Store, and a Store of the run's own holding only the files the base's [uses] reads,
+    each copied and checked against its SHA-256. All of it is mounted read-only; the launcher {gradle} runs is written
+    beside the base's jobs file. ``revision`` is this machine's (the head it last exported, or the one asked for),
+    never one a commit names, and nothing is fetched into the Store: what it does not hold, the run does not get."""
+    from wb_core import setfile
+    try:
+        doc = setfile.read_export(sets, revision)
+    except setfile.SetError as error:
+        raise EnvironmentProblem(f"{error}; export the set (wb work sync) before a {{gradle}} check runs sandboxed") \
+            from None
+    platform = doc.get("platform") or {}
+    version = str((platform.get("gradle") or {}).get("version") or "")
+    distributions = sorted(p for p in (store / "gradle" / version).glob("*") if (p / "bin" / "gradle").is_file()) \
+        if version else []
+    if not distributions:
+        raise EnvironmentProblem(f"no Gradle {version or '(none named)'} in the Store for set {revision[:12]}: "
+                                 "wb run store.platform")
+    inputs = SetInputs(revision=revision)
+    inputs.mounts.append((sets / revision, f"{SET_ROOT}/export"))
+    inputs.mounts.append((distributions[0], f"{SET_ROOT}/gradle"))
+    jdks = []
+    for major, jdk in sorted((platform.get("jdk") or {}).items()):
+        build = str((jdk or {}).get("build") or "")
+        for unpacked in sorted(p for p in (store / "jdks" / build / "linux").glob("*") if (p / "bin").is_dir()):
+            target = f"{SET_ROOT}/jdks/{dns_label(build)}-{unpacked.name}"
+            inputs.mounts.append((unpacked, target))
+            jdks.append(target)
+    own = work / "set-store"
+    (own / "files").mkdir(parents=True, exist_ok=True)
+    (own / "plugins").mkdir(parents=True, exist_ok=True)  # where the set's plugins are mounted
+    for what, sha, file in set_files(doc, uses, consumer):
+        kept = store / "files" / sha / file
+        if not kept.is_file():
+            raise EnvironmentProblem(f"the Store has no {file} ({what}, {sha[:12]}) for set {revision[:12]}: "
+                                     "wb work sync")
+        _copy_checked(kept, own / "files" / sha / file, sha)
+        inputs.files.append((what, sha, file))
+    inputs.mounts.insert(0, (own, f"{SET_ROOT}/store"))
+    if (store / "plugins").is_dir():
+        inputs.mounts.append((store / "plugins", f"{SET_ROOT}/store/plugins"))
+    args = launcher_args(f"{SET_ROOT}/gradle/bin/gradle", jdks)
+    launcher = jobs_dir / "gradle-launcher.py"
+    launcher.write_text(ci.GRADLE_LAUNCHER.format(args=args), encoding="utf-8")
+    # The same values for a ./gradlew a step script starts, as ci.run gives them.
+    opts = " ".join("-Dorg.gradle.project." + a[2:] for a in args if a.startswith("-P") and " " not in a)
+    inputs.env = {"WB_GRADLE": f"/jobs/{launcher.name}", "GRADLE_OPTS": opts}
+    return inputs
+
+
 def uses_gradle(config, targets: list[str]) -> list[str]:
-    """The targets whose steps name ``{gradle}``: they build on the Set's Gradle and the Store."""
+    """The targets whose steps name ``{gradle}``: they build on the Set's Gradle and the Store. The engine has already
+    written ``{gradle}`` as ``{python} {env.WB_GRADLE}`` when it loaded the jobs file, so that is what is looked for
+    (a jobs file read some other way may still carry the word itself)."""
     named = []
     for target in targets:
         job = config.jobs.get(target) or {}
-        if "{gradle}" in json.dumps(job.get("steps") or []):
+        steps = json.dumps(job.get("steps") or [])
+        if "{env.WB_GRADLE}" in steps or "{gradle}" in steps:
             named.append(target)
     return named
 
@@ -401,8 +538,11 @@ def _verdict_path(root: Path, project: str, tree: str, base: str, job: str) -> P
 
 def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str = "", url: str = "",
                 checks: list | None = None, keep_going: bool = False, memory_gb: int = 8, cpus: int = 4,
-                minutes: int = 90, keep: bool = False):
+                minutes: int = 90, keep: bool = False, set: str = ""):
     commit, base, fetch = str(commit).strip().lower(), str(base).strip(), str(fetch).strip()
+    set = str(set or "").strip().lower()
+    if set and not COMMIT_ID.match(set):
+        raise ParamError(f"set must be a full set revision, not {set[:80]!r}")
     if not COMMIT_ID.match(commit):
         raise ParamError(f"commit must be a full commit id (40 or 64 hex digits), not {commit[:80]!r}: the verdict is "
                          "bound to exactly the commit it names")
@@ -484,10 +624,20 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         host = [t for t in targets if ci.engine.on_host(config.jobs[t])]
         if host:
             raise ParamError(f"{', '.join(host)} run(s) on the host, which a sandboxed run never does")
-        gradle = uses_gradle(config, targets)
-        if gradle:
-            raise ParamError(f"{', '.join(gradle)} build(s) with {{gradle}}, which needs the Set's Gradle and the Store; "
-                             "the sandbox is not given them yet")
+        set_inputs = None
+        if uses_gradle(config, targets):
+            # The set's Gradle, JDKs, plugins and the Store files the base's [uses] reads, read-only, on this machine's
+            # set revision: what the base builds against, never what the commit's own files would ask for.
+            from wb_core import setfile
+            store = ci._store_root(ctx)
+            sets = store.parent / "sets"
+            revision = set or setfile.read_head(sets) or ""
+            if not revision:
+                raise EnvironmentProblem("no set revision exported on this machine for a {gradle} check: wb work sync")
+            ctx.progress("set", msg=f"set {revision[:12]}: its Gradle, JDKs and the Store files {project} uses")
+            set_inputs = prepare_set_inputs(store=store, sets=sets, revision=revision,
+                                            uses=dict(config.data.get("uses") or {}), consumer=project, work=work,
+                                            jobs_dir=jobs.parent)
         requirements = [str(r) for r in entry.get("python") or config.data.get("project", {}).get("python") or []]
         jdk = str(entry["jdk"] if "jdk" in entry else ctx.config.get("jdk", "26"))
         out = work / "out"
@@ -523,7 +673,7 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         args = container_args(name=box, network=network, image=image, release=RELEASE, tree_volume=tree_volume,
                               project_dir=project_dir, jobs=jobs, out=out, home_volume=home_volume, proxy=proxy, jdk=jdk,
                               memory_gb=int(memory_gb), cpus=int(cpus), targets=targets, requirements=requirements,
-                              keep_going=bool(keep_going))
+                              keep_going=bool(keep_going), set_inputs=set_inputs)
         try:
             done = _run_docker(args, int(minutes) * 60)
             exit_code = done.returncode
@@ -546,12 +696,14 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
     refused = refused_hosts(proxy_log)
     required = config.required()
     # A run narrowed to some checks says so: its pass is not the gate list's, and the GitHub side must not read it as one.
-    covers_gate = set(required) <= set(targets)
+    covers_gate = all(name in targets for name in required)  # (``set`` is the parameter here, not the type)
     verdict = {"project": project, "commit": commit, "tree": tree, "base": base_sha, "base_ref": base,
                "jobs_file": jobs_name, "checks": document["checks"], "passed": passed,
                "required": required, "covers_gate": covers_gate,
                "document": document["status"], "exit_code": exit_code, "timed_out": timed_out,
                "refused_hosts": refused, "image": image, "job": ctx.job, "started": round(started),
+               "set": set_inputs.revision if set_inputs else "",
+               "set_files": [{"what": w, "sha256": s, "file": f} for w, s, f in set_inputs.files] if set_inputs else [],
                "seconds": round(time.time() - started, 1)}
     target = _verdict_path(root, project, tree, base_sha, ctx.job)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -581,4 +733,5 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
     return {"project": project, "commit": commit, "tree": tree, "base": base_sha, "checks": document["checks"],
             "passed": [n for n, s in document["checks"].items() if s == "passed"], "failed": failed,
             "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out, "covers_gate": covers_gate,
+            "set": set_inputs.revision if set_inputs else "",
             "required": required}
