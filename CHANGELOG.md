@@ -2,6 +2,24 @@
 
 ## 0.1.0 (unreleased)
 
+- The gate (`gate/`), a Cloudflare Worker, posts Workbench's checks on pull requests as the `wb/gate` check run, so
+  a ruleset can require it; it holds the organization's GitHub App key, and no build code runs beside it. A pull
+  request into a watched repository's judged branch gets `wb/gate` as waiting, with the line that authorises it; a
+  comment `/wb check <commit>` naming its head by the full id (a short prefix is no name: a commit can be made to
+  share one), by an organization owner or an active member of the repository's teams, never edited and not a bot's,
+  queues a run judged by the branch's tip as the gate read it then. A runner leases it, and its verdict, signed with
+  the runner's own key, completes the check: a success only from an active runner, for that lease's nonce, head and
+  base, still the pull request's head, with every check of the gate list run and passed. Webhooks are verified by
+  their HMAC and taken once each; every handler reads the pull request again from GitHub; a lease is claimed by one
+  conditional update and lasts fifteen minutes, renewed while its run is out; a cron round every five minutes
+  expires leases and catches deliveries that were missed. The repositories it watches and the runners it trusts are
+  rows of its D1 database, not files of this repository.
+- The `github` module is a runner for the gate. `github.runner`, meant for a `[schedules]` entry, leases a run, runs
+  `ci.sandbox-run` on it as a child job with ci's own configuration, and sends the verdict signed with this machine's
+  key, but only when the result names the leased commit and base; a run the gate superseded is cancelled.
+  `github.runner-key` makes the key pair once, the private key outside every folder the container mounts (a key
+  inside one is refused), the public key for the gate's runners table. The key is RSA, made and used with the
+  standard library: RS256, blinded and checked before use, matching OpenSSL byte for byte.
 - `ci.sandbox-run` checks a commit Workbench does not trust, such as a pull request from a fork, by a base commit's
   checks: the base's jobs file judges it (the commit's own is never read), in a throwaway container that mounts only
   the clone, the base's jobs file, the release (read-only), an output and a home folder, runs as nobody with no
