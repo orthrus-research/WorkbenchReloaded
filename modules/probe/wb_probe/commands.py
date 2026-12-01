@@ -15,6 +15,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+from wb_core import steps as step_users
 from wb_core.module import Context, EnvironmentProblem, ParamError
 
 from . import jvm
@@ -108,7 +109,8 @@ def jdk_matrix(ctx: Context, sources: list, classpath: list, release: int, jdks:
             work.mkdir(parents=True, exist_ok=True)
             log = f"logs/{key}-{main}.log"
             done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
-                                 *_fill(args, work=work)], timeout=timeout, cwd=work, log=ctx.out / log)
+                                 *_fill(args, work=work)], timeout=timeout, cwd=work, log=ctx.out / log,
+                           as_step=True)
             passed, why = _verdict(done, marker)
             report["runs"].append({"jdk": key, "runtime": jvm.runtime(home), "probe": main, "source": source.name,
                                    "exit": done.code, "passed": passed, "why": why, "seconds": done.seconds,
@@ -198,6 +200,9 @@ def api_consumer(ctx: Context, api: str, consumer: list, libraries: list, releas
     else:
         state = ctx.work / "state"
         state.mkdir(parents=True, exist_ok=True)
+        step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+        if step is not None:  # the phases' shared state, which their JVMs (the step user) write
+            step_users.shared_folder(state, step)
         path_list = os.pathsep.join(str(p) for p in [classes, api_jar, *libs])
         for index, phase in enumerate(phases, 1):
             ctx.check_cancel()
@@ -207,7 +212,7 @@ def api_consumer(ctx: Context, api: str, consumer: list, libraries: list, releas
             log = f"logs/{index}-{phase}.log"
             done = jvm.run(ctx, [jvm.tool(home, "java"), *jvm_args, "-cp", path_list, main,
                                  *_fill(args, phase=phase, state=state, api=api_jar, work=work)],
-                           timeout=timeout, cwd=work, log=ctx.out / log)
+                           timeout=timeout, cwd=work, log=ctx.out / log, as_step=True)
             passed, why = _verdict(done, marker)
             report["phases"].append({"phase": phase, "exit": done.code, "passed": passed, "why": why,
                                      "seconds": done.seconds, "log": log})

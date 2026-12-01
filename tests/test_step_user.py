@@ -123,6 +123,17 @@ class InTheContainer(unittest.TestCase):
         self.assertIn("README.md", report["git_status_after"], context)
         self.assertLess(report["stop_seconds"], 10, context)
         self.assertEqual(report["sleeps_left"], [], context)
+        # Workbench's own git reads no global config from the steps' home; without the guard the planted one runs
+        # as Workbench, which shows the probe would catch it
+        self.assertTrue(report["fsmonitor_planted"], context)
+        self.assertFalse(report["fsmonitor_ran_guarded"], context)
+        self.assertTrue(report["fsmonitor_ran_unguarded"], context)
+        self.assertEqual(report["fsmonitor_ran_as"], 1000, context)
+        # a project's Python environment: built by the step user, then Workbench's, run by the step user, never changed
+        self.assertEqual((report["env_owner"], report["env_python_owner"]), (1000, 1000), context)
+        self.assertTrue(report["env_runs_as_step"], context)
+        self.assertFalse(report["env_writable_by_step"], context)
+        self.assertTrue(report["env_ready"], context)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import re
 import sys
 from pathlib import Path
 
+from wb_core import steps
 from wb_core.module import Context, EnvironmentProblem, ParamError
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -26,6 +27,9 @@ _WINDOWS = re.compile(r"^[A-Za-z]:[\\/]")
 
 # The orthrus tool behind each command, where the command's own name differs from the tool's.
 TOOL_OF = {"jar.audit": "jar-audit", "jar.survey": "mod-survey", "source.format": "java-format"}
+# The tools that start a project's own code: the actions engine (ci.actions: its checks' steps) and the build receipt
+# (build.receipt: its build). They run it as the step user when Workbench runs in its container.
+PROJECT_CODE = {"actions", "receipt"}
 
 
 def _translate(ctx: Context, argv: list[str]) -> list[str]:
@@ -71,6 +75,16 @@ def run_tool(ctx: Context, argv: list, cwd=None):
     # folder, never in a repository). A path under a root is translated like an argument; any other value, such as
     # the config folder's own path in the container (/etc/wb/...), is passed as given.
     env = {str(k): _env_value(ctx, str(v)) for k, v in (ctx.config.get("tool_env") or {}).items()}
+    # A tool that runs a project's code (its checks' steps, its build) runs that code as the step user in Workbench's
+    # container, with a home of its own in the steps' area and none of Workbench's variables (the tool sees to that).
+    step = steps.user() if name in PROJECT_CODE and getattr(ctx, "machine", "container") != "host" else None
+    home = None
+    if step is not None:
+        home = steps.work_folder(ctx.job, "home", step)
+        steps.shared_folder(home / "tmp", step)
+        # The home is the steps' only: this process keeps its own HOME, since it runs git itself, and a git config in
+        # a folder the step user writes could make git run a command as Workbench.
+        env.update({"ORTHRUS_STEP_USER": f"{step.uid}:{step.gid}", "ORTHRUS_STEP_HOME": str(home)})
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
     buffer = io.StringIO()
@@ -90,6 +104,8 @@ def run_tool(ctx: Context, argv: list, cwd=None):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        if home is not None:
+            steps.remove(home.parent, step, run=lambda a: ctx.run(a, timeout=600))
     text = buffer.getvalue().strip()
     document = None
     if text:

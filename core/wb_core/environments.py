@@ -1,6 +1,12 @@
 """Python environments made from a project's requirements files, once per set (keyed by their SHA-256 and the
 interpreter's version), for commands that run a project's own Python: ci's jobs (``{python}``) and lab's scripts.
-Where an environment lives is Workbench's business, never the project's, and nothing is written into its tree."""
+Where an environment lives is Workbench's business, never the project's, and nothing is written into its tree.
+
+In Workbench's container a build is a project's code (pip runs the build code of the packages its requirements name),
+so it runs as the step user (wb_core.steps), in the environment's own folder. Then Workbench takes the environment
+over: copies it beside itself as its own, with nothing in it writable by anyone else, removes the step user's build
+and moves the copy into its place (the same path, so the scripts' first lines still name the right interpreter). A
+cached environment is therefore never the step user's to change: a run's code cannot alter what a later run uses."""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ import sys
 from pathlib import Path
 
 from . import filelock
+from . import steps as step_users
 from .module import Context, EnvironmentProblem
 
 VENV_SECONDS, PIP_SECONDS = 600, 1800
@@ -63,20 +70,53 @@ def python_from(ctx: Context, files: list[Path], cache: Path, what: str) -> str:
 
 
 def _build(ctx: Context, folder: Path, python: Path, files: list[Path]):
-    shutil.rmtree(folder, ignore_errors=True)
+    step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+
+    def run(args: list, timeout: float):
+        if step is None:
+            return ctx.run(args, timeout=timeout)
+        return ctx.run(step_users.command(args, step), timeout=timeout, inherit=False,
+                       env=step_users.environment(home))
+
+    def remove(path: Path):
+        step_users.remove(path, step, run=lambda a: ctx.run(a, timeout=VENV_SECONDS))
+
+    home = folder.with_name(folder.name + ".home")
+    taken = folder.with_name(folder.name + ".taken")
+    for path in (folder, home, taken):
+        remove(path)
+    if step is not None:
+        # The step user builds in the environment's own folder and keeps pip's cache in a home of the build's.
+        step_users.shared_folder(folder, step)
+        step_users.shared_folder(home / "tmp", step)
+        step_users.shared_folder(home, step)
     wanted = any(line.strip() and not line.lstrip().startswith("#")
                  for f in files for line in f.read_text(encoding="utf-8").splitlines())
-    # Files that list nothing need no pip, which may have no network to reach.
-    done = ctx.run([console_python(), "-m", "venv", *([] if wanted else ["--without-pip"]), str(folder)],
-                   timeout=VENV_SECONDS)
-    if done.returncode != 0:
-        raise EnvironmentProblem(f"python -m venv failed: {done.stdout.strip()[-400:]}")
-    if wanted:
-        args = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "-q"]
-        for f in files:
-            args += ["-r", str(f)]
-        done = ctx.run(args, timeout=PIP_SECONDS)
+    try:
+        # Files that list nothing need no pip, which may have no network to reach.
+        done = run([console_python(), "-m", "venv", *([] if wanted else ["--without-pip"]), str(folder)],
+                   VENV_SECONDS)
         if done.returncode != 0:
-            shutil.rmtree(folder, ignore_errors=True)
-            raise EnvironmentProblem(f"pip install failed: {done.stdout.strip()[-600:]}")
+            raise EnvironmentProblem(f"python -m venv failed: {done.stdout.strip()[-400:]}")
+        if wanted:
+            args = [str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "-q"]
+            for f in files:
+                args += ["-r", str(f)]
+            done = run(args, PIP_SECONDS)
+            if done.returncode != 0:
+                raise EnvironmentProblem(f"pip install failed: {done.stdout.strip()[-600:]}")
+        if step is not None:
+            # Workbench's own copy, at the same path, which the step user can run and never change.
+            try:
+                step_users.take_over(folder, taken)
+            except OSError as error:
+                raise EnvironmentProblem(f"the environment the step user built cannot be taken over: {error}") from None
+            remove(folder)
+            os.replace(taken, folder)
+    except BaseException:
+        remove(folder)
+        remove(taken)
+        raise
+    finally:
+        remove(home)
     (folder / "ready").write_text("ok", encoding="ascii")

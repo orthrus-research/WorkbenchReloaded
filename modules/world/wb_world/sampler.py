@@ -56,11 +56,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from wb_core import steps as step_users
 from wb_core.module import Context, EnvironmentProblem, ParamError
 
 from .units import many
@@ -194,15 +196,36 @@ def run(ctx: Context, sampler: list[str], cwd: Path, windows: list[Window], *, n
     windows_file.write_text(json.dumps({"format": FORMAT, "threads": threads, "order": order,
                                         "windows": [window.entry() for window in windows]}, indent=2) + "\n",
                             encoding="utf-8")
-    args = expand(sampler, {"windows": str(windows_file), "out": str(out), "threads": str(threads),
+    # In Workbench's container the sampler is a project's code: it runs as the step user with none of Workbench's
+    # variables, and writes its digests in a folder of the steps' area, read back here without following a link
+    # (wb_core.steps). Elsewhere it writes into the run's folder, as before.
+    step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
+    written = out
+    if step is not None:
+        area = step_users.shared_folder(step_users.work_folder(ctx.job, "world", step) / f"run-{number}", step)
+        step_users.shared_folder(area / "tmp", step)
+        written = area / "digests.jsonl"
+    args = expand(sampler, {"windows": str(windows_file), "out": str(written), "threads": str(threads),
                             "order": order, "python": sys.executable})
     ctx.progress(f"run {number}", None, f"{many(len(windows), 'window')} on {label}")
     started = time.monotonic()
     try:
-        done = ctx.run(_program(args, cwd), cwd=cwd)
+        if step is None:
+            done = ctx.run(_program(args, cwd), cwd=cwd)
+        else:
+            done = ctx.run(step_users.command(_program(args, cwd), step), cwd=cwd, inherit=False,
+                           env=step_users.environment(written.parent))
     except OSError as error:
         raise EnvironmentProblem(f"the sampler could not start: {error}") from None
     seconds = time.monotonic() - started
+    if step is not None:
+        try:
+            if written.is_symlink():
+                raise EnvironmentProblem(f"run {number} ({label}): the sampler left a link, not its digests")
+            if written.is_file():
+                shutil.copyfile(written, out, follow_symlinks=False)
+        finally:
+            step_users.remove(written.parent, step, run=lambda a: ctx.run(a, timeout=600, log_output=False))
     (folder / "sampler.log").write_text(done.stdout + "\n" if done.stdout else "", encoding="utf-8")
     ctx.output(f"run-{number}", folder)
     if done.returncode != 0:
