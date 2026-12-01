@@ -1,6 +1,7 @@
 # Workbench's own checks: its test suite (tests/run_all.py, which wb deploy runs whole) in its four parts. The core
 # and module suites drive the Windows host (its paths, processes and the host runner), so they are host checks, which
 # wb check core modules runs on the host and wb deploy runs before every release; the gate is the two that run anywhere.
+# The gate Worker's own checks (gate/) need Node, which the container has not, so they are a host check as well.
 schema = 1
 gate = ["generated", "engine"]
 
@@ -25,6 +26,12 @@ steps = [["{python}", "-B", "tests/run_all.py", "--part", "core"]]
 description = "every module's own tests"
 on = "host"
 steps = [["{python}", "-B", "tests/run_all.py", "--part", "modules"]]
+
+[checks.worker]
+description = "the gate Worker (gate/): a clean install, the type check and its tests in the Workers runtime"
+on = "host"
+steps = [["{python}", "-B", "tools/gate_tests.py"]]
+inputs = ["gate/src/**", "gate/test/**", "gate/migrations/**", "gate/*.json", "gate/*.ts", "tools/gate_tests.py"]
 
 [checks.engine]
 description = "the vendored actions engine and tools"
