@@ -525,6 +525,7 @@ class SandboxRun(unittest.TestCase):
         ctx, result = self.run_sandbox(self.honest_head, "refs/heads/honest", job="n1", checks=["strict"])
         self.assertEqual(ctx.outcome, "ok")
         self.assertFalse(result["covers_gate"])
+        self.assertEqual(result["required"], ["strict", "lf"], "the result names the gate list it did not cover")
         self.assertIn("not the whole gate list", ctx.summary_text)
         verdict = json.loads(Path(result["verdict"]).read_text(encoding="utf-8"))
         self.assertEqual((verdict["required"], verdict["covers_gate"]), (["strict", "lf"], False))

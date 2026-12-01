@@ -514,4 +514,5 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
                     + ("" if covers_gate else f" (not the whole gate list: {', '.join(required)})"))
     return {"project": project, "commit": commit, "tree": tree, "base": base_sha, "checks": document["checks"],
             "passed": [n for n, s in document["checks"].items() if s == "passed"], "failed": failed,
-            "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out, "covers_gate": covers_gate}
+            "verdict": str(target), "refused_hosts": refused, "timed_out": timed_out, "covers_gate": covers_gate,
+            "required": required}

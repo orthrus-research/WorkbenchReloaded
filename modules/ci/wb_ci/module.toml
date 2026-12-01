@@ -117,6 +117,10 @@ result.base = { type = "string" }
 result.passed = { type = "list" }
 result.failed = { type = "list" }
 result.verdict = { type = "string" }
+result.required = { type = "list", summary = "the base's gate list, which a run that covers it ran whole" }
+result.covers_gate = { type = "bool", summary = "whether the run ran every check of the base's gate list" }
+result.timed_out = { type = "bool" }
+result.refused_hosts = { type = "list", summary = "the hosts the egress proxy refused" }
 
 [[command]]
 name = "gate"
