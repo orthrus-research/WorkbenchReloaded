@@ -343,7 +343,8 @@ class Lanes(unittest.TestCase):
                                text=True, timeout=60)
         self.assertIn('"left_job": true', shell.stdout, shell.stdout + shell.stderr)
         # the shell has exited and its job has killed what it started; the detached turn goes on
-        self.wait_for(lambda: marker.is_file(), timeout=60)
+        # write_text makes the file before it writes to it: wait for the text, not the file
+        self.wait_for(lambda: marker.is_file() and marker.read_text() == "ran", timeout=60)
         self.assertEqual(marker.read_text(), "ran")
         time.sleep(1)
         self.assertFalse(plain.exists())
