@@ -10,6 +10,16 @@
   rename them; the steps' area and the folders above the runs' own are passed through only. Steps carry the common
   group as their one other group, for the shared Gradle home, as before. An older image's one shared user is used as it
   was.
+- `ci.sandbox-run` runs a check that builds with `{gradle}`, so a pull request to Cubature, Quadrature or Riven
+  can be judged too. The run gets the set's inputs read-only under `/set`: this machine's set revision (the head
+  it last exported, or `set=`; never one the commit names), its Gradle distribution, platform JDKs and plugins
+  from the Store, and a Store of the run's own holding only the files the base's `[uses]` reads (a line's
+  artifacts or this consumer's hold, a third entry kept as a file), each copied and checked against its SHA-256.
+  Nothing else of the Store is given (no other project's artifacts, no CI records, no pin cache, no rescue
+  repository), and nothing is fetched into it. The verdict names the set revision and the files. Before, a
+  `{gradle}` check was meant to be refused but was not: the engine writes `{gradle}` as
+  `{python} {env.WB_GRADLE}` when it loads a jobs file, which the refusal never looked for, so such a check ran
+  with no launcher and failed.
 - A check's steps run as a user of their own (`WB_STEP_UID`, `WB_STEP_GID`; default 1100), not as Workbench: the
   container's entrypoint keeps for Workbench only the capabilities to start a step as that user and to stop it
   (setuid, setgid, kill), and the actions engine starts each step through `setpriv` with no capabilities and no way

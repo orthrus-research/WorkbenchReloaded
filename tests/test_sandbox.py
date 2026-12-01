@@ -466,6 +466,129 @@ class ContainerShape(unittest.TestCase):
             self.assertEqual(sandbox._docker_command(), ["docker"])
 
 
+class SetInputsForGradle(unittest.TestCase):
+    """A {gradle} check's set inputs: only the Store files the base's [uses] reads, each checked, the set's Gradle,
+    JDKs and plugins, all read-only, on this machine's set revision."""
+
+    MOD = "a" * 64
+    HELD = "b" * 64
+    THIRD = "c" * 64
+
+    def doc(self):
+        return {"schema": 1,
+                "projects": {"lib": {"commit": "1" * 40, "artifacts": {
+                    "mod": {"sha256": self.MOD, "file": "lib.jar"},
+                    "sources": {"sha256": "d" * 64, "file": "lib-sources.jar"}}},
+                    "private": {"commit": "2" * 40, "artifacts": {"mod": {"sha256": "e" * 64, "file": "secret.jar"}}}},
+                "holds": {"lib:mod@demo": {"commit": "3" * 40, "artifacts": {"mod": {"sha256": self.HELD,
+                                                                                      "file": "lib-held.jar"}}}},
+                "third": {"gson": {"module": "com.google.code.gson:gson:2.10"},
+                          "blob": {"sha256": self.THIRD, "file": "blob.zip"}},
+                "platform": {"gradle": {"version": "9.8.1"},
+                             "jdk": {"26": {"build": "26.0.2.1+1"}}}}
+
+    def test_only_what_the_bases_uses_reads_and_a_hold_for_this_consumer_in_a_lines_place(self):
+        files = sandbox.set_files(self.doc(), {"lib": {"artifacts": ["mod"]}, "gson": "compile", "blob": "compile"},
+                                  "demo")
+        self.assertEqual(files, sorted([("lib mod", self.HELD, "lib-held.jar"), ("blob", self.THIRD, "blob.zip")]))
+        everything = sandbox.set_files(self.doc(), {"lib": "compile"}, "other")
+        self.assertEqual({f for _, _, f in everything}, {"lib.jar", "lib-sources.jar"},
+                         "another consumer gets the line, never the hold, and nothing of a project it does not use")
+        bad = self.doc()
+        bad["projects"]["lib"]["artifacts"]["mod"]["file"] = "../../etc/passwd"
+        self.assertEqual(sandbox.set_files(bad, {"lib": {"artifacts": ["mod"]}}, "nobody"), [])
+
+    def test_a_gradle_step_is_found_after_the_engine_has_loaded_the_jobs_file(self):
+        # The engine writes {gradle} as {python} {env.WB_GRADLE} when it loads a jobs file, in a list step and a
+        # table's run alike: what decides whether a check gets the set's inputs must look for that.
+        folder = Path(tempfile.mkdtemp(prefix="wb-gradle-steps-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        (folder / "project.toml").write_text(
+            'schema = 1\ngate = ["listed"]\n\n[project]\nname = "g"\n\n'
+            '[checks.listed]\nsteps = [["{gradle}", "build"]]\n\n'
+            '[checks.tabled]\nsteps = [{ name = "gradle", run = ["{gradle}", "build"], cwd = "sub" }]\n\n'
+            '[checks.plain]\nsteps = [["{python}", "-c", "pass"]]\n', encoding="utf-8")
+        config = sandbox.ci.engine.load(folder, folder / "project.toml")
+        self.assertEqual(sandbox.uses_gradle(config, ["listed", "tabled", "plain"]), ["listed", "tabled"])
+
+    def test_the_launcher_names_only_the_runs_set_mounts(self):
+        args = sandbox.launcher_args("/set/gradle/bin/gradle", ["/set/jdks/x"])
+        self.assertEqual(args[:2], ["sh", "/set/gradle/bin/gradle"])
+        self.assertIn("-Pset.dir=/set/export", args)
+        self.assertIn("-Pset.store=/set/store", args)
+        self.assertIn("-Pset.exact=true", args)
+        self.assertIn("-Porg.gradle.java.installations.paths=/set/jdks/x", args)
+
+    def store(self):
+        import hashlib
+        root = Path(tempfile.mkdtemp(prefix="wb-set-inputs-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        store, sets = root / "store", root / "sets"
+        revision = "f" * 40
+        (sets / revision).mkdir(parents=True)
+        doc = self.doc()
+        body = b"the lib, held"
+        doc["holds"]["lib:mod@demo"]["artifacts"]["mod"]["sha256"] = hashlib.sha256(body).hexdigest()
+        (sets / revision / "set.json").write_text(json.dumps(doc), encoding="utf-8")
+        held = store / "files" / hashlib.sha256(body).hexdigest() / "lib-held.jar"
+        held.parent.mkdir(parents=True)
+        held.write_bytes(body)
+        (store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin").mkdir(parents=True)
+        (store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin" / "gradle").write_text("#!/bin/sh\n", encoding="utf-8")
+        (store / "jdks" / "26.0.2.1+1" / "linux" / "jdk-26" / "bin").mkdir(parents=True)
+        (store / "plugins" / "set").mkdir(parents=True)
+        (store / "passes").mkdir(parents=True)
+        work, jobs = root / "work", root / "work" / "jobs"
+        jobs.mkdir(parents=True)
+        return store, sets, revision, work, jobs, held
+
+    def test_the_runs_store_holds_only_its_files_and_every_mount_is_one_of_the_sets(self):
+        store, sets, revision, work, jobs, held = self.store()
+        inputs = sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision,
+                                            uses={"lib": {"artifacts": ["mod"]}}, consumer="demo", work=work,
+                                            jobs_dir=jobs)
+        targets = [t for _, t in inputs.mounts]
+        self.assertEqual(targets[0], "/set/store")
+        self.assertIn("/set/export", targets)
+        self.assertIn("/set/gradle", targets)
+        self.assertIn("/set/store/plugins", targets)
+        self.assertTrue(any(t.startswith("/set/jdks/") for t in targets))
+        sources = [s for s, _ in inputs.mounts]
+        self.assertNotIn(store, sources, "the Store itself is never mounted, nor its records")
+        self.assertFalse(any("passes" in str(s) for s in sources))
+        own = work / "set-store" / "files"
+        self.assertEqual([p.name for p in own.rglob("*") if p.is_file()], ["lib-held.jar"])
+        self.assertEqual(inputs.env["WB_GRADLE"], "/jobs/gradle-launcher.py")
+        self.assertIn("/set/gradle/bin/gradle", (jobs / "gradle-launcher.py").read_text(encoding="utf-8"))
+        args = sandbox.container_args(name="box", network="n", image="img", release=Path("/rel"), tree_volume="tv",
+                                      project_dir="demo", jobs=jobs / "project.toml", out=work / "out",
+                                      home_volume="hv", proxy="p", jdk="26", memory_gb=1, cpus=1, targets=["build"],
+                                      requirements=[], keep_going=False, flavour="native", set_inputs=inputs)
+        set_mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount" and "target=/set" in args[i + 1]]
+        self.assertEqual(len(set_mounts), len(inputs.mounts))
+        self.assertTrue(all(m.endswith(",readonly") for m in set_mounts))
+        self.assertIn("WB_GRADLE=/jobs/gradle-launcher.py", args)
+
+    def test_bytes_that_are_not_their_sha256_a_missing_file_or_a_missing_gradle_stop_the_run(self):
+        from wb_core.module import EnvironmentProblem
+        store, sets, revision, work, jobs, held = self.store()
+        held.write_bytes(b"something else")
+        with self.assertRaisesRegex(EnvironmentProblem, "not its SHA-256"):
+            sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision, uses={"lib": {"artifacts": ["mod"]}},
+                                       consumer="demo", work=work, jobs_dir=jobs)
+        held.unlink()
+        with self.assertRaisesRegex(EnvironmentProblem, "has no lib-held.jar"):
+            sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision, uses={"lib": {"artifacts": ["mod"]}},
+                                       consumer="demo", work=work, jobs_dir=jobs)
+        shutil.rmtree(store / "gradle")
+        with self.assertRaisesRegex(EnvironmentProblem, "no Gradle 9.8.1"):
+            sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision, uses={}, consumer="demo", work=work,
+                                       jobs_dir=jobs)
+        with self.assertRaisesRegex(EnvironmentProblem, "no export"):
+            sandbox.prepare_set_inputs(store=store, sets=sets, revision="0" * 40, uses={}, consumer="demo", work=work,
+                                       jobs_dir=jobs)
+
+
 def fake_docker(calls: list, proxy_log: str = "", gateway: str = ""):
     """A stand-in for docker: the run's container is its inside run on this machine, its mounts mapped back to the
     folders they name (a volume is a scratch folder, filled as the populate step fills it); every other docker call is
@@ -692,11 +815,13 @@ class SandboxRun(unittest.TestCase):
             self.run_sandbox(self.honest_head[:12], "refs/heads/honest")
         self.assertEqual(self.calls, [])
 
-    def test_host_checks_and_checks_on_the_sets_gradle_are_refused(self):
+    def test_host_checks_are_refused_and_a_gradle_check_needs_this_machines_set(self):
         from wb_core.module import ParamError
         with self.assertRaisesRegex(ParamError, "on the host"):
             self.run_sandbox(self.honest_head, "refs/heads/honest", checks=["native"])
-        with self.assertRaisesRegex(ParamError, r"\{gradle\}"):
+        # A {gradle} check is no longer refused: without a set exported on this machine it says what is missing.
+        from wb_core.module import EnvironmentProblem
+        with self.assertRaisesRegex(EnvironmentProblem, "no set revision exported"):
             self.run_sandbox(self.honest_head, "refs/heads/honest", job="s2", checks=["gradle-build"])
 
 
