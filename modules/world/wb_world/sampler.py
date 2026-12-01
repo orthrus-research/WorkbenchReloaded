@@ -200,12 +200,16 @@ def run(ctx: Context, sampler: list[str], cwd: Path, windows: list[Window], *, n
     # variables, and writes its digests in a folder of the steps' area, read back here without following a link
     # (wb_core.steps). Elsewhere it writes into the run's folder, as before.
     step = step_users.user() if getattr(ctx, "machine", "container") != "host" else None
-    written = out
+    written, given = out, windows_file
     if step is not None:
         area = step_users.shared_folder(step_users.work_folder(ctx.job, "world", step) / f"run-{number}", step)
         step_users.shared_folder(area / "tmp", step)
         written = area / "digests.jsonl"
-    args = expand(sampler, {"windows": str(windows_file), "out": str(written), "threads": str(threads),
+        # The step user cannot reach the job's own folders, so it reads its windows from a copy in its area; what the
+        # run is judged against is the windows held here, never what the copy says afterwards.
+        given = area / "windows.json"
+        shutil.copyfile(windows_file, given)
+    args = expand(sampler, {"windows": str(given), "out": str(written), "threads": str(threads),
                             "order": order, "python": sys.executable})
     ctx.progress(f"run {number}", None, f"{many(len(windows), 'window')} on {label}")
     started = time.monotonic()

@@ -281,6 +281,76 @@ class ProjectCode(unittest.TestCase):
         self.assertNotIn("WB_TOKEN", seen["env"])
         self.assertEqual(seen["env"]["HOME"], str(work))
 
+    def test_probe_puts_what_its_jvms_read_and_write_in_the_steps_area_not_the_jobs_folders(self):
+        # The step user cannot reach the job's own folders (the state is closed to it), so the classes it loads, the
+        # folders its runs work in and the phases' shared state must all lie in the steps' area. Live, before this
+        # held, a probe compiled and then could not load its own class.
+        from wb_probe import commands as probes
+        from wb_probe import jvm
+        source = self.root / "src" / "P.java"
+        source.parent.mkdir(parents=True)
+        source.write_text("public class P { public static void main(String[] a) { System.out.println(\"PROBE_OK\"); } }",
+                          encoding="utf-8")
+        api = self.root / "api.jar"
+        import zipfile
+        with zipfile.ZipFile(api, "w") as jar:
+            jar.writestr("api/A.class", b"")
+        runs, compiled_into = [], []
+
+        def javac(ctx, home, release, files, classpath, out, log, timeout=600):
+            compiled_into.append(out)
+            out.mkdir(parents=True, exist_ok=True)
+            return jvm.Run(["javac"], 0, "", 0.1)
+
+        def run(ctx, args, timeout=0, cwd=None, log=None, as_step=False):
+            runs.append({"cp": args[args.index("-cp") + 1], "cwd": cwd, "args": args, "as_step": as_step})
+            return jvm.Run(args, 0, "PROBE_OK\n", 0.1)
+
+        steps_area = self.root / "steps"
+        job_folders = (self.root / "work", self.root / "out")
+        with mock.patch.object(jvm, "javac", side_effect=javac), mock.patch.object(jvm, "run", side_effect=run), \
+                mock.patch.object(jvm, "available", return_value=["26"]), \
+                mock.patch.object(jvm, "runtime", return_value="26"), mock.patch.object(jvm, "major", return_value=26),                 mock.patch.object(jvm, "tool", side_effect=lambda home, name: name):
+            ctx = self.context()
+            with mock.patch.object(ctx, "jdk", return_value=self.root / "jdk"):
+                probes.jdk_matrix(ctx, [str(source)], [], 17, ["26"], "", "PROBE_OK", [], [], 30)
+            ctx = self.context()
+            with mock.patch.object(ctx, "jdk", return_value=self.root / "jdk"):
+                probes.api_consumer(ctx, str(api), [str(source)], [], 17, "26", ["prepare", "resume"],
+                                    ["{phase}", "{state}"], "PROBE_OK", [], [], False, 30, None)
+        self.assertEqual(len(compiled_into), 2)
+        self.assertTrue(all(c.is_relative_to(steps_area) for c in compiled_into), compiled_into)
+        stepped = [r for r in runs if r["as_step"]]
+        self.assertEqual(len(stepped), 3)  # one jdk-matrix run, two api-consumer phases
+        for r in stepped:
+            self.assertTrue(Path(r["cwd"]).is_relative_to(steps_area), r["cwd"])
+            self.assertTrue(Path(r["cp"].split(os.pathsep)[0]).is_relative_to(steps_area), r["cp"])
+            for folder in job_folders:
+                self.assertFalse(any(str(a).startswith(str(folder)) for a in r["args"][1:]), (folder, r["args"]))
+        self.assertEqual(steps.remove.call_count, 2, "each command clears its steps' area folder")
+
+    def test_the_sampler_reads_its_windows_from_the_steps_area(self):
+        from wb_world import sampler
+        seen = {}
+
+        def run(args, **kwargs):
+            windows = Path(args[args.index("--windows") + 1])
+            seen.update(windows=windows, text=windows.read_text(encoding="utf-8"))
+            Path(args[args.index("--out") + 1]).write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        ctx = self.context()
+        window = sampler.parse_window({"name": "w", "seed": 1, "columns": [0, 0, 8, 8], "layers": ["height"]}, {}, "test")
+        with mock.patch.object(ctx, "run", side_effect=run):
+            try:
+                sampler.run(ctx, ["sample", "--windows", "{windows}", "--out", "{out}"], self.root, [window],
+                            number=1, threads=1, order="forward", label="test")
+            except Exception:  # an empty digests file breaks the contract; the windows file is what is under test
+                pass
+        self.assertTrue(seen["windows"].is_relative_to(self.root / "steps"), seen["windows"])
+        self.assertIn('"name": "w"', seen["text"])
+
+
     def test_lab_server_keeps_what_a_server_left_without_following_a_link(self):
         from wb_lab import server
         secret = self.root / "only-workbench"
