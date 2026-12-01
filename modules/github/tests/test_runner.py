@@ -43,7 +43,7 @@ class FakeGate:
     """The gate's runner API: checks every request's signature as the Worker does, records what it was sent."""
 
     def __init__(self, key: app.RsaKey):
-        self.key, self.requests, self.lease, self.renew_status = key, [], lease(), 200
+        self.key, self.requests, self.lease, self.renew_status, self.verdict_status = key, [], lease(), 200, 200
 
     def answer(self, path, headers, body):
         header = headers.get("Authorization", "")
@@ -60,7 +60,7 @@ class FakeGate:
         if path == "/runner/renew":
             return self.renew_status, b"{}"
         if path == "/runner/verdict":
-            return 200, b'{"conclusion": "success"}'
+            return self.verdict_status, b'{"conclusion": "success"}'
         return 404, b""
 
 
@@ -153,6 +153,14 @@ class Runs(unittest.TestCase):
         self.assertTrue(stopped.is_set())
         self.assertEqual(done, {"conclusion": "superseded", "sent": False})
         self.assertNotIn("/runner/verdict", [p for p, _ in self.fake.requests])
+
+    def test_a_verdict_the_gate_no_longer_wants_is_refused_by_status_for_the_round_to_read(self):
+        self.fake.verdict_status = 409  # superseded or expired after the last renewal
+        result = {"commit": HEAD, "tree": TREE, "base": BASE, "checks": {"build": "passed"}, "required": ["build"],
+                  "covers_gate": True, "failed": []}
+        with self.assertRaises(runner.GateRefused) as caught:
+            runner.run_lease(Ctx(), self.gate, lease(), lambda p: result, lambda: None)
+        self.assertEqual(caught.exception.status, 409)
 
     def test_a_lease_is_read_strictly(self):
         self.assertEqual(runner.read_lease(json.dumps(lease()).encode())["head"], HEAD)

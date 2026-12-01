@@ -18,6 +18,9 @@ class _SandboxJob:
     def __init__(self, ctx: Context):
         from wb.client import Client
         self.ctx, self.job = ctx, None
+        # A host job's process is not given WB_JOB; without it the run would be a job of its own, which neither
+        # goes ahead of the queue for this round nor ends with it.
+        os.environ["WB_JOB"] = ctx.job
         self.client = Client(os.environ.get("WB_URL"), os.environ.get("WB_TOKEN"))
         self.client.path_style = "posix"
         self.stopped = False
@@ -105,7 +108,13 @@ def runner_round(ctx: Context):
     ctx.log.info(f"leased run {lease['run']}: {lease['repo']} #{lease['pull']} {lease['head'][:12]} by "
                  f"{lease['base_ref']} at {lease['base'][:12]}")
     sandbox = _SandboxJob(ctx)
-    done = runner.run_lease(ctx, gate, lease, sandbox.run, sandbox.stop)
+    try:
+        done = runner.run_lease(ctx, gate, lease, sandbox.run, sandbox.stop)
+    except runner.GateRefused as error:
+        if error.status not in (409, 410):
+            raise EnvironmentProblem(str(error)) from None
+        # superseded or expired after the last renewal: the gate completed the check itself
+        done = {"conclusion": "superseded", "sent": False}
     ctx.summary(f"{lease['repo']} #{lease['pull']} {lease['head'][:12]}: "
                 + (f"the gate concluded {done['conclusion']}" if done["sent"] else "superseded while it ran"))
     return {"leased": lease["run"], "conclusion": done["conclusion"]}

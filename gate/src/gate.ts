@@ -136,7 +136,23 @@ export async function onComment(deps: Deps, repo: Repo, number: number, comment:
 	const why = await deps.github.mayAuthorise(repo.name, comment.user, repo.teams);
 	if (!why) return `${comment.user} may not authorise runs`;
 	const base = await deps.github.branchTip(repo.name, repo.base);
+	// Claimed by one conditional update, so two comments at once never queue two runs.
+	const claimed = await deps.db
+		.prepare(
+			"UPDATE heads SET phase = 'queued', after_comment = ? WHERE repo = ? AND pull = ? AND base_ref = ? AND head = ? " +
+				"AND phase NOT IN ('queued', 'leased') AND after_comment < ? RETURNING phase",
+		)
+		.bind(comment.id, repo.name, number, repo.base, pull.head, comment.id)
+		.first();
+	if (!claimed) return "the head is already running, or a newer comment authorised it";
 	const run = { id: crypto.randomUUID(), nonce: randomToken() };
+	await deps.db
+		.prepare(
+			"INSERT INTO runs (id, nonce, repo, pull, base_ref, head, base, project, authorised_by, comment, state, created) " +
+				"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+		)
+		.bind(run.id, run.nonce, repo.name, number, repo.base, pull.head, base, repo.project, comment.user, comment.id, deps.now())
+		.run();
 	// The waiting check becomes the run's; a run again (the head done) gets a check run of its own.
 	const check = await deps.github.checkRun(
 		repo.name,
@@ -144,17 +160,10 @@ export async function onComment(deps: Deps, repo: Repo, number: number, comment:
 		{ status: "queued", title: "Waiting for a runner", summary: `Authorised by ${comment.user} (${why}). The checks are ${repo.base}'s at ${base.slice(0, 12)}.` },
 		head.phase === "waiting" ? head.check_run : null,
 	);
-	await deps.db.batch([
-		deps.db
-			.prepare(
-				"INSERT INTO runs (id, nonce, repo, pull, base_ref, head, base, project, authorised_by, comment, state, created) " +
-					"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
-			)
-			.bind(run.id, run.nonce, repo.name, number, repo.base, pull.head, base, repo.project, comment.user, comment.id, deps.now()),
-		deps.db
-			.prepare("UPDATE heads SET phase = 'queued', after_comment = ?, check_run = ? WHERE repo = ? AND pull = ? AND base_ref = ? AND head = ?")
-			.bind(comment.id, check, repo.name, number, repo.base, pull.head),
-	]);
+	await deps.db
+		.prepare("UPDATE heads SET check_run = ? WHERE repo = ? AND pull = ? AND base_ref = ? AND head = ?")
+		.bind(check, repo.name, number, repo.base, pull.head)
+		.run();
 	deps.log?.("queued", { repo: repo.name, pull: number, head: pull.head, run: run.id, by: comment.user });
 	return `queued run ${run.id}`;
 }
@@ -261,7 +270,10 @@ export async function verdict(deps: Deps, runner: Runner, body: string, signatur
 
 /** The cron round: leases that ran out give their runs back as cancelled, and open heads a missed delivery left
  * without wb/gate get it. */
+export const DELIVERY_DAYS = 7; // GitHub redelivers within days; older ids need not be kept
+
 export async function sweep(deps: Deps) {
+	await deps.db.prepare("DELETE FROM deliveries WHERE received < ?").bind(deps.now() - DELIVERY_DAYS * 86_400_000).run();
 	const { results: expired } = await deps.db
 		.prepare("UPDATE runs SET state = 'cancelled', conclusion = 'cancelled' WHERE state = 'leased' AND expires <= ? RETURNING *")
 		.bind(deps.now())

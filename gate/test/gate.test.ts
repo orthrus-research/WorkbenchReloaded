@@ -102,6 +102,16 @@ describe("authorising", () => {
 		expect(await said("boss", `/wb check ${HEAD}`, 15)).toMatch(/already running/);
 	});
 
+	it("queues one run when two authorising comments arrive at once", async () => {
+		await gate.onPullRequest(deps(), repo, 7);
+		const said = await Promise.all([
+			gate.onComment(deps(), repo, 7, { id: 30, user: "res", userType: "User", body: `/wb check ${HEAD}` }),
+			gate.onComment(deps(), repo, 7, { id: 31, user: "boss", userType: "User", body: `/wb check ${HEAD}` }),
+		]);
+		expect(said.filter((s) => s.startsWith("queued"))).toHaveLength(1);
+		expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM runs").first<any>()).n).toBe(1);
+	});
+
 	it("never queues for a pull request into another branch", async () => {
 		github.pulls.get(7)!.base_ref = "feature";
 		expect(await authorised()).toMatch(/not open into the judged branch/);
@@ -208,6 +218,13 @@ describe("superseding", () => {
 		// the comment that ran it before is spent; only a newer one runs it again
 		expect(await gate.onComment(deps(), repo, 7, { id: 21, user: "res", userType: "User", body: `/wb check ${HEAD}` })).toMatch(/no newer/);
 		expect(await gate.onComment(deps(), repo, 7, { id: 22, user: "res", userType: "User", body: `/wb check ${HEAD}` })).toMatch(/^queued/);
+	});
+
+	it("the sweep forgets delivery ids older than GitHub redelivers", async () => {
+		await env.DB.prepare("INSERT INTO deliveries (id, received) VALUES ('old', ?), ('new', ?)").bind(now - 8 * 86_400_000, now - 1000).run();
+		await gate.sweep(deps());
+		const { results } = await env.DB.prepare("SELECT id FROM deliveries").all<any>();
+		expect(results.map((r) => r.id)).toEqual(["new"]);
 	});
 
 	it("the sweep catches a closing or a push whose delivery was missed", async () => {
