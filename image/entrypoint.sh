@@ -7,10 +7,28 @@
 #     and toolchain pin_cache and records); a folder made on the host or by root reads as root's and refuses writes,
 #   - make sure the uid has a passwd entry (OpenSSH refuses to run for a uid without one),
 #   - copy the release it starts into the state volume (image/code.sh), before that volume is given to the user,
-# and then drops every privilege before Workbench starts.
+#   - keep what only Workbench may read out of a check's reach (see below),
+# and then drops every privilege but those that start, and stop, a check's steps as a user of their own.
+#
+# A check's steps (ci.run) are a project's code. They run as the step user (WB_STEP_UID, WB_STEP_GID, default 1100),
+# which owns nothing of Workbench's:
+#   - the config folder, its shared layers and the secrets are mounted under /run/wb (sdk/python/wb/compose.py), made
+#     700 and Workbench's here: mounted files keep their drive's modes, so the folder above them keeps steps out.
+#     /etc/wb and /run/secrets, where older code looked, are links into it, which the same folder guards;
+#   - /var/lib/wb-steps (WB_STEPS_DIR) is the steps' area: the clean trees a run checks and each run's home, Workbench's
+#     and the step group's (2770), so Workbench makes them and steps write in them;
+#   - the Gradle home steps build with (WB_STEPS_GRADLE_HOME) is the step group's and group-writable, but for
+#     gradle.properties and init.d, which Gradle runs and only Workbench writes;
+#   - Workbench keeps setuid and setgid, to start a step as the step user, and kill, to stop it; the step itself
+#     starts with no capabilities and no way to gain one (setpriv --no-new-privs, in the actions engine).
 set -eu
 uid="${WB_UID:-1000}"
 gid="${WB_GID:-1000}"
+step_uid="${WB_STEP_UID:-1100}"
+step_gid="${WB_STEP_GID:-1100}"
+steps="${WB_STEPS_DIR:-/var/lib/wb-steps}"
+gradle="${WB_STEPS_GRADLE_HOME:-/var/lib/wb/cache/gradle}"
+private=/run/wb
 . "${WB_CODE_SCRIPT:-/opt/wb/code.sh}"
 if ! wb_pick_code copy; then
   exit 1
@@ -19,7 +37,7 @@ if [ "$(id -u)" = "0" ]; then
   getent group "$gid" >/dev/null 2>&1 || echo "wbhost:x:${gid}:" >> /etc/group
   getent passwd "$uid" >/dev/null 2>&1 || echo "wbhost:x:${uid}:${gid}:Workbench:/home/wb:/bin/sh" >> /etc/passwd  # scrub: allow (container path)
   mkdir -p /var/lib/wb
-  find /var/lib/wb \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
+  find /var/lib/wb -path "$gradle" -prune -o \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
   set -f; ifs="$IFS"; IFS=:
   for dir in ${WB_OWNED_DIRS:-}; do
     mkdir -p "$dir" 2>/dev/null || continue
@@ -27,6 +45,41 @@ if [ "$(id -u)" = "0" ]; then
   done
   IFS="$ifs"; set +f
   chown "${uid}:${gid}" /home/wb 2>/dev/null || true  # scrub: allow
+  # What only Workbench may read: the folder above every private mount.
+  mkdir -p "$private"
+  chown "${uid}:${gid}" "$private"
+  chmod 700 "$private"
+  [ -e /run/secrets ] || ln -s "$private/secrets" /run/secrets
+  if [ -d /etc/wb ] && [ ! -L /etc/wb ] && ! grep -q " /etc/wb " /proc/mounts && [ -z "$(ls -A /etc/wb)" ]; then
+    rmdir /etc/wb && ln -s "$private/config" /etc/wb
+  fi
+  step_args=""
+  if [ "$step_uid" != "0" ] && [ "$step_uid" != "$uid" ] && [ "$step_gid" != "$gid" ]; then
+    getent group "$step_gid" >/dev/null 2>&1 || echo "wbstep:x:${step_gid}:" >> /etc/group
+    getent passwd "$step_uid" >/dev/null 2>&1 || echo "wbstep:x:${step_uid}:${step_gid}:Workbench check steps:${steps}:/usr/sbin/nologin" >> /etc/passwd  # scrub: allow (container path)
+    mkdir -p "$steps"
+    chown "${uid}:${step_gid}" "$steps"
+    chmod 2770 "$steps"
+    # The shared Gradle home: the step group's, group-writable and setgid (files steps made keep their owner), but for
+    # what Gradle runs, which stays Workbench's and closed to steps.
+    mkdir -p "$gradle"
+    chown "${uid}:${step_gid}" "$gradle"
+    chmod 2775 "$gradle"
+    find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
+      ! -gid "$step_gid" -exec chgrp -h "$step_gid" {} + 2>/dev/null || true
+    find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
+      -type d ! -perm -2070 -exec chmod g+rwxs {} + 2>/dev/null || true
+    find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
+      -type f ! -perm -060 -exec chmod g+rw {} + 2>/dev/null || true
+    for kept in "$gradle/init.d" "$gradle/gradle.properties"; do
+      [ -e "$kept" ] && chown -R "${uid}:${gid}" "$kept" && chmod -R go-w "$kept"
+    done
+    step_args="WB_STEP_UID=${step_uid} WB_STEP_GID=${step_gid} WB_STEPS_DIR=${steps}"
+    exec setpriv --reuid="$uid" --regid="$gid" --groups="$step_gid" \
+      --inh-caps=-all,+setuid,+setgid,+kill --ambient-caps=-all,+setuid,+setgid,+kill \
+      --bounding-set=-all,+setuid,+setgid,+kill \
+      env HOME=/home/wb $step_args "$@"  # scrub: allow
+  fi
   exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --inh-caps=-all env HOME=/home/wb "$@"  # scrub: allow
 fi
 exec "$@"

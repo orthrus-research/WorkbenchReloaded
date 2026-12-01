@@ -276,6 +276,12 @@ def _gradle_home(ctx: Context) -> tuple[Path, dict]:
     serving toolchain's rescue repository; with what it serves this run."""
     home = _folder(ctx, "gradle_home", _state() / "cache" / "gradle")
     home.mkdir(parents=True, exist_ok=True)
+    steps = _step_user()
+    if steps and ctx.machine != "host":
+        # Gradle runs as the step user and makes its caches here; what it runs from here (gradle.properties, init.d)
+        # this process writes, and they stay closed to steps (the entrypoint keeps them so across restarts).
+        os.chown(home, -1, steps[1])
+        os.chmod(home, 0o2775)
     jdks = sorted({v for k, v in (getattr(ctx, "_jdks", {}) or {}).items() if k[:1].isdigit()})
     lines = ["# written by Workbench's ci module", f"org.gradle.java.installations.paths={','.join(jdks)}",
              "org.gradle.java.installations.auto-detect=false", "org.gradle.java.installations.auto-download=false"]
@@ -284,6 +290,9 @@ def _gradle_home(ctx: Context) -> tuple[Path, dict]:
         target = home / "init.d" / name
         if not target.is_file() or target.read_bytes() != script:
             write_atomic(target, script)
+    if steps and ctx.machine != "host":
+        _close_to_steps(home / "init.d")
+        _close_to_steps(home / "gradle.properties")
     if ctx.machine == "host":
         # toolchain.repo-init writes the rescue repository for builds in the container, which a host job cannot ask;
         # a host check's {gradle} builds on the set's Gradle and Store alone.
@@ -365,18 +374,64 @@ def _config_at(ctx: Context, entry: dict, records: Path, sha: str) -> engine.Con
     return config
 
 
+def _step_user() -> tuple[int, int, Path] | None:
+    """The user a check's steps run as, and their area: what the image's entrypoint set up (WB_STEP_UID, WB_STEP_GID,
+    WB_STEPS_DIR) when Workbench runs in its container, where it keeps the capabilities to start and stop them. None
+    elsewhere (the host, a bare checkout, tests): steps run as this process does."""
+    uid, gid, folder = (os.environ.get(k) for k in ("WB_STEP_UID", "WB_STEP_GID", "WB_STEPS_DIR"))
+    if os.name != "posix" or not (uid and gid and folder):
+        return None
+    return int(uid), int(gid), Path(folder)
+
+
+def _open_to_steps(checkout: Path, gid: int):
+    """A clone the run's steps build in: its files and folders the step group's and writable by it, but for its
+    ``.git``, which stays this process's and closed to them, since this process runs git in the tree afterwards (a
+    config or hook a step wrote there would run as Workbench). Links are left as they are, never followed."""
+    for folder, dirs, files in os.walk(checkout, followlinks=False):
+        here = Path(folder)
+        git = [d for d in dirs if d == ".git"]
+        dirs[:] = [d for d in dirs if d != ".git" and not (here / d).is_symlink()]
+        for path in [here, *(here / d for d in dirs), *(here / f for f in files if f != ".git")]:
+            if path.is_symlink():
+                continue
+            os.chown(path, -1, gid)
+            os.chmod(path, path.stat().st_mode | (0o2070 if path.is_dir() else 0o060))
+        for name in [*git, *(f for f in files if f == ".git")]:  # a .git folder, or a worktree's .git file
+            _close_to_steps(here / name)
+
+
+def _close_to_steps(path: Path):
+    """``path`` and what is under it: nothing the step group may write."""
+    for folder, dirs, files in os.walk(path, followlinks=False) if path.is_dir() else [(str(path.parent), [], [path.name])]:
+        here = Path(folder)
+        for item in [here, *(here / d for d in dirs), *(here / f for f in files)]:
+            if not item.is_symlink():
+                os.chmod(item, item.stat().st_mode & ~0o022)
+
+
+def _remove_step_tree(path: Path, user: tuple[int, int] | None):
+    """Removes a folder the run's steps wrote in: what this process may remove, then, as the step user, what a step
+    kept to itself (a folder of its own made 700), then the rest."""
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists() and user is not None:
+        subprocess.run([*engine.step_prefix(user), "rm", "-rf", "--", str(path)], capture_output=True, timeout=600)
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _engine(ctx: Context, root: Path, jobs_file: Path, options: dict, env: dict, python: str,
-            names: tuple = STEP_ENV, identity: dict | None = None) -> dict:
+            names: tuple = STEP_ENV, identity: dict | None = None, step_user: tuple[int, int] | None = None) -> dict:
     """The actions engine, as a library inside this job: its document, as ``actions run --json`` prints it. Nothing
     reaches it through this worker's environment: its steps start from ``names`` of that environment and ``env``, its
     ``{python}`` is ``python`` (the project's interpreter, which the steps still run under as processes of their own)
-    and the set's identities come in ``identity``. Cancelling the job kills the running steps."""
+    and the set's identities come in ``identity``. Cancelling the job kills the running steps. ``step_user`` (uid, gid)
+    runs every step as that user (in the container: see _step_user)."""
     from wb_core.module import Cancelled
     base = {key: value for key, value in os.environ.items() if key.upper() in names}
     environ = {**base, **GIT_SAFE, **env, "PYTHONPATH": str(TOOLS_SRC)}
     try:
         return engine.execute(root, options["targets"], config=jobs_file, environ=environ, python=python,
-                              identity=identity or {}, stop=ctx.cancelled,
+                              identity=identity or {}, stop=ctx.cancelled, step_user=step_user,
                               **{k: v for k, v in options.items() if k != "targets"})
     except engine.Stopped:
         raise Cancelled() from None
@@ -776,9 +831,21 @@ def _container_targets(ctx: Context, config, targets: list[str]) -> list[str]:
 def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_needed: bool, keep_going: bool,
         keep: bool, dry_run: bool, checkout=None, cold: bool = False, set: str = "", stand_ins: dict | None = None):
     entry = _project(ctx, project)
-    work = _folder(ctx, "workdir", _state() / "ci" / "trees") / f"{project}-{ctx.job}"
+    steps = _step_user()
+    step_user = steps[:2] if steps else None
+    if steps:
+        # The clean trees a run's steps build in, and their home, live in the steps' area, never in Workbench's state.
+        work, home = steps[2] / "trees" / f"{project}-{ctx.job}", steps[2] / "homes" / f"{project}-{ctx.job}"
+    else:
+        work, home = _folder(ctx, "workdir", _state() / "ci" / "trees") / f"{project}-{ctx.job}", None
     try:
         tree = _checkout(ctx, project, entry, commit, checkout, work)
+        if steps:
+            for checkout_folder in [p for p in work.iterdir() if p.is_dir() and (p / ".git").exists()]:
+                _open_to_steps(checkout_folder, steps[1])
+            home.mkdir(parents=True, exist_ok=True)
+            os.chown(home, -1, steps[1])
+            os.chmod(home, 0o2770)
         root, sha, worktree, config, pinned = (tree[k] for k in ("root", "commit", "worktree", "config", "pinned"))
         records = tree["records"]
         jobs_file = _jobs_copy(root, entry, records, work)
@@ -796,8 +863,9 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
         options = _engine_options(ctx, targets, ctx.job, records, if_needed and not stand_ins, keep_going, dry_run,
                                   cold)
         ctx.progress("jobs", msg=_options_text(options))
-        document = _engine(ctx, root, jobs_file, options, prepared["env"], prepared["python"],
-                           identity=prepared["identity"])
+        step_env = {**prepared["env"], **({"HOME": str(home)} if home else {})}
+        document = _engine(ctx, root, jobs_file, options, step_env, prepared["python"],
+                           identity=prepared["identity"], step_user=step_user)
         _failing_tails(ctx, (document.get("result") or {}).get("jobs") or {})
         # The tree the run vouches for: the engine's record of it, or, when every check had passed already and the
         # engine ran nothing, the clone's.
@@ -806,7 +874,9 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
             None if stand_ins or dry_run else engine.working_tree(root, records, {**os.environ, **GIT_SAFE}))
     finally:
         if not keep:
-            shutil.rmtree(work, ignore_errors=True)
+            _remove_step_tree(work, step_user)
+            if home is not None:
+                _remove_step_tree(home, step_user)
     result = document.get("result") or {}
     status = document.get("status")
     jobs_done = result.get("jobs") or {}

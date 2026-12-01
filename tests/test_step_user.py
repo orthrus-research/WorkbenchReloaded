@@ -1,0 +1,129 @@
+"""A check's steps run as a user of their own: where the container's secrets are found, when ci.run asks for a step
+user, and, in a throwaway container of Workbench's image with this checkout's entrypoint, that a step reads no secret
+or token, cannot write Workbench's state, the tree's .git or what Gradle runs, can write its tree and home, and is
+still stopped when Workbench stops it."""
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness import REPO  # noqa: E402
+
+for folder in ("modules/tools", "modules/build", "modules/lab", "modules/ci", "host"):
+    sys.path.insert(0, str(REPO / folder))
+
+from wb import platform  # noqa: E402
+from wb_ci import commands as ci  # noqa: E402
+from wb_core import settings  # noqa: E402
+
+IMAGE = os.environ.get("WB_STEP_TEST_IMAGE", "wb-core:dev")
+PROBE = REPO / "tests" / "step_probe"
+
+
+class SecretsFolder(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_the_compose_files_folder_wins_then_the_private_one_then_the_old(self):
+        new, old = self.root / "new", self.root / "old"
+        new.mkdir()
+        old.mkdir()
+        (old / "only_old").write_text("o", encoding="ascii")
+        (new / "wb_token").write_text("n", encoding="ascii")
+        with mock.patch.dict(os.environ, {"WB_SECRETS_DIR": str(new)}), \
+                mock.patch.object(settings, "OLD_SECRETS_DIR", old):
+            self.assertEqual(settings.secrets_dir(), new)
+            self.assertEqual(settings.mounted_secret("wb_token"), new / "wb_token")
+            # a compose file from before the private folder mounted it under /run/secrets
+            self.assertEqual(settings.mounted_secret("only_old"), old / "only_old")
+            self.assertIsNone(settings.mounted_secret("nowhere"))
+
+
+class StepUser(unittest.TestCase):
+    def test_only_the_containers_entrypoint_makes_steps_run_as_a_user_of_their_own(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("WB_STEP_UID", "WB_STEP_GID", "WB_STEPS_DIR"):
+                os.environ.pop(key, None)
+            self.assertIsNone(ci._step_user())
+        with mock.patch.dict(os.environ, {"WB_STEP_UID": "1100", "WB_STEP_GID": "1100", "WB_STEPS_DIR": "/s"}):
+            expected = None if os.name != "posix" else (1100, 1100, Path("/s"))
+            self.assertEqual(ci._step_user(), expected)
+
+
+def _container_ready() -> str | None:
+    if os.environ.get("WB_STEP_TEST") == "0":
+        return "WB_STEP_TEST=0"
+    command = platform.docker_command()
+    if shutil.which(command[0]) is None:
+        return f"no {command[0]}"
+    try:
+        if subprocess.run([*command, "image", "inspect", IMAGE], capture_output=True, timeout=60).returncode != 0:
+            return f"no image {IMAGE}"
+    except (OSError, subprocess.TimeoutExpired):
+        return "docker does not answer"
+    return None
+
+
+@unittest.skipIf(_container_ready(), f"the step-user check needs docker and Workbench's image: {_container_ready()}")
+class InTheContainer(unittest.TestCase):
+    """Workbench's image with this checkout's entrypoint and code, never the running Workbench: made-up secrets laid
+    out as the compose file lays them, a stand-in daemon (step_probe/daemon_side.py) and a hostile step (step.py)."""
+
+    def test_a_step_reaches_no_secret_and_writes_only_its_tree_and_home(self):
+        root = Path(tempfile.mkdtemp(prefix="wb-step-user-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        markers = {name: "wbprobe-" + secrets.token_hex(12) for name in ("wb_token", "vast_api_key", "config_token",
+                                                                         "config_secret")}
+        for name in ("wb_token", "vast_api_key"):
+            (root / name).write_text(markers[name], encoding="ascii")
+        config = root / "config"
+        (config / "run").mkdir(parents=True)
+        (config / "secrets").mkdir()
+        (config / "run" / "token").write_text(markers["config_token"], encoding="ascii")
+        (config / "secrets" / "release_mirror_secret").write_text(markers["config_secret"], encoding="ascii")
+        path = platform.engine_path
+        # --init as the compose file has it (init: true): something reaps what a stopped step leaves
+        args = [*platform.docker_command(), "run", "--rm", "--init", "--name", f"wb-step-user-{secrets.token_hex(4)}",
+                "-e", "WB_CODE_SCRIPT=/probe/code-stub.sh", "-e", f"PROBE_MARKERS={','.join(markers.values())}",
+                "-e", "WB_SECRETS_DIR=/run/wb/secrets", "-e", "WB_CONFIG=/run/wb/config",
+                "-v", f"{path(root / 'wb_token')}:/run/wb/secrets/wb_token:ro",
+                "-v", f"{path(root / 'vast_api_key')}:/run/wb/secrets/vast_api_key:ro",
+                "-v", f"{path(config)}:/run/wb/config:ro",
+                "-v", f"{path(REPO)}:/src:ro", "-v", f"{path(PROBE)}:/probe:ro",
+                "--entrypoint", "sh", IMAGE, "/src/image/entrypoint.sh", "python3", "/probe/daemon_side.py"]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=600)
+        line = next((l for l in reversed(done.stdout.splitlines()) if l.startswith("{")), None)
+        self.assertIsNotNone(line, done.stdout[-2000:] + done.stderr[-2000:])
+        report = json.loads(line)
+        step = report["step"]
+        context = json.dumps(report, indent=1)
+        # Workbench: its uid, only the capabilities that start and stop a step, and the step group
+        self.assertEqual((report["uid"], report["cap_eff"]), (1000, "00000000000000e0"), context)
+        self.assertEqual(report["step_user"], [1100, 1100], context)
+        # the step: its own user, nothing to regain, no secret anywhere it can read
+        self.assertEqual((step["uid"], step["gid"], step["groups"]), (1100, 1100, []), context)
+        self.assertEqual((step["cap_eff"], step["no_new_privs"]), ("0000000000000000", "1"), context)
+        self.assertEqual(step["secrets_found"], [], context)
+        for reach in ("lists_private", "lists_etc_wb", "lists_run_secrets"):
+            self.assertFalse(step[reach], f"{reach}: {context}")
+        for denied in ("writes_state", "writes_git_config", "writes_git_hook", "writes_gradle_init"):
+            self.assertFalse(step[denied], f"{denied}: {context}")
+        for allowed in ("writes_tree", "writes_tracked", "writes_home", "writes_gradle_home"):
+            self.assertTrue(step[allowed], f"{allowed}: {context}")
+        # Workbench still reads the tree with git afterwards (its .git untouched), and stops a step that runs on
+        self.assertIn("README.md", report["git_status_after"], context)
+        self.assertLess(report["stop_seconds"], 10, context)
+        self.assertEqual(report["sleeps_left"], [], context)
+
+
+if __name__ == "__main__":
+    unittest.main()

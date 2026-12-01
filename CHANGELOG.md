@@ -2,6 +2,21 @@
 
 ## 0.1.0 (unreleased)
 
+- A check's steps run as a user of their own (`WB_STEP_UID`, `WB_STEP_GID`; default 1100), not as Workbench: the
+  container's entrypoint keeps for Workbench only the capabilities to start a step as that user and to stop it
+  (setuid, setgid, kill), and the actions engine starts each step through `setpriv` with no capabilities and no way
+  to gain one. Before, a project's build ran as Workbench's own user and could read every secret, the daemon's and
+  host runner's tokens among them, and write Workbench's state.
+  - The config folder, its shared layers and every secret are mounted under one folder, `/run/wb`, which only
+    Workbench may enter (a mounted file keeps its drive's modes, so the folder above it is what keeps steps out).
+    `WB_CONFIG` is `/run/wb/config` and `WB_SECRETS_DIR` `/run/wb/secrets`; `/etc/wb` and `/run/secrets` are links
+    into it, and a secret mounted by an older compose file is still found.
+  - `ci.run`'s clean trees and each run's home live in the steps' area (`/var/lib/wb-steps`), writable by steps; the
+    tree's `.git` stays Workbench's and closed to them, since Workbench runs git in the tree afterwards. The Gradle
+    home is the step group's, but for `gradle.properties` and `init.d`, which Gradle runs and only Workbench writes.
+  - An artifact a step made is copied only from inside the run's checkouts and never through a link, so a link a
+    step leaves to a file only Workbench can read is refused.
+  - Outside the container (the Windows host, tests) steps run as before.
 - The gate (`gate/`), a Cloudflare Worker, posts Workbench's checks on pull requests as the `wb/gate` check run, so
   a ruleset can require it; it holds the organization's GitHub App key, and no build code runs beside it. A pull
   request into a watched repository's judged branch gets `wb/gate` as waiting, with the line that authorises it; a
