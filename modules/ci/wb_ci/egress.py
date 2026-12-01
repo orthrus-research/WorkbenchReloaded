@@ -49,6 +49,21 @@ def host_allowed(host: str, hosts: list[str]) -> bool:
     return False
 
 
+CONNECT_SECONDS = 10  # how long one address of a host may take to answer before the next is tried
+
+
+def connection_order(addresses: list[str]) -> list[str]:
+    """The order a host's addresses are tried in: IPv4 first, each family in the resolver's order. A container network
+    often has no IPv6 route while the name has IPv6 addresses too, and a resolver may list either family first; trying
+    only the first address made a listed host fail now and then."""
+    def is_v4(address: str) -> bool:
+        try:
+            return ipaddress.ip_address(address.split("%", 1)[0]).version == 4
+        except ValueError:
+            return False
+    return [a for a in addresses if is_v4(a)] + [a for a in addresses if not is_v4(a)]
+
+
 def all_public(addresses: list[str]) -> bool:
     """True when there is at least one address and every one is a global (public) address."""
     if not addresses:
@@ -151,13 +166,18 @@ def handler(hosts: list[str], resolver: Resolver = system_resolver, ports: tuple
         if not all_public(addresses):
             await _refuse(writer, host, port, f"resolves to an address that is not public ({', '.join(addresses)})")
             return
-        try:
-            upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(addresses[0], port), HEAD_SECONDS)
-        except (OSError, asyncio.TimeoutError) as error:
-            await _refuse(writer, host, port, f"no connection ({error})", "502 Bad Gateway")
+        connected, errors = None, []
+        for address in connection_order(addresses):  # each one already checked public
+            try:
+                connected = await asyncio.wait_for(asyncio.open_connection(address, port), CONNECT_SECONDS)
+                break
+            except (OSError, asyncio.TimeoutError) as error:
+                errors.append(f"{address}: {error or type(error).__name__}")
+        if connected is None:
+            await _refuse(writer, host, port, f"no connection ({'; '.join(errors)})", "502 Bad Gateway")
             return
-        _say({"verdict": "allowed", "host": normal_host(host), "port": port, "address": addresses[0]})
+        upstream_reader, upstream_writer = connected
+        _say({"verdict": "allowed", "host": normal_host(host), "port": port, "address": address})
         if method == "CONNECT":
             writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             await writer.drain()

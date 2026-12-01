@@ -180,6 +180,62 @@ class EgressProxy(unittest.TestCase):
         self.assertIn(b"hello from upstream", data)
 
 
+    def test_an_address_that_does_not_answer_gives_way_to_the_next_one_checked(self):
+        # The name has an address this network cannot reach (IPv6, which a container bridge often has no route for)
+        # and one it can: the tunnel goes through the one that answers, whichever the resolver listed first.
+        self.names["up.test"] = ["2001:db8::1", "127.0.0.1"]
+        upstream = socket.socket()
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        port = upstream.getsockname()[1]
+        tried = []
+
+        def echo():
+            conn, _ = upstream.accept()
+            with conn:
+                conn.sendall(b"hello from upstream")
+
+        threading.Thread(target=echo, daemon=True).start()
+        original = asyncio.open_connection
+
+        async def to_upstream(host, p, **kw):
+            tried.append(host)
+            if host == "2001:db8::1":
+                raise OSError("Network is unreachable")
+            return await original(host, port, **kw)
+
+        with mock.patch.object(egress, "all_public", return_value=True), \
+                mock.patch.object(egress.asyncio, "open_connection", to_upstream):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(b"CONNECT up.test:443 HTTP/1.1\r\n\r\n")
+                data = b""
+                while b"hello from upstream" not in data:
+                    chunk = s.recv(1024)
+                    if not chunk:
+                        break
+                    data += chunk
+        upstream.close()
+        self.assertIn(b"200 Connection established", data)
+        self.assertEqual(tried, ["127.0.0.1"], "IPv4 is tried first, so the unreachable address is never waited on")
+
+    def test_every_address_failing_is_a_bad_gateway(self):
+        self.names["up.test"] = ["2001:db8::1", "2001:db8::2"]
+
+        async def refuse(host, p, **kw):
+            raise OSError("Network is unreachable")
+
+        with mock.patch.object(egress, "all_public", return_value=True), \
+                mock.patch.object(egress.asyncio, "open_connection", refuse):
+            self.assertIn("502", self.ask(b"CONNECT up.test:443 HTTP/1.1\r\n\r\n"))
+
+
+class EgressOrder(unittest.TestCase):
+    def test_ipv4_addresses_are_tried_before_ipv6_each_in_the_resolvers_order(self):
+        self.assertEqual(egress.connection_order(["2600::1", "50.0.0.2", "2606::3", "104.0.0.4"]),
+                         ["50.0.0.2", "104.0.0.4", "2600::1", "2606::3"])
+        self.assertEqual(egress.connection_order(["fe80::1%eth0", "10.0.0.1"]), ["10.0.0.1", "fe80::1%eth0"])
+
+
 class Verdicts(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(prefix="wb-verdict-"))
