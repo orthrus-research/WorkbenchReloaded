@@ -302,9 +302,10 @@ def _gradle_home(ctx: Context) -> tuple[Path, dict]:
     home.mkdir(parents=True, exist_ok=True)
     steps = _step_user()
     if steps and ctx.machine != "host":
-        # Gradle runs as the step user and makes its caches here; what it runs from here (gradle.properties, init.d)
-        # this process writes, and they stay closed to steps (the entrypoint keeps them so across restarts).
-        os.chown(home, -1, steps[1])
+        # Gradle runs as the step user and makes its caches here, shared by every run through the common step group;
+        # what it runs from here (gradle.properties, init.d) this process writes, and they stay closed to steps (the
+        # entrypoint keeps them so across restarts).
+        os.chown(home, -1, steps.group or steps.gid)
         os.chmod(home, 0o2775)
     jdks = sorted({v for k, v in (getattr(ctx, "_jdks", {}) or {}).items() if k[:1].isdigit()})
     lines = ["# written by Workbench's ci module", f"org.gradle.java.installations.paths={','.join(jdks)}",
@@ -398,14 +399,13 @@ def _config_at(ctx: Context, entry: dict, records: Path, sha: str) -> engine.Con
     return config
 
 
-def _step_user() -> tuple[int, int, Path] | None:
-    """The user a check's steps run as, and their area: what the image's entrypoint set up (WB_STEP_UID, WB_STEP_GID,
-    WB_STEPS_DIR) when Workbench runs in its container, where it keeps the capabilities to start and stop them. None
-    elsewhere (the host, a bare checkout, tests): steps run as this process does."""
-    uid, gid, folder = (os.environ.get(k) for k in ("WB_STEP_UID", "WB_STEP_GID", "WB_STEPS_DIR"))
-    if os.name != "posix" or not (uid and gid and folder):
-        return None
-    return int(uid), int(gid), Path(folder)
+def _step_user():
+    """The user this job's checks' steps run as (wb_core.steps.StepUser: a user of the entrypoint's pool, this job's
+    alone, with a group of its own and the common step group), when Workbench runs in its container, where it keeps
+    the capabilities to start and stop them. None elsewhere (the host, a bare checkout, tests): steps run as this
+    process does."""
+    from wb_core import steps as step_users
+    return step_users.user()
 
 
 def _open_to_steps(checkout: Path, gid: int):
@@ -856,19 +856,25 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
         keep: bool, dry_run: bool, checkout=None, cold: bool = False, set: str = "", stand_ins: dict | None = None):
     entry = _project(ctx, project)
     steps = _step_user()
-    step_user = steps[:2] if steps else None
+    step_user = steps.engine_user if steps else None
     if steps:
-        # The clean trees a run's steps build in, and their home, live in the steps' area, never in Workbench's state.
-        work, home = steps[2] / "trees" / f"{project}-{ctx.job}", steps[2] / "homes" / f"{project}-{ctx.job}"
+        # The clean trees a run's steps build in, and their home, live in the steps' area, never in Workbench's state;
+        # the folders above them are passed through only, and the run's own are its group's, no other run's.
+        from wb_core import steps as step_users
+        trees, homes = step_users.passage(steps.area / "trees", steps), step_users.passage(steps.area / "homes", steps)
+        work, home = trees / f"{project}-{ctx.job}", homes / f"{project}-{ctx.job}"
     else:
         work, home = _folder(ctx, "workdir", _state() / "ci" / "trees") / f"{project}-{ctx.job}", None
     try:
         tree = _checkout(ctx, project, entry, commit, checkout, work)
         if steps:
+            # the run's folder: this process's, its steps' group may pass and read (2750), no other run may enter
+            os.chown(work, -1, steps.gid)
+            os.chmod(work, 0o2750)
             for checkout_folder in [p for p in work.iterdir() if p.is_dir() and (p / ".git").exists()]:
-                _open_to_steps(checkout_folder, steps[1])
+                _open_to_steps(checkout_folder, steps.gid)
             home.mkdir(parents=True, exist_ok=True)
-            os.chown(home, -1, steps[1])
+            os.chown(home, -1, steps.gid)
             os.chmod(home, 0o2770)
         root, sha, worktree, config, pinned = (tree[k] for k in ("root", "commit", "worktree", "config", "pinned"))
         records = tree["records"]

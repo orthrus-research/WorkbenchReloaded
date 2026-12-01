@@ -2,6 +2,14 @@
 
 ## 0.1.0 (unreleased)
 
+- Each job that runs a project's code in the container has a step user of its own: the entrypoint makes a pool (`WB_STEP_POOL`
+  users from `WB_STEP_UID`, default 32 from 1101, each with a group of its own) beside the common step group
+  (`WB_STEP_GID`, 1100), and a job takes the first free user of it, held by a lock only Workbench reaches that the
+  kernel lets go of when the job's process ends, stopping first whatever a run before left running as that user. A run's
+  trees, home and environment builds are its own group's, so another run's steps cannot enter them, alter them or
+  rename them; the steps' area and the folders above the runs' own are passed through only. Steps carry the common
+  group as their one other group, for the shared Gradle home, as before. An older image's one shared user is used as it
+  was.
 - A check's steps run as a user of their own (`WB_STEP_UID`, `WB_STEP_GID`; default 1100), not as Workbench: the
   container's entrypoint keeps for Workbench only the capabilities to start a step as that user and to stop it
   (setuid, setgid, kill), and the actions engine starts each step through `setpriv` with no capabilities and no way

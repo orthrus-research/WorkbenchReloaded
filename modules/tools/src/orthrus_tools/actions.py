@@ -113,8 +113,9 @@ class Config:
     python: str | None = None
     identity: dict[str, Any] | None = None
     stop: threading.Event | None = None
-    # (uid, gid): run each step as this user, with no capabilities and no way to gain one (see ``step_prefix``).
-    step_user: tuple[int, int] | None = None
+    # (uid, gid) or (uid, gid, group): run each step as this user, with no capabilities and no way to gain one
+    # (see ``step_prefix``).
+    step_user: tuple[int, ...] | None = None
 
     @property
     def env(self) -> Any:
@@ -819,22 +820,25 @@ def step_log_name(index: int, name: str) -> str:
     return f"{index:02d}-" + (re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "step") + ".log"
 
 
-STEP_USER_ENV = "ORTHRUS_STEP_USER"  # "uid:gid": a caller (Workbench in its container) runs this CLI's steps as that user
+STEP_USER_ENV = "ORTHRUS_STEP_USER"  # "uid:gid[:group]": a caller (Workbench in its container) runs this CLI's steps as that user
 STEP_HOME_ENV = "ORTHRUS_STEP_HOME"  # the steps' HOME (and TMPDIR under it): never this process's own
 
 
-def step_user_from_env(environ: Any = None) -> tuple[int, int] | None:
-    """The step user ``ORTHRUS_STEP_USER`` names (``uid:gid``), or None when it names none."""
+def step_user_from_env(environ: Any = None) -> tuple[int, ...] | None:
+    """The step user ``ORTHRUS_STEP_USER`` names (``uid:gid``, or ``uid:gid:group`` with the one other group its steps
+    carry), or None when it names none."""
     value = str((os.environ if environ is None else environ).get(STEP_USER_ENV, "")).strip()
     if not value:
         return None
     try:
-        uid, gid = (int(part) for part in value.split(":"))
+        parts = tuple(int(part) for part in value.split(":"))
     except ValueError:
-        raise ToolError(USAGE, f"{STEP_USER_ENV} is uid:gid, not {value!r}") from None
-    if uid <= 0 or gid <= 0:
+        raise ToolError(USAGE, f"{STEP_USER_ENV} is uid:gid or uid:gid:group, not {value!r}") from None
+    if len(parts) not in (2, 3):
+        raise ToolError(USAGE, f"{STEP_USER_ENV} is uid:gid or uid:gid:group, not {value!r}")
+    if any(part <= 0 for part in parts):
         raise ToolError(USAGE, f"a step user is never root: {STEP_USER_ENV}={value}")
-    return uid, gid
+    return parts
 
 
 def step_environment(environ: Any = None) -> dict[str, str]:
@@ -849,20 +853,23 @@ def step_environment(environ: Any = None) -> dict[str, str]:
     return env
 
 
-def step_prefix(user: tuple[int, int] | None) -> list[str]:
-    """What a step's command is started through to run as ``user`` (uid, gid): setpriv drops to that user with no
-    supplementary groups, no capabilities (inheritable and ambient cleared; nothing permitted once the uid changes)
-    and no_new_privs, so neither a setuid program nor a file capability gives one back. The caller must hold
-    CAP_SETUID and CAP_SETGID, and CAP_KILL to stop the step. None: the step runs as this process does."""
+def step_prefix(user: tuple[int, ...] | None) -> list[str]:
+    """What a step's command is started through to run as ``user`` (uid, gid), or (uid, gid, group) with the one other
+    group its steps carry (the caller's shared caches'): setpriv drops to that user with no other supplementary
+    groups, no capabilities (inheritable and ambient cleared; nothing permitted once the uid changes) and
+    no_new_privs, so neither a setuid program nor a file capability gives one back. The caller must hold CAP_SETUID
+    and CAP_SETGID, and CAP_KILL to stop the step. None: the step runs as this process does."""
     if user is None:
         return []
     setpriv = shutil.which("setpriv")
     if setpriv is None:
         raise ToolError(USAGE, "steps are to run as a user of their own, and setpriv is not on PATH")
     uid, gid = int(user[0]), int(user[1])
-    if uid <= 0 or gid <= 0:
+    group = int(user[2]) if len(user) > 2 else 0
+    if uid <= 0 or gid <= 0 or group < 0:
         raise ToolError(USAGE, f"a step user is never root: uid {uid}, gid {gid}")
-    return [setpriv, f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+    groups = f"--groups={group}" if group and group != gid else "--clear-groups"
+    return [setpriv, f"--reuid={uid}", f"--regid={gid}", groups, "--inh-caps=-all", "--ambient-caps=-all",
             "--no-new-privs", "--"]
 
 
@@ -875,7 +882,7 @@ def run_step(
     *,
     base: Any = None,
     stop: threading.Event | None = None,
-    user: tuple[int, int] | None = None,
+    user: tuple[int, ...] | None = None,
 ) -> tuple[int, float, list[Any], int | None]:
     """(exit code, seconds, timing records, peak RSS in bytes). A step may print ``timing {json}``
     lines, which the summary keeps and ``actions report`` tabulates. A command that cannot start
@@ -1700,7 +1707,7 @@ def execute(
     python: str | None = None,
     identity: dict[str, Any] | None = None,
     stop: threading.Event | None = None,
-    step_user: tuple[int, int] | None = None,
+    step_user: tuple[int, ...] | None = None,
     if_needed: bool = False,
     keep_going: bool = False,
     dry_run: bool = False,

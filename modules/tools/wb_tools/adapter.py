@@ -84,7 +84,8 @@ def run_tool(ctx: Context, argv: list, cwd=None):
         steps.shared_folder(home / "tmp", step)
         # The home is the steps' only: this process keeps its own HOME, since it runs git itself, and a git config in
         # a folder the step user writes could make git run a command as Workbench.
-        env.update({"ORTHRUS_STEP_USER": f"{step.uid}:{step.gid}", "ORTHRUS_STEP_HOME": str(home)})
+        env.update({"ORTHRUS_STEP_USER": ":".join(str(n) for n in step.engine_user),
+                    "ORTHRUS_STEP_HOME": str(home)})
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
     buffer = io.StringIO()
