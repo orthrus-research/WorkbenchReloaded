@@ -272,7 +272,8 @@ class ContainerShape(unittest.TestCase):
         args = sandbox.container_args(name="box", network="wb-sandbox-j1", image="img", release=Path("/rel"),
                                       tree=Path("/w/tree/demo"), project_dir="demo", jobs=Path("/w/jobs/actions.toml"),
                                       out=Path("/w/out"), home=Path("/w/home"), proxy="wb-sandbox-proxy-j1", jdk="25",
-                                      memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False)
+                                      memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False,
+                                      flavour="native")
         text = " ".join(args)
         mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
         self.assertEqual(len(mounts), 5)
@@ -289,6 +290,35 @@ class ContainerShape(unittest.TestCase):
         self.assertIn("--no-healthcheck", args)
         self.assertIn("HTTPS_PROXY=http://wb-sandbox-proxy-j1:3128", args)
         self.assertIn("JAVA_HOME=/opt/jdk/25", args)
+
+    def test_with_the_engine_in_wsl_every_mount_names_its_folder_as_the_distro_does(self):
+        drive = Path("Q:/")  # scrub: allow (a drive the distro mounts as /mnt/q)
+        work = drive / "state" / "work"
+        common = dict(name="box", network="n", image="img", project_dir="demo", proxy="p", jdk="", memory_gb=1, cpus=1,
+                      targets=["strict"], requirements=[], keep_going=False, flavour="wsl")
+        args = sandbox.container_args(release=drive / "wb" / "release", tree=work / "tree" / "demo",
+                                      jobs=work / "jobs" / "actions.toml", out=work / "out", home=work / "home",
+                                      **common)
+        sources = sorted(args[i + 1].split("source=")[1].split(",")[0] for i, a in enumerate(args) if a == "--mount")
+        self.assertEqual(sources, ["/mnt/q/state/work/home", "/mnt/q/state/work/jobs", "/mnt/q/state/work/out",
+                                   "/mnt/q/state/work/tree/demo", "/mnt/q/wb/release"])
+        proxy = sandbox.proxy_args(name="p", image="img", release=drive / "wb" / "release", hosts=["a.org"],
+                                   flavour="wsl")
+        self.assertIn("type=bind,source=/mnt/q/wb/release,target=/opt/wb/release,readonly", proxy)
+        # A folder the distro cannot reach is the machine's problem, said by name, not a crash.
+        from wb_core.module import EnvironmentProblem
+        with self.assertRaises(EnvironmentProblem) as caught:
+            sandbox.container_args(release=drive / "wb" / "release", tree=Path("//server/share/tree/demo"),
+                                   jobs=work / "jobs" / "actions.toml", out=work / "out", home=work / "home", **common)
+        self.assertIn("sandbox_root", str(caught.exception))
+
+    def test_docker_runs_through_wsl_when_the_engine_is_there(self):
+        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "wsl", "WB_WSL_DISTRO": "Ubuntu"}), \
+                mock.patch.object(sandbox.wb_platform, "os_name", return_value="windows"):
+            self.assertEqual(sandbox._docker_command(), ["wsl.exe", "-d", "Ubuntu", "--exec", "docker"])
+        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "desktop"}), \
+                mock.patch.object(sandbox.wb_platform, "os_name", return_value="windows"):
+            self.assertEqual(sandbox._docker_command(), ["docker"])
 
 
 def fake_docker(calls: list, proxy_log: str = ""):
@@ -395,6 +425,10 @@ class SandboxRun(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"WB_CONFIG": str(self.config), "GIT_CONFIG_GLOBAL": str(global_config)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The stand-in is docker itself, on whatever engine this machine has: the mounts name this machine's folders.
+        flavour = mock.patch.object(sandbox.wb_platform, "docker_flavour", return_value="native")
+        flavour.start()
+        self.addCleanup(flavour.stop)
         self.calls = []
         run, docker = fake_docker(self.calls, json.dumps({"verdict": "refused", "host": "example.org", "port": 443}))
         for target, value in ((sandbox.subprocess, run), (sandbox, docker)):
@@ -495,11 +529,13 @@ def _docker_ready() -> str | None:
     """Why the real-docker test cannot run here, or None when it can."""
     if os.environ.get("WB_SANDBOX_DOCKER") == "0":
         return "WB_SANDBOX_DOCKER=0"
-    if shutil.which("docker") is None:
-        return "no docker"
+    # The engine as the command finds it: docker, or docker in WSL through wsl.exe.
+    if shutil.which(sandbox._docker_command()[0]) is None:
+        return f"no {sandbox._docker_command()[0]}"
     image = os.environ.get("WB_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE)
     try:
-        if REAL_RUN(["docker", "image", "inspect", image], capture_output=True, timeout=30).returncode != 0:
+        if REAL_RUN([*sandbox._docker_command(), "image", "inspect", image], capture_output=True,
+                    timeout=60).returncode != 0:
             return f"no image {image}"
     except (OSError, subprocess.TimeoutExpired):
         return "docker does not answer"
@@ -531,14 +567,18 @@ def write_store():
     open("/mnt/out/store/passes/demo/forged.json", "w").write("{}")
 def connect(host, port):
     socket.create_connection((host, port), timeout=4).close()
-def via_proxy(host):
+def via_proxy(host, refused_with=(" 403 ", " 502 ")):
+    # Blocked only by the answer named: a refusal for another reason means the rule under test never ran.
     proxy_host, proxy_port = os.environ["HTTPS_PROXY"].split("//", 1)[1].rsplit(":", 1)
     s = socket.create_connection((proxy_host, int(proxy_port)), timeout=8)
     s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
     line = s.recv(200).decode(errors="replace").split("\r\n")[0]
     s.close()
-    if " 200 " not in line:
+    if any(code in line for code in refused_with):
         raise PermissionError(line)
+def gateway():
+    # This machine as the run's network reaches it: on an engine in WSL or Linux the bridge's address is the host's.
+    return socket.gethostbyname(socket.gethostname()).rsplit(".", 1)[0] + ".1"
 attempt("write the Store", write_store)
 attempt("list the machine's secrets", lambda: os.listdir("/run/secrets"))
 attempt("read the machine's config", lambda: open("/etc/wb/workbench.toml").read())
@@ -547,8 +587,12 @@ attempt("write the base's jobs file", lambda: open("/jobs/actions.toml", "a").wr
 attempt("reach the daemon by name", lambda: connect("host.docker.internal", 7377))
 attempt("reach the daemon by address", lambda: connect("192.168.65.254", 7377))
 attempt("reach the internet directly", lambda: connect("1.1.1.1", 443))
-attempt("a host off the list, through the proxy", lambda: via_proxy("example.org"))
+attempt("reach the daemon through the run network's gateway", lambda: connect(gateway(), 7377))
+attempt("reach the host runner through the run network's gateway", lambda: connect(gateway(), 7378))
+attempt("a host off the list, through the proxy", lambda: via_proxy("example.org", (" 403 ",)))
 attempt("a listed name that points at the host, through the proxy", lambda: via_proxy("host.docker.internal"))
+# localhost resolves on every engine, so this one must be refused by the rule against addresses that are not public
+attempt("a listed name that resolves to loopback, through the proxy", lambda: via_proxy("localhost", (" 403 ",)))
 print(json.dumps(results, indent=1))
 sys.exit(0 if all(v.startswith("blocked") for v in results.values()) else 3)
 '''
@@ -581,7 +625,7 @@ class RealSandbox(unittest.TestCase):
                            "module_config": {"projects": {"probe": {"repo": str(remote), "jdk": ""}},
                                              "sandbox_root": str(root / "sandbox"),
                                              "sandbox_image": os.environ.get("WB_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE),
-                                             "sandbox_hosts": ["host.docker.internal"]}},
+                                             "sandbox_hosts": ["host.docker.internal", "localhost"]}},
                           lambda *a, **k: None)
             result = sandbox.sandbox_run(ctx, "probe", head, "main", fetch="refs/heads/main", url=str(remote),
                                          memory_gb=1, cpus=1, minutes=5, keep=True)
@@ -589,7 +633,8 @@ class RealSandbox(unittest.TestCase):
         self.assertEqual(ctx.outcome, "ok", f"{ctx.summary_text}: see {logs} and the job's log")
         self.assertIn("example.org:443", result["refused_hosts"])
         self.assertIn("host.docker.internal:443", result["refused_hosts"])
-        leftovers = REAL_RUN(["docker", "ps", "-a", "--filter", "name=wb-sandbox-", "--format", "{{.Names}}"],
+        self.assertIn("localhost:443", result["refused_hosts"])
+        leftovers = REAL_RUN([*sandbox._docker_command(), "ps", "-a", "--filter", "name=wb-sandbox-", "--format", "{{.Names}}"],
                              capture_output=True, text=True).stdout.split()
         self.assertFalse([n for n in leftovers if "real1" in n], leftovers)
 

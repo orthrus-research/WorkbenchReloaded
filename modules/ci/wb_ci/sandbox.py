@@ -22,6 +22,9 @@ command keeps every trusted step for itself and gives the commit's code only a c
   records, so a landing and the push gate never count it.
 - Host checks never run here. Checks that build with ``{gradle}`` need the Set's Gradle and the Store, which the
   sandbox is not given yet; they are refused, not run without them.
+- docker is this machine's engine as wb.platform finds it: Docker Desktop's or a native CLI, or on Windows an engine
+  in a WSL distro, reached through wsl.exe with every mounted folder named as the distro names it (/mnt/<drive>/...).
+  The sandbox's own folders must then be on a drive.
 
 The commit's code can still make its own checks pass by changing the build: the verdict says what the base's checks
 reported on that tree, and a review reads the change."""
@@ -36,6 +39,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from wb import platform as wb_platform
 from wb_core.module import Context, EnvironmentProblem, ParamError
 
 from . import commands as ci
@@ -55,12 +59,23 @@ DEFAULT_IMAGE = "wb-core:dev"
 # ---------------------------------------------------------------------------------------------
 # what the run is: pure, so the tests can read it
 
+def mount_source(path: Path, flavour: str | None = None) -> str:
+    """A host folder as the engine's docker CLI names it in a mount: unchanged, except with an engine in WSL, where a
+    drive path becomes /mnt/<drive>/... A folder the engine cannot reach is the machine's problem, said by name."""
+    try:
+        return wb_platform.engine_path(path, flavour)
+    except ValueError:
+        raise EnvironmentProblem(f"{path} is not on a drive, and the engine in WSL reaches only drive paths; set "
+                                 "[modules.ci] sandbox_root to a folder on a drive") from None
+
+
 def container_args(*, name: str, network: str, image: str, release: Path, tree: Path, project_dir: str, jobs: Path,
                    out: Path, home: Path, proxy: str, jdk: str, memory_gb: int, cpus: int, targets: list[str],
-                   requirements: list[str], keep_going: bool) -> list[str]:
+                   requirements: list[str], keep_going: bool, flavour: str | None = None) -> list[str]:
     """``docker run`` arguments for the run's container: the five mounts and nothing more, as nobody, with every
     capability dropped, no new privileges, a read-only root and limits, on the run's internal network, reaching out
-    only through ``proxy``. The image's healthcheck asks for the daemon, which is not here: it is switched off."""
+    only through ``proxy``. The image's healthcheck asks for the daemon, which is not here: it is switched off.
+    ``flavour`` is the machine's docker flavour (None: this machine's), which decides how the mounts name host folders."""
     proxy_url = f"http://{proxy}:{PROXY_PORT}"
     java_options = (f"-Dhttp.proxyHost={proxy} -Dhttp.proxyPort={PROXY_PORT} -Dhttps.proxyHost={proxy} "
                     f"-Dhttps.proxyPort={PROXY_PORT} -Dhttp.nonProxyHosts=localhost|127.0.0.1")
@@ -75,11 +90,11 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree: 
             "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,exec,size=2g",
             "--pids-limit", "4096", "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
             "--cpus", str(cpus), "--workdir", f"/work/{project_dir}",
-            "--mount", f"type=bind,source={tree},target=/work/{project_dir}",
-            "--mount", f"type=bind,source={jobs.parent},target=/jobs,readonly",
-            "--mount", f"type=bind,source={out},target=/out",
-            "--mount", f"type=bind,source={home},target=/sandbox/home",
-            "--mount", f"type=bind,source={release},target=/opt/wb/release,readonly"]
+            "--mount", f"type=bind,source={mount_source(tree, flavour)},target=/work/{project_dir}",
+            "--mount", f"type=bind,source={mount_source(jobs.parent, flavour)},target=/jobs,readonly",
+            "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
+            "--mount", f"type=bind,source={mount_source(home, flavour)},target=/sandbox/home",
+            "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly"]
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
     args += ["--entrypoint", "python3", image, INNER, "--root", f"/work/{project_dir}", "--config",
@@ -93,12 +108,12 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree: 
     return args
 
 
-def proxy_args(*, name: str, image: str, release: Path, hosts: list[str]) -> list[str]:
+def proxy_args(*, name: str, image: str, release: Path, hosts: list[str], flavour: str | None = None) -> list[str]:
     """``docker run`` arguments for the run's egress proxy: on the default bridge (the internal network is connected
     after), as nobody, with nothing mounted but the release."""
     return ["run", "--detach", "--name", name, "--network", "bridge", "--no-healthcheck", "--user", NOBODY, "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "256", "--memory", "256m",
-            "--mount", f"type=bind,source={release},target=/opt/wb/release,readonly",
+            "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly",
             "--entrypoint", "python3", image, EGRESS, "--port", str(PROXY_PORT), "--hosts", ",".join(hosts)]
 
 
@@ -204,11 +219,24 @@ def uses_gradle(config, targets: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------------------------
 # the run
 
-def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
+def _docker_command() -> list[str]:
+    """The docker CLI of this machine's engine: docker itself, or docker in the WSL distro through wsl.exe."""
+    return wb_platform.docker_command()
+
+
+def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedProcess:
+    command = _docker_command()
     try:
-        done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([*command, *args], capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError:
-        raise EnvironmentProblem("docker is not on this machine's PATH; the sandbox needs it") from None
+        # The command is checked here, not as the module's requirement: that one is read in the daemon's container,
+        # which never has this machine's docker.
+        raise EnvironmentProblem(f"{command[0]} is not on this machine's PATH, and the sandbox runs docker through it "
+                                 f"({' '.join(command)}); install the engine, or set WB_DOCKER_FLAVOUR") from None
+
+
+def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
+    done = _run_docker(args, timeout)
     if check and done.returncode != 0:
         raise EnvironmentProblem(f"docker {args[0]} failed: {(done.stderr or done.stdout).strip()[-400:]}")
     return done
@@ -404,7 +432,7 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
                               memory_gb=int(memory_gb), cpus=int(cpus), targets=targets, requirements=requirements,
                               keep_going=bool(keep_going))
         try:
-            done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=int(minutes) * 60)
+            done = _run_docker(args, int(minutes) * 60)
             exit_code = done.returncode
             ctx.log.info(f"sandbox container exited {exit_code}")
             for line in (done.stdout or "").splitlines()[-200:]:
