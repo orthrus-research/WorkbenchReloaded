@@ -366,6 +366,15 @@ class ContainerShape(unittest.TestCase):
                                    "(chown 65534:65534 /out 2>/dev/null || true)")
         self.assertEqual(sandbox.volume_names("j1"), ("wb-sandbox-tree-j1", "wb-sandbox-home-j1"))
 
+    def test_the_runs_docker_names_are_dns_labels_whatever_the_jobs_id(self):
+        import re
+        label = sandbox.dns_label("j_01M8SRK04E1JN6FFFTHZX9")
+        self.assertEqual(label, "j-01m8srk04e1jn6fffthzx9")
+        host = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+        for job in ("j_01M8SRK04E1JN6FFFTHZX9", "UPPER", "a..b__c", "x" * 90, "___"):
+            self.assertRegex(f"wb-sandbox-proxy-{sandbox.dns_label(job)}", host, job)
+
+
     def test_the_runs_network_is_internal_and_gives_this_machine_no_address(self):
         self.assertEqual(sandbox.network_args("wb-sandbox-j1"),
                          ["network", "create", "--internal", "--opt",
