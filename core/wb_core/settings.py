@@ -288,8 +288,13 @@ def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
     if not runner["lab_home"]:
         runner["lab_home"] = str(found.lab_home() or WORKSTATION_LAB_HOME)
     if not runner["token_file"]:
+        # Where `wb up` makes the host token: the run folder of this config folder. Spelled as before when that is
+        # the same file (the config folder is ~/.config/wb); a config folder elsewhere (WB_CONFIG) had its runner
+        # read ~/.config/wb's token while the core mounted its own, and every host routine was refused with 401.
         folder = Path(config.folder) if config.folder else wbconfig.default_folder()
-        runner["token_file"] = str(found.run_folder(folder) / "host.token") if found.server else WORKSTATION_HOST_TOKEN
+        token = found.run_folder(folder) / "host.token"
+        same = not found.server and Path(os.path.expanduser(WORKSTATION_HOST_TOKEN)) == token
+        runner["token_file"] = WORKSTATION_HOST_TOKEN if same else str(token)
     gpu = found.gpu_folder()
     if gpu is not None:
         runner["lease_file"] = runner.get("lease_file") or str(gpu / "gpu.lock")

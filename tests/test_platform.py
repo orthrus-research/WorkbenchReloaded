@@ -543,8 +543,14 @@ class Deployments(unittest.TestCase):
 
     def test_settings_keep_a_workstations_defaults_and_fill_a_servers(self):
         from wb_core.settings import SettingsError, resolve
-        (self.folder / "workbench.toml").write_text("", encoding="utf-8")
-        runner = resolve(wbconfig.load(self.folder)).runner
+        from unittest import mock
+        home = Path(tempfile.mkdtemp())
+        own = home / ".config" / "wb"
+        own.mkdir(parents=True)
+        (own / "workbench.toml").write_text("", encoding="utf-8")
+        with mock.patch("pathlib.Path.home", return_value=home), mock.patch.dict(os.environ, {"HOME": str(home),
+                                                                                             "USERPROFILE": str(home)}):
+            runner = resolve(wbconfig.load(own)).runner
         self.assertEqual((runner["lab_home"], runner["token_file"]), ("../Lab", "~/.config/wb/run/host.token"))
         self.assertIsNone(runner.get("lease_file"))
         (self.folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n",
@@ -553,6 +559,11 @@ class Deployments(unittest.TestCase):
         self.assertEqual(Path(runner["lab_home"]).as_posix(), "/var/lib/wb-host/lab2/lab")
         self.assertEqual(Path(runner["lease_file"]).as_posix(), "/var/lib/wb-gpu/gpu.lock")
         self.assertEqual(Path(runner["token_file"]).as_posix(), "/var/lib/wb-lab2/run/host.token")
+        # A config folder elsewhere (WB_CONFIG): the runner reads the token `wb up` made beside the compose file it
+        # mounts, not ~/.config/wb's (every host routine was refused with 401).
+        (self.folder / "workbench.toml").write_text("", encoding="utf-8")
+        runner = resolve(wbconfig.load(self.folder)).runner
+        self.assertEqual(Path(runner["token_file"]), self.folder / "run" / "host.token")
         (self.folder / "workbench.toml").write_text("[core.deployment]\ninstance = 'Not_Valid'\n", encoding="utf-8")
         with self.assertRaises(SettingsError) as refused:
             resolve(wbconfig.load(self.folder))
