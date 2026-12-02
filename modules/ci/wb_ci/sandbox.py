@@ -488,11 +488,19 @@ def _isolated_env(empty_config: Path) -> dict:
 
 
 def _git(ctx: Context, args: list[str], check: bool = True, env: dict | None = None) -> str:
-    done = subprocess.run(["git", *args], capture_output=True, text=True,
-                          env={**os.environ, **ci.GIT_SAFE, **(env or {})})
+    """git, for the sandbox's mirror and clone. One that died without a word with a Windows NTSTATUS never started
+    (a session out of resources does this now and then), so it is tried once more; a failure names its exit code."""
+    def once():
+        return subprocess.run(["git", *args], capture_output=True, text=True,
+                              env={**os.environ, **ci.GIT_SAFE, **(env or {})})
+    done = once()
+    if done.returncode != 0 and ci.silent_start_failure(done.returncode, (done.stdout or "") + (done.stderr or "")):
+        time.sleep(1)
+        done = once()
     if check and done.returncode != 0:
-        raise EnvironmentProblem(f"git {args[0] if args[0] != '--git-dir' else args[2]} failed: "
-                                 f"{(done.stderr or done.stdout).strip()[-400:]}")
+        said = (done.stderr or done.stdout or "").strip()[-400:]
+        raise EnvironmentProblem(f"git {args[0] if args[0] != '--git-dir' else args[2]} failed "
+                                 f"({ci.exit_text(done.returncode)})" + (f": {said}" if said else ", with no output"))
     return done.stdout.strip()
 
 
