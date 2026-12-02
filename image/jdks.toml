@@ -1,0 +1,32 @@
+# The JDKs the image and the rentals carry, and the vendor each comes from. This is policy, edited by hand;
+# image/jdks.lock is its pin, one build per key and platform with its exact version, URL and SHA-256.
+#
+#   python image/pins.py refresh               resolve what the lock lacks: a new key or platform (an existing build is
+#                                              kept, and a new platform of a key gets the same Temurin release)
+#   python image/pins.py refresh --update 26   resolve key 26 again on every platform: the vendor's latest release
+#   python image/pins.py check                 offline: exit 1 if the lock and this file disagree
+#
+# Temurin first. `fallback = "corretto"` lets refresh take Amazon Corretto's build where Temurin has none for a
+# platform; it is never taken silently, and a project that pins Gradle's toolchain vendor (OrthLib asks for
+# JvmVendorSpec.ADOPTIUM) is only served by Temurin, so leave Temurin for the keys such projects build with.
+
+# The platforms every key is resolved for, unless a key names its own.
+platforms = ["linux-x64", "linux-aarch64"]
+
+[jdk.8]
+vendor = "temurin"
+
+[jdk.17]
+vendor = "temurin"
+
+[jdk.25]
+vendor = "temurin"
+
+[jdk.26]
+vendor = "temurin"
+
+[jdk.27]
+vendor = "temurin"
+
+[jdk."28-ea"]
+vendor = "temurin"
