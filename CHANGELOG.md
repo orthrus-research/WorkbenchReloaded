@@ -2,6 +2,9 @@
 
 ## 0.1.0 (unreleased)
 
+- `wb deploy --commit` runs its host suite against the clone's own code: `bin/wb` puts the checkout's `sdk`, `core`
+  and `host` on `PYTHONPATH`, and the clone's suite inherited them, so with the checkout on another branch its
+  client-daemon tests refused the version they found and the deploy was refused.
 - The sandbox's own git (its mirror and clone) tries a command that died without a word with a Windows NTSTATUS
   once more, as `ci.run`'s git and the sandbox's docker do, and a failure names its exit code.
 - `drive.send` takes back a request nobody answered even when the client is reading it at that moment: Windows
