@@ -83,6 +83,21 @@ class Compose(unittest.TestCase):
         self.assertEqual(document["secrets"]["wb_token"]["file"], f"/engine{(self.run / 'token').as_posix()}")
         self.assertEqual(service["labels"]["cc.orthrus.wb.profile"], "windows/wsl")
 
+    def test_wb_up_makes_the_host_token_so_the_core_has_it_whichever_starts_first(self):
+        """The compose file mounts the host runner's token only if it exists; wb host serve made it, so a core started
+        before its runner had none and every host routine was refused with 401."""
+        from unittest import mock
+        (self.run / "token").unlink()
+        environment = {"WB_RELEASES": str(Path(tempfile.mkdtemp()) / "releases")}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(platform, "profile", return_value=platform.Profile("linux", "native")):
+            path, _ = compose.write(wbconfig.load(self.folder))
+            made = (self.run / "host.token").read_text(encoding="ascii")
+            document = __import__("json").loads(path.read_text(encoding="utf-8"))
+            self.assertIn("wb_host_token", document["secrets"])
+            compose.write(wbconfig.load(self.folder))  # a second wb up keeps the runner's token: the runner holds it
+        self.assertEqual((self.run / "host.token").read_text(encoding="ascii"), made)
+
     def test_wsl_engine_without_mirrored_networking_is_refused(self):
         from unittest import mock
         with mock.patch.object(platform, "wsl_networking", return_value="nat"):
