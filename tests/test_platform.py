@@ -499,6 +499,20 @@ class Deployments(unittest.TestCase):
                 self.d.Engine(**bad)
         self.assertEqual(self.d.Engine("wsl").host_address(), "127.0.0.1")  # mirrored networking: one loopback
 
+    def test_the_cli_follows_the_config_and_finds_podman_without_docker(self):
+        from unittest import mock
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nengine = 'podman-rootless'\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.d.engine_cli(wbconfig.load(self.folder)), ["podman"])
+            with mock.patch.object(wbconfig, "load", side_effect=ValueError("broken")), \
+                    mock.patch.object(platform, "docker_command", return_value=["docker"]), \
+                    mock.patch.object(platform, "os_name", return_value="windows"):
+                self.assertEqual(self.d.engine_cli(), ["docker"])  # a config that does not load: the default
+            with mock.patch.object(wbconfig, "load", return_value=wbconfig.load(self.folder.parent / "none")), \
+                    mock.patch.object(platform, "os_name", return_value="linux"), \
+                    mock.patch.object(self.d.shutil, "which", side_effect={"podman": "/usr/bin/podman"}.get):
+                self.assertEqual(self.d.engine_cli(), ["podman"])  # auto, on Linux with Podman and no Docker
+
     def test_detection_follows_the_platform_and_asks_docker_then_podman(self):
         from unittest import mock
         found = {"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"}
@@ -582,14 +596,17 @@ class Deployments(unittest.TestCase):
             self.assertEqual(wbconfig.default_folder(), home / ".config" / "wb")  # their own wins
 
     def test_the_host_runner_hands_routines_the_deployment_and_takes_rootless_dockers_host(self):
-        from types import SimpleNamespace
         from unittest import mock
+        from wb_core.settings import resolve
         from wb_host.runner import Runner
-        runner = Runner.__new__(Runner)
-        runner.settings = SimpleNamespace(core={"deployment": {"kind": "server", "instance": "lab2", "engine": "podman"}})
+        runner = Runner.__new__(Runner)  # the settings it holds are resolve()'s, as `wb host serve` gives them
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n"
+                                                   "engine = 'podman'\n", encoding="utf-8")
+        runner.settings = resolve(wbconfig.load(self.folder))
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(runner.deployment_env(), {"WB_INSTANCE": "lab2", "WB_ENGINE": "podman"})
-            runner.settings.core["deployment"] = {"kind": "workstation", "instance": "wb", "engine": "auto"}
+            (self.folder / "workbench.toml").write_text("", encoding="utf-8")
+            runner.settings = resolve(wbconfig.load(self.folder))
             self.assertEqual(runner.deployment_env(), {})  # the default deployment: nothing added
         import inspect
         from wb_host import runner as runner_module

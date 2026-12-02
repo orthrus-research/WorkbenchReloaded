@@ -101,8 +101,10 @@ def uninstall(args) -> int:
 def status(args) -> int:
     from wb import config as wbconfig
     config = wbconfig.load()
-    port = (config.table("runner") or {}).get("port", 7378)
-    token_path = Path(os.path.expanduser((config.table("runner") or {}).get("token_file", "~/.config/wb/run/host.token")))
+    from wb_core.settings import resolve
+    runner = resolve(config).runner  # the token serve reads: its default follows the config folder and deployment
+    port = runner["port"]
+    token_path = Path(os.path.expanduser(runner["token_file"]))
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/health")
     if token_path.exists():
         request.add_header("Authorization", "Bearer " + token_path.read_text(encoding="ascii").strip())

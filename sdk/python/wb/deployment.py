@@ -228,9 +228,21 @@ def describe(config) -> Deployment:
 
 
 def engine_cli(config=None) -> list[str]:
-    """The engine's CLI without asking the engine anything: the one [core.deployment] engine or WB_ENGINE names, else
-    wb.platform's docker command. For what only runs the CLI (the sandbox, an image build)."""
-    named_engine = os.environ.get("WB_ENGINE") or str(_table(config).get("engine") or "auto")
+    """The engine's CLI without asking the engine anything: the one WB_ENGINE or [core.deployment] engine names (the
+    config read here when none is given), else wb.platform's docker command, or podman on a Linux machine that has
+    it and no docker. For what only runs the CLI (the sandbox, an image build and inspect, a backup); rootless or
+    not, the CLI is the same."""
+    named_engine = os.environ.get("WB_ENGINE")
+    if not named_engine:
+        if config is None:
+            from . import config as wbconfig
+            try:
+                config = wbconfig.load()
+            except Exception:  # noqa: BLE001 - a config that does not load names no engine; the default stands
+                config = None
+        named_engine = str(_table(config).get("engine") or "auto")
     if named_engine != "auto":
         return engine_named(named_engine).command()
+    if platform.os_name() == "linux" and not shutil.which("docker") and shutil.which("podman"):
+        return ["podman"]
     return platform.docker_command()
