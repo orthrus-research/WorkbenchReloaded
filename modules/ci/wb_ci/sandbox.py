@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -150,7 +151,7 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree_v
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
     args += ["--entrypoint", "python3", image, INNER, "--root", f"/work/{project_dir}", "--config",
-             f"/jobs/{jobs.name}", "--out", "/out"]
+             f"/jobs/{jobs.name}", "--out", "/out", "--memory", str(memory_gb)]
     for target in targets:
         args += ["--target", target]
     for name_ in requirements:
@@ -636,6 +637,12 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         unknown = [t for t in targets if t not in config.jobs]
         if unknown:
             raise ParamError(f"base {base_sha[:12]} has no check {', '.join(unknown)} (has: {', '.join(config.jobs)})")
+        # The container's memory: what was asked, or more when a check the base declares needs more (its `memory`,
+        # in GB, as ci.run schedules it, and 2 more for the engine and its interpreter); a check killed for memory would
+        # read as the commit's failure. The engine inside is given the same as its budget (container_args), so checks
+        # whose memory adds up to more run one after another, never side by side past the limit.
+        declared = max((float((config.jobs[t] or {}).get("memory") or 0) for t in targets), default=0.0)
+        memory_gb = max(int(memory_gb), math.ceil(declared) + 2 if declared else 0)
         host = [t for t in targets if ci.engine.on_host(config.jobs[t])]
         if host:
             raise ParamError(f"{', '.join(host)} run(s) on the host, which a sandboxed run never does")
