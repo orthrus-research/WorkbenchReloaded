@@ -290,5 +290,126 @@ class ImageTools(unittest.TestCase):
         self.assertIn("cobol, which image/pins.toml does not pin", str(raised.exception))
 
 
+def _image_pins():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wb_image_pins_test", REPO / "image" / "pins.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class JdkLock(unittest.TestCase):
+    """The JDK policy (image/jdks.toml) and its lock (image/jdks.lock): refresh resolves only what the lock lacks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pins = _image_pins()
+        cls.v = cls.pins.jdk_vendors
+
+    def build(self, key, platform, vendor="temurin", version="1", release="r1", sha="a"):
+        return self.v.Build(key, vendor, platform, version, f"https://e/{key}-{platform}-{version}", sha * 64,
+                            release if vendor == "temurin" else "")
+
+    def fake(self, broken=()):
+        asked = []
+
+        def resolve(key, vendor, platform, release=""):
+            asked.append((key, vendor, platform, release))
+            if (key, vendor, platform) in broken:
+                raise self.v.ResolveError(f"{vendor} has no {key} for {platform}")
+            return self.build(key, platform, vendor, version=release or "latest", release=release or "rN")
+        return resolve, asked
+
+    def test_refresh_fills_what_is_missing_with_the_same_release_and_keeps_the_rest(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64", "linux-aarch64"]},
+                  "17": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64"]}}
+        held = [self.build("26", "linux-x64", release="jdk-26.0.2.1+1"), self.build("8", "linux-x64")]
+        resolve, asked = self.fake()
+        fresh = self.pins.refresh(policy, held, resolve=resolve, verify=lambda b: None, say=lambda _: None)
+        got = {(b.key, b.platform): b for b in fresh}
+        self.assertEqual(sorted(got), [("17", "linux-x64"), ("26", "linux-aarch64"), ("26", "linux-x64")])  # 8 dropped
+        self.assertIs(got[("26", "linux-x64")], held[0])  # kept as it was
+        self.assertIn(("26", "temurin", "linux-aarch64", "jdk-26.0.2.1+1"), asked)  # the sibling's release
+        self.assertIn(("17", "temurin", "linux-x64", ""), asked)  # a new key: the latest
+        self.assertEqual(len(asked), 2)
+
+    def test_update_resolves_a_key_again_and_a_failure_writes_nothing(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64"]}}
+        held = [self.build("26", "linux-x64", release="old")]
+        resolve, asked = self.fake()
+        fresh = self.pins.refresh(policy, held, update={"26"}, resolve=resolve, verify=lambda b: None,
+                                  say=lambda _: None)
+        self.assertEqual((asked, fresh[0].version), ([("26", "temurin", "linux-x64", "")], "latest"))
+        resolve, _ = self.fake(broken={("26", "temurin", "linux-x64")})
+        with self.assertRaises(self.v.ResolveError):
+            self.pins.refresh(policy, [], resolve=resolve, verify=lambda b: None, say=lambda _: None)
+
+    def test_the_fallback_is_taken_only_where_declared_said_and_verified(self):
+        policy = {"8": {"vendor": "temurin", "fallback": "corretto", "platforms": ["linux-x64", "mac-aarch64"]}}
+        resolve, asked = self.fake(broken={("8", "temurin", "mac-aarch64")})
+        verified, said = [], []
+        fresh = self.pins.refresh(policy, [], resolve=resolve, verify=verified.append, say=said.append)
+        vendors = {b.platform: b.vendor for b in fresh}
+        self.assertEqual(vendors, {"linux-x64": "temurin", "mac-aarch64": "corretto"})
+        self.assertEqual([b.vendor for b in verified], ["corretto"])  # Corretto's two answers are checked
+        self.assertTrue(any("taking corretto's" in line for line in said), said)
+        self.assertEqual(self.pins.lock_problems(policy, fresh), [])
+
+    def test_check_names_a_missing_an_extra_and_a_wrong_vendors_build(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64", "linux-aarch64"]}}
+        held = [self.build("26", "linux-x64", vendor="corretto"), self.build("17", "linux-x64")]
+        problems = self.pins.lock_problems(policy, held)
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(any("26 linux-aarch64: not in the lock" in p for p in problems))
+        self.assertTrue(any("17 linux-x64: in the lock, not in jdks.toml" in p for p in problems))
+        self.assertTrue(any("locked from corretto" in p for p in problems))
+
+    def test_the_lookup_gives_a_key_to_temurin_before_corretto(self):
+        """Two installs of one major: key 26 is Temurin's, which a project pinning JvmVendorSpec.ADOPTIUM needs;
+        Corretto's is still reachable by its folder's name."""
+        from types import SimpleNamespace
+        from wb_core.requirements import find_jdks
+        root = Path(tempfile.mkdtemp())
+        java = "java.exe" if os.name == "nt" else "java"
+        for name in ("corretto-26.0.2.11.1", "temurin-26.0.2.1+1", "corretto-8.472.08.1"):
+            (root / name / "bin").mkdir(parents=True)
+            (root / name / "bin" / java).write_text("")
+        found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
+        self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
+        self.assertEqual(found["8"], str(root / "corretto-8.472.08.1"))  # the only 8: Corretto's
+        self.assertEqual(found["corretto-26.0.2.11.1"], str(root / "corretto-26.0.2.11.1"))
+
+    def test_an_installed_build_is_found_by_its_key(self):
+        """The folder an install makes reads back as the build's key, Java 8's 1.8.0 versions too."""
+        from types import SimpleNamespace
+        from wb_core.requirements import find_jdks
+        root = Path(tempfile.mkdtemp())
+        java = "java.exe" if os.name == "nt" else "java"
+        builds = [self.build("8", "linux-x64", version="1.8.0_514-b01"), self.build("26", "linux-x64",
+                                                                                  version="26.0.2.1+1"),
+                  self.build("28-ea", "linux-x64", version="28-beta+25-ea"),
+                  self.build("8", "linux-x64", vendor="corretto", version="8.472.08.1")]
+        self.assertEqual([b.folder for b in builds], ["temurin-8-1.8.0_514-b01", "temurin-26.0.2.1+1",
+                                                      "temurin-28-beta+25-ea", "corretto-8.472.08.1"])
+        for build in builds:
+            (root / build.folder / "bin").mkdir(parents=True)
+            (root / build.folder / "bin" / java).write_text("")
+        found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
+        self.assertEqual(found["8"], str(root / "temurin-8-1.8.0_514-b01"))  # Temurin's, before Corretto's
+        self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
+        self.assertEqual(found["28-ea"], str(root / "temurin-28-beta+25-ea"))
+
+    def test_the_repositorys_lock_matches_its_policy_and_rentals_take_the_x64_build(self):
+        pins = self.pins.load()
+        builds = [b for platforms in pins["jdk"].values() for b in platforms.values()]
+        self.assertEqual(self.pins.lock_problems(self.pins.load_policy(), builds), [])
+        script = self.pins.bootstrap(pins, ["26"], gpu=False)
+        self.assertIn(pins["jdk"]["26"]["linux-x64"].url, script)
+        self.assertNotIn(pins["jdk"]["26"]["linux-aarch64"].url, script)
+        pins["jdk"]["26"].pop("linux-x64")
+        with self.assertRaises(KeyError):
+            self.pins.bootstrap(pins, ["26"], gpu=False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,15 +1,17 @@
 # syntax=docker/dockerfile:1.7
 # Workbench Reloaded: wb-core (spec 13). Built from a checkout or release root: `wb build`, wb deploy when the image's
 # inputs changed (wb.compose.image_inputs), or docker build -f image/Dockerfile -t wb-core:dev .
-# Every input is pinned: the base by digest, apt by a snapshot.ubuntu.com instant, each JDK by SHA-256
-# (image/pins.toml, compiled into image/jdks.lock, image/apt-image.txt and image/tools.lock by
-# `python image/pins.py lock`).
+# Every input is pinned: the base by digest, apt by a snapshot.ubuntu.com instant (image/pins.toml, compiled into
+# image/apt-image.txt and image/tools.lock by `python image/pins.py lock`), each JDK by SHA-256 per platform
+# (image/jdks.lock, resolved from image/jdks.toml by `python image/pins.py refresh`).
 
 ARG BASE=ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 ARG APT_SNAPSHOT=20261120T000000Z
 
 FROM ${BASE} AS jdks
 ARG APT_SNAPSHOT
+# BuildKit sets TARGETARCH (amd64, arm64); without it, the build machine's own architecture.
+ARG TARGETARCH
 # snapshot.ubuntu.com is HTTPS only, so the trust store comes first, from the live archive; every package
 # after it is read from the pinned snapshot.
 RUN apt-get update -qq \
@@ -20,15 +22,20 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 COPY image/jdks.lock /tmp/jdks.lock
 RUN set -eu; mkdir -p /opt/jdk; \
-    grep -v '^#' /tmp/jdks.lock | while read -r key sha url; do \
-      [ -n "$key" ] || continue; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+      amd64) platform=linux-x64 ;; arm64) platform=linux-aarch64 ;; \
+      *) echo "no JDK platform for architecture ${TARGETARCH:-$(dpkg --print-architecture)}" >&2; exit 1 ;; \
+    esac; \
+    grep -q "^[^#][^ ]* $platform " /tmp/jdks.lock || { echo "image/jdks.lock has no $platform build" >&2; exit 1; }; \
+    grep -v '^#' /tmp/jdks.lock | while read -r key lock_platform vendor version sha url release; do \
+      [ -n "$key" ] && [ "$lock_platform" = "$platform" ] || continue; \
       wget -q -O "/tmp/jdk-$key.tar.gz" "$url"; \
       echo "$sha  /tmp/jdk-$key.tar.gz" | sha256sum -c - >/dev/null; \
       mkdir -p "/opt/jdk/$key"; \
       tar -xzf "/tmp/jdk-$key.tar.gz" -C "/opt/jdk/$key" --strip-components=1; \
       rm "/tmp/jdk-$key.tar.gz"; \
       rm -rf "/opt/jdk/$key/lib/src.zip" "/opt/jdk/$key/src.zip" "/opt/jdk/$key/demo" "/opt/jdk/$key/sample"; \
-      echo "jdk $key: $("/opt/jdk/$key/bin/java" -version 2>&1 | head -1)"; \
+      echo "jdk $key ($vendor $version, $platform): $("/opt/jdk/$key/bin/java" -version 2>&1 | head -1)"; \
     done
 
 # Optional tools (image/pins.toml [tool.*], compiled into image/tools.lock): only those TOOLS names, each checked by

@@ -342,7 +342,8 @@ approval. A settled envelope's `code` is the same number.
 
 ```powershell
 python tests/run_all.py            # every suite; --quick skips the SDK and host suites
-python image/pins.py check         # image locks match image/pins.toml
+python image/pins.py check         # image locks match image/pins.toml and image/jdks.toml
+python image/pins.py refresh       # resolve the JDKs image/jdks.lock lacks (--update KEY: again)
 python schema/generate.py --check  # SDK envelope types match the schema
 wb build                           # docker build -f image/Dockerfile -t wb-core:dev .
 ```

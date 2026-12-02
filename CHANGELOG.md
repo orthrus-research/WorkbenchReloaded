@@ -2,6 +2,18 @@
 
 ## 0.1.0 (unreleased)
 
+- JDKs are provisioned, not pinned by hand. `image/jdks.toml` says which JDKs the image and rentals carry, for which
+  platforms (`linux-x64`, `linux-aarch64`) and from which vendor; `python image/pins.py refresh` resolves what
+  `image/jdks.lock` lacks through the vendor's own metadata and writes it, one build per key and platform with its
+  vendor, version, URL and SHA-256, and `check` holds the lock to the policy offline. A build the lock holds is kept
+  unless `--update` names its key, and a new platform of a key gets the same Temurin release, so x64 and aarch64 run
+  one build. Temurin comes first; Amazon Corretto is a fallback a key must declare, taken only where Temurin has no
+  build, said each time, and downloaded and hashed before it is locked (its link and checksum are two answers).
+  `orthrus-jdk resolve` and `install` (`toolchain.jdk`) do the same for one build, installing it checked under a JDK
+  root such as `~/.jdks`. The image installs the lock's builds for the architecture it is built for, and the lock
+  now holds aarch64 builds of every key, the same releases as before on x64. Workbench's JDK lookup reads a
+  `corretto-` folder and gives a key to Temurin before another vendor, since a project pinning
+  `JvmVendorSpec.ADOPTIUM` (OrthLib) needs Temurin's build.
 - A machine parks the modules it has no use for: `[core.modules] park = [...]`. A parked module's manifest and
   config are still read (so a shared layer may configure it), but its commands are inactive with the setting as
   their reason, a module that requires it is inactive with it, its startup hook and schedules do not run (a schedule

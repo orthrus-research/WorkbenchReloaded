@@ -1,15 +1,21 @@
-"""Find an installed JDK by major version, or by exact version, on Windows, Linux or macOS.
+"""Find an installed JDK by major version, or by exact version, on Windows, Linux or macOS; resolve a vendor's
+build and install it, checked.
 
     orthrus-jdk find 26                     # path of a java executable for Java 26
     orthrus-jdk find 26 --exact 26.0.2.1    # only that exact release
     orthrus-jdk find 25 --vendor Adoptium --home
     orthrus-jdk list                        # every JDK found, newest first
+    orthrus-jdk resolve 26 --platform linux-aarch64      # Temurin's build: version, URL, SHA-256
+    orthrus-jdk resolve 26 --vendor corretto --verify    # Corretto's, downloaded and hashed before it is trusted
+    orthrus-jdk install 26 --lock image/jdks.lock --into ~/.jdks   # the locked build for this machine, checked
 
 Candidates, in order: ``--java``, ``JAVA_HOME_<major>_X64`` / ``_ARM64`` (set by GitHub's
 setup-java), ``JAVA_HOME``, ``java`` on ``PATH``, then the usual install locations for this
 platform, IntelliJ's ``~/.jdks``, Gradle's ``~/.gradle/jdks`` and SDKMAN. A JDK's version and
 vendor come from its ``release`` file, so nothing is executed unless that file is missing.
-Exit status: 0 found, 2 usage error, 3 no matching JDK on this machine.
+Exit status: 0 found, 2 usage error, 3 no matching JDK on this machine (or a build that cannot be resolved).
+
+``resolve`` and ``install`` are jdk_vendors': Temurin first, Amazon Corretto where Temurin has no build.
 """
 
 from __future__ import annotations
@@ -203,10 +209,51 @@ def build_parser() -> cli.Parser:
     )
     f.add_argument("--home", action="store_true", help="print the JDK home instead")
     commands.add_parser("list", help="list every JDK found")
+    from . import jdk_vendors
+    for name, help_text in (("resolve", "print a vendor's build of a Java version: version, URL, SHA-256"),
+                            ("install", "install a build under a JDK root, checked against its SHA-256")):
+        p = commands.add_parser(name, help=help_text)
+        p.add_argument("key", help="a major version, such as 26, or 28-ea for an early-access build")
+        p.add_argument("--vendor", choices=jdk_vendors.VENDORS, default="temurin")
+        p.add_argument("--platform", choices=jdk_vendors.PLATFORMS, help="default: this machine's")
+        p.add_argument("--release", default="", help="exactly this Temurin release, such as jdk-26.0.2.1+1")
+        if name == "resolve":
+            p.add_argument("--verify", action="store_true", help="download the build and check its SHA-256")
+        else:
+            p.add_argument("--lock", type=Path, help="install the build this JDK lock names, not a resolved one")
+            p.add_argument("--into", type=Path, required=True, help="the JDK root, such as ~/.jdks")
     return parser
 
 
+def _provision(args: argparse.Namespace, out: Output) -> int:
+    from . import jdk_vendors
+    platform_name = args.platform or jdk_vendors.this_platform()
+    try:
+        if getattr(args, "lock", None):
+            locked = [b for b in jdk_vendors.read_lock(args.lock.read_text(encoding="utf-8"))
+                      if b.key == args.key and b.platform == platform_name]
+            if not locked:
+                raise jdk_vendors.ResolveError(f"{args.lock} names no {args.key} build for {platform_name}")
+            build = locked[0]
+        else:
+            build = jdk_vendors.resolve(args.key, args.vendor, platform_name, args.release)
+        if args.command == "resolve":
+            if args.verify:
+                jdk_vendors.verify(build)
+            out.result = {"build": build.to_dict(), "verified": bool(args.verify)}
+            out.line(f"{build.key} {build.platform} {build.vendor} {build.version} {build.sha256} {build.url}")
+            return OK
+        home = jdk_vendors.install(build, args.into.expanduser())
+    except jdk_vendors.ResolveError as error:
+        raise ToolError(ENVIRONMENT, str(error)) from None
+    out.result = {"build": build.to_dict(), "home": str(home)}
+    out.line(str(home))
+    return OK
+
+
 def run(args: argparse.Namespace, out: Output) -> int:
+    if args.command in ("resolve", "install"):
+        return _provision(args, out)
     if args.command == "list":
         jdks = sorted(discover(), key=Jdk.sort_key, reverse=True)
         out.result = {"jdks": [entry.to_dict() for entry in jdks]}
