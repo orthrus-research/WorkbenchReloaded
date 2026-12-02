@@ -150,6 +150,9 @@ class Checker:
 
     def activation(self, module: Module, command: Command, *, volatile: bool) -> Activation:
         reasons, warnings = [], []
+        if module.name in self.settings.parked:
+            reasons.append(Reason("parked", module.name, f"module {module.name} is parked on this machine",
+                                  f"remove {module.name} from [core.modules] park and restart"))
         requires = merged_requires(module, command)
         if "host" in command.runs_on and command.runs_on == ["host"]:
             requires.setdefault("host", True)

@@ -208,6 +208,11 @@ for the other folders the container may read or write (mounted at `/mnt/<name>`)
 pin_cache`) are still read for one release, each with a warning in `wb status`, `wb config show --local` and the
 daemon's log.
 
+A machine that has no use for some modules parks them: `[core.modules] park = ["render", "profile"]`. A parked
+module's manifest and config are still read, so a shared layer may configure it, but its commands are inactive, each
+naming the setting as its reason, a module that requires it is inactive with it, and its startup hook, its schedules
+and its host routines do not run. Nothing is removed: unparking it and `wb restart` bring it back.
+
 ## Game instances
 
 An instance is built from a launch file, not by a project's own launcher: Workbench ships no instance profile and

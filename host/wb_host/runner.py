@@ -84,6 +84,9 @@ class Runner:
         if name not in self.routines:
             raise KeyError(f"{name} is not a declared host routine")
         module, command = self.routines[name]
+        self.refresh()  # the config as it is now: parking it or unparking it needs no restart of the runner
+        if module.name in self.settings.parked:
+            raise KeyError(f"{name}: module {module.name} is parked on this machine ([core.modules] park)")
         types.validate(command.params, body.get("params") or {})
         run = Run(new_id("r"), command, module, body)
         with self.cond:

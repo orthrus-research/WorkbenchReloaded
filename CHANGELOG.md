@@ -2,6 +2,20 @@
 
 ## 0.1.0 (unreleased)
 
+- A machine parks the modules it has no use for: `[core.modules] park = [...]`. A parked module's manifest and
+  config are still read (so a shared layer may configure it), but its commands are inactive with the setting as
+  their reason, a module that requires it is inactive with it, its startup hook and schedules do not run (a schedule
+  is passed over with one line in the log, not an error each round), and the host runner refuses its routines,
+  reading the config again first so unparking it needs no runner restart. A name the release lacks is a warning; a
+  change to the list needs `wb restart`, since startup hooks run only at start.
+- Seven defects a Linux host showed, found running the suite and an instance there: `bin/wb` is committed
+  executable (it was `100644`, so every unit, shim, hook and MCP entry that ran it was refused on Linux); the
+  entrypoint gives every folder it makes in an rw root to Workbench's user, not only the last (`mkdir -p` left the
+  ones between root's, in the user's own root); the tools adapter refuses a POSIX path under no root unless it is the
+  image's read-only `/opt`, so a caller can no longer name the state, the config or a secret; a negative exit code
+  outside Windows is the signal that ended the process ("ended by SIGKILL"), never a Windows start that failed and is
+  tried again; `wb up` makes the host runner's token, so a core started before its runner has it; the sandbox keeps
+  logs in name order, whatever the filesystem lists first; and the `pythonw` test runs on Windows only.
 - `wb deploy --commit` runs its host suite against the clone's own code: `bin/wb` puts the checkout's `sdk`, `core`
   and `host` on `PYTHONPATH`, and the clone's suite inherited them, so with the checkout on another branch its
   client-daemon tests refused the version they found and the deploy was refused.
