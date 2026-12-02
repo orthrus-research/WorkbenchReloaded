@@ -2,6 +2,8 @@
 
 ## 0.1.0 (unreleased)
 
+- The sandbox's own git (its mirror and clone) tries a command that died without a word with a Windows NTSTATUS
+  once more, as `ci.run`'s git and the sandbox's docker do, and a failure names its exit code.
 - `drive.send` takes back a request nobody answered even when the client is reading it at that moment: Windows
   refuses to remove an open file, so it tries again for up to two seconds, and says so in the finding if the
   request stays, instead of failing with a `PermissionError`.

@@ -256,6 +256,26 @@ class GitFailures(unittest.TestCase):
         self.assertFalse(sandbox.ci.silent_start_failure(3221225794, "fatal: something"))
         self.assertFalse(sandbox.ci.silent_start_failure(128, ""))
 
+    def test_a_sandbox_git_that_did_not_start_is_tried_once_more_and_a_failure_names_its_exit_code(self):
+        from wb_core.module import EnvironmentProblem
+        answers = [subprocess.CompletedProcess(["git"], 3221225794, "", ""),
+                   subprocess.CompletedProcess(["git"], 0, "abc123", "")]
+        with mock.patch.object(sandbox.time, "sleep"):
+            with mock.patch.object(sandbox.subprocess, "run", side_effect=answers) as run:
+                self.assertEqual(sandbox._git(None, ["rev-parse", "HEAD"]), "abc123")
+        self.assertEqual(run.call_count, 2)
+        said = subprocess.CompletedProcess(["git"], 128, "", "fatal: bad revision 'nope'")
+        with mock.patch.object(sandbox.subprocess, "run", return_value=said) as run:
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._git(None, ["--git-dir", "/m", "rev-parse", "nope"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(str(caught.exception), "git rev-parse failed (exit 128): fatal: bad revision 'nope'")
+        silent = subprocess.CompletedProcess(["git"], 3221225794, "", "")
+        with mock.patch.object(sandbox.time, "sleep"), mock.patch.object(sandbox.subprocess, "run", return_value=silent):
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._git(None, ["rev-parse", "HEAD"])
+        self.assertEqual(str(caught.exception), "git rev-parse failed (exit 0xC0000142), with no output")
+
     def test_a_docker_that_did_not_start_is_tried_once_more_and_a_failure_names_its_exit_code(self):
         from types import SimpleNamespace
         from wb_core.module import EnvironmentProblem
