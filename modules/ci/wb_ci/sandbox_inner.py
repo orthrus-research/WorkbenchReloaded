@@ -74,6 +74,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", action="append", default=[])
     parser.add_argument("--requirements", action="append", default=[])
     parser.add_argument("--keep-going", action="store_true")
+    # the container's memory limit in GB: the engine's budget, so checks never run side by side past it (the
+    # machine's memory, which the engine would read otherwise, is not the container's)
+    parser.add_argument("--memory", type=float, default=None)
     args = parser.parse_args(argv)
     root, config, out = Path(args.root), Path(args.config), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -90,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     environ = {**os.environ, **GIT_SAFE, "PYTHONPATH": str(TOOLS_SRC)}
     document = engine.execute(root, list(args.target), config=config, runs=out / "runs", run_id="sandbox",
                               environ=environ, python=python, if_needed=False, no_cache=True,
-                              keep_going=args.keep_going)
+                              keep_going=args.keep_going, memory=args.memory)
     _write(out, document)
     status = document.get("status")
     jobs = (document.get("result") or {}).get("jobs") or {}

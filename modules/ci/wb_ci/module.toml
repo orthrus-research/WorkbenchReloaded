@@ -107,7 +107,7 @@ params.fetch = { type = "string", default = "", summary = "a ref of the remote t
 params.url = { type = "string", default = "", summary = "the remote to fetch from; empty: the origin of the project's checkout" }
 params.checks = { type = "list", items = "string", default = [], summary = "the checks to run, by name; empty: the base's gate list" }
 params.keep_going = { type = "bool", default = false }
-params.memory_gb = { type = "int", default = 8, summary = "the container's memory limit" }
+params.memory_gb = { type = "int", default = 8, summary = "the container's memory limit, raised to the largest memory a check to run declares" }
 params.cpus = { type = "int", default = 4, summary = "the container's CPU limit" }
 params.minutes = { type = "int", default = 90, summary = "the container is stopped after this many minutes, and the run does not pass" }
 params.keep = { type = "bool", default = false, summary = "keep the work folder after the run" }

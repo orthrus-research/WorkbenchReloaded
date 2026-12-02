@@ -46,6 +46,10 @@ steps = [{ name = "no bad file", run = ["{python}", "-c", "import pathlib, sys; 
 [jobs.lf]
 steps = [{ name = "committed bytes", run = ["{python}", "-c", "import pathlib, sys; sys.exit(3 if chr(13).encode() in pathlib.Path('README.md').read_bytes() else 0)"] }]
 
+[jobs.big]
+memory = 12
+steps = [{ name = "a check that declares 12 GB", run = ["{python}", "-c", "pass"] }]
+
 [jobs.gradle-build]
 steps = [{ name = "build", run = ["{gradle}", "build"] }]
 
@@ -785,6 +789,23 @@ class SandboxRun(unittest.TestCase):
                          "nothing may run on such a network")
         self.assertIn(["network", "rm", "wb-sandbox-gw1"], self.calls)
         self.assertIn(["volume", "rm", "--force", "wb-sandbox-tree-gw1", "wb-sandbox-home-gw1"], self.calls)
+
+    def test_the_container_gets_the_memory_the_largest_check_declares(self):
+        # big declares 12 GB in the base's jobs file, and the engine needs 2 more: a check killed for memory would read
+        # as the commit's failure. The engine inside gets the same as its budget, so checks never run past it together.
+        def box_of(job):
+            return next(c for c in self.calls if c[0] == "run" and sandbox.INNER in c and f"wb-sandbox-{job}" in c)
+        self.run_sandbox(self.honest_head, "refs/heads/honest", job="mem1", checks=["big"])
+        box = box_of("mem1")
+        self.assertEqual(box[box.index("--memory") + 1], "14g")
+        inner = box[box.index(sandbox.INNER):]
+        self.assertEqual(inner[inner.index("--memory") + 1], "14")
+        self.run_sandbox(self.honest_head, "refs/heads/honest", job="mem2", checks=["big"], memory_gb=16)
+        box = box_of("mem2")
+        self.assertEqual(box[box.index("--memory") + 1], "16g", "more asked than declared: what was asked")
+        self.run_sandbox(self.honest_head, "refs/heads/honest", job="mem3")
+        box = box_of("mem3")
+        self.assertEqual(box[box.index("--memory") + 1], "8g", "checks that declare nothing: the default")
 
     def test_the_commit_is_judged_by_the_base_jobs_file_not_its_own(self):
         ctx, result = self.run_sandbox(self.sneaky, "refs/heads/sneaky")

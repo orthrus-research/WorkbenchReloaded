@@ -11,6 +11,10 @@
   folder, whatever names another developer chose, and checks each file against the SHA-256 recorded at its put.
   `share.link` makes a link anyone may download one file from until it expires, at most seven days, signed with the
   machine's key so it stops working when that key is revoked. See `modules/share/README.md`.
+- `ci.sandbox-run` sizes its container by the checks it runs: the larger of `memory_gb` and the largest `memory`
+  a check to run declares (in GB, as `ci.run` schedules it) plus 2 for the engine, and the engine inside takes
+  that as its budget, so checks whose memory adds up to more run one after another. Before, every run got 8 GB
+  and the engine inside budgeted by the machine's memory, so a check needing more was killed and read as a failure.
 - `ci.sandbox-run` gives a check what `ci.run` gives it from the set and from other projects: the set's inputs
   when the base names what it uses (`[uses]`), not only when a step names `{gradle}`, so a step's own tools find
   the Store through `GRADLE_OPTS` as under `ci.run`; a third entry with module notation from the Store by its
