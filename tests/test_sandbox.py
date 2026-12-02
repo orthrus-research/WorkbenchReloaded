@@ -569,6 +569,43 @@ class SetInputsForGradle(unittest.TestCase):
         self.assertTrue(all(m.endswith(",readonly") for m in set_mounts))
         self.assertIn("WB_GRADLE=/jobs/gradle-launcher.py", args)
 
+    def test_a_module_third_comes_from_the_store_by_its_sha256_and_one_the_store_lacks_is_left_to_gradle(self):
+        import hashlib
+        from wb_core.module import EnvironmentProblem
+        store, sets, revision, work, jobs, held = self.store()
+        body = b"gson, as the Store keeps it"
+        kept = hashlib.sha256(body).hexdigest()
+        doc = json.loads((sets / revision / "set.json").read_text(encoding="utf-8"))
+        doc["third"]["gson"]["files"] = {"runtime": kept}
+        doc["third"]["absent"] = {"module": "org.example:absent:1", "files": {"runtime": "9" * 64}}
+        (sets / revision / "set.json").write_text(json.dumps(doc), encoding="utf-8")
+        (store / "files" / kept).mkdir(parents=True)
+        (store / "files" / kept / "gson-2.10.jar").write_bytes(body)
+        self.assertEqual(sandbox.set_files(doc, {"gson": "compile", "absent": "compile"}, "demo"),
+                         sorted([("gson", kept, ""), ("absent", "9" * 64, "")]))
+        inputs = sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision,
+                                            uses={"gson": "compile", "absent": "compile"}, consumer="demo", work=work,
+                                            jobs_dir=jobs)
+        own = work / "set-store" / "files"
+        self.assertEqual([p.relative_to(own).as_posix() for p in own.rglob("*") if p.is_file()],
+                         [f"{kept}/gson-2.10.jar"])
+        self.assertEqual(inputs.files, [("gson", kept, "gson-2.10.jar")])
+        # the copy is checked against the set's SHA-256 like any other
+        (store / "files" / kept / "gson-2.10.jar").write_bytes(b"other bytes")
+        with self.assertRaises(EnvironmentProblem):
+            sandbox.prepare_set_inputs(store=store, sets=sets, revision=revision, uses={"gson": "compile"},
+                                       consumer="demo", work=Path(tempfile.mkdtemp(dir=work.parent)), jobs_dir=jobs)
+
+    def test_lent_files_are_mounted_read_only_beside_the_tree(self):
+        args = sandbox.container_args(name="box", network="n", image="img", release=Path("/rel"), tree_volume="tv",
+                                      project_dir="Riven", jobs=Path("/w/jobs/project.toml"), out=Path("/w/out"),
+                                      home_volume="hv", proxy="p", jdk="26", memory_gb=1, cpus=1, targets=["quality"],
+                                      requirements=[], keep_going=False, flavour="native",
+                                      lent=[(Path("/w/tree/Cubature"), "/work/Cubature")])
+        lent = [args[i + 1] for i, a in enumerate(args) if a == "--mount" and "target=/work/Cubature" in args[i + 1]]
+        self.assertEqual(len(lent), 1)
+        self.assertTrue(lent[0].startswith("type=bind,") and lent[0].endswith(",readonly"), lent[0])
+
     def test_bytes_that_are_not_their_sha256_a_missing_file_or_a_missing_gradle_stop_the_run(self):
         from wb_core.module import EnvironmentProblem
         store, sets, revision, work, jobs, held = self.store()

@@ -2,6 +2,12 @@
 
 ## 0.1.0 (unreleased)
 
+- `ci.sandbox-run` gives a check what `ci.run` gives it from the set and from other projects: the set's inputs
+  when the base names what it uses (`[uses]`), not only when a step names `{gradle}`, so a step's own tools find
+  the Store through `GRADLE_OPTS` as under `ci.run`; a third entry with module notation from the Store by its
+  SHA-256, when the Store keeps it; and the files another project's tree lends the checks (`tools =
+  ["<project>:<glob>"]`), at the commit this machine's set names, read-only beside the tree. The verdict names
+  the lent files' commits.
 - A check that builds with Gradle in the container runs again: since checks' steps stopped running as
   Workbench, Gradle failed at once in the shared Gradle home ("Could not set file mode 700" on its daemon
   folder), because it sets the modes of folders it keeps there and only their owner may. Each user of the
