@@ -375,6 +375,17 @@ class Startup(unittest.TestCase):
         self.assertFalse(unit.exists())
 
 
+class Launcher(unittest.TestCase):
+    def test_the_launcher_is_committed_executable(self):
+        """Units, shims, hooks and the MCP entry all run bin/wb itself; a release is a git archive, so its mode is the
+        one git records. A checkout made on Windows cannot see the bit, so git's record is what is checked."""
+        import subprocess
+        listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-s", "bin/wb"], capture_output=True, text=True)
+        if listed.returncode != 0 or not listed.stdout:
+            self.skipTest("not a git checkout")
+        self.assertTrue(listed.stdout.startswith("100755 "), listed.stdout)
+
+
 class Links(unittest.TestCase):
     def test_link_round_trip_leaves_the_target_alone(self):
         root = Path(tempfile.mkdtemp())
