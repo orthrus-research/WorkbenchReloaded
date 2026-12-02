@@ -323,7 +323,8 @@ class ServerUnits(unittest.TestCase):
         workstation = Path(tempfile.mkdtemp())
         with mock.patch.dict(os.environ, {"WB_RUN": str(workstation / "run"), "WB_RELEASES": str(base / "releases")}):
             compose.write(wbconfig.load(base / "config"), deployment=DOCKER)
-        self.assertFalse((workstation / "run" / "host.token").exists())  # wb-host, the same user, makes its own
+        host = workstation / "run" / "host.token"  # made here too: the core may start before wb-host
+        self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o600)
 
 
 class ToolPaths(unittest.TestCase):

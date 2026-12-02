@@ -727,7 +727,7 @@ def _daemon():
 
 
 def schedule_line() -> str:
-    """The lines that run retention and the backup each night (``wb setup --yes`` installs them on Windows)."""
+    """The lines that run retention and the backup each night (``wb setup --yes`` installs them as systemd timers)."""
     from . import config as wbconfig
     from . import nightly
     config = wbconfig.load()

@@ -1,4 +1,4 @@
-"""The container's client for the Windows host runner (``wb-host``, spec 12)."""
+"""The container's client for the host runner (``wb-host``, spec 12)."""
 
 from __future__ import annotations
 

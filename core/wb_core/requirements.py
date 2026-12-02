@@ -143,7 +143,7 @@ class Checker:
             return [Reason("host", "wb-host", "the host runner is disabled", "set core.host.enabled = true")]
         probe = self.host_probe or probe_host
         error = probe(self.settings)
-        return [Reason("host", "wb-host", error, "start it with `wb host serve` on Windows")] if error else []
+        return [Reason("host", "wb-host", error, "start it with `wb host serve` (or install it: wb host install --yes)")] if error else []
 
     def _lease(self, value, module):
         return []

@@ -227,10 +227,9 @@ def write(config: wbconfig.Config, warnings: list | None = None, release: Path |
     run = wbconfig.run_folder(config)
     run.mkdir(parents=True, exist_ok=True)
     write_secret_file(run / "token", pysecrets.token_urlsafe(32), mode=deployment.token_mode())
-    if deployment.server:
-        # The host runner is a user of its own on a server, who reads the run folder but cannot write in it: the core
-        # makes its token, readable by the wb group the runner is in.
-        ensure_host_token(run, mode=deployment.token_mode())
+    # The core makes the host runner's token, so it is mounted whichever starts first; on a server the runner is a
+    # user of its own, who reads the run folder (the wb group) but cannot write in it.
+    ensure_host_token(run, mode=deployment.token_mode())
     document = generate(config, run, deployment, warnings=warnings, code=code_source(config, release))
     service = document["services"]["wb"]
     if service.get("network_mode") == "host":

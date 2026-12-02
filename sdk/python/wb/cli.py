@@ -597,7 +597,7 @@ def cmd_host(args) -> int:
     try:
         from wb_host import cli as host_cli
     except ImportError:
-        print("wb: the host runner is not installed here (install the Workbench checkout on Windows)", file=sys.stderr)
+        print("wb: the host runner is not in this Workbench (its host/ folder is missing)", file=sys.stderr)
         return 3
     return host_cli.main([args.action] + args.rest)
 
@@ -779,7 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true", help="print the tools and skills it serves, then exit")
     p.add_argument("--config", action="store_true",
                    help="print the entry an MCP client's config takes to start this machine's release, as JSON")
-    p = add("host", cmd_host, "the Windows host runner")
+    p = add("host", cmd_host, "the host runner")
     p.add_argument("action", choices=["serve", "install", "uninstall", "status"])
     p.add_argument("rest", nargs=argparse.REMAINDER)
     return parser
