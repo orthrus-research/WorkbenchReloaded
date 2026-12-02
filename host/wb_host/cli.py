@@ -124,7 +124,7 @@ def main(argv=None) -> int:
     for name in ("install", "uninstall"):
         p = sub.add_parser(name)
         p.add_argument("--yes", action="store_true")
-        p.add_argument("--platform", choices=["windows", "linux", "macos"], help="show another platform's plan")
+        p.add_argument("--platform", choices=["linux", "macos"], help="show another platform's plan")
     sub.add_parser("status")
     args = parser.parse_args(argv)
     return {"serve": serve, "install": install, "uninstall": uninstall, "status": status}[args.action](args)

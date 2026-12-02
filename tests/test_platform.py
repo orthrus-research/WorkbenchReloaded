@@ -153,27 +153,26 @@ class Engines(unittest.TestCase):
 
 
 class ToolPaths(unittest.TestCase):
-    def test_posix_and_windows_host_paths_are_translated(self):
+    def test_host_paths_are_translated_and_the_rest_refused(self):
         sys.path.insert(0, str(REPO / "modules" / "tools"))
+        from wb_core.module import ParamError
         from wb_tools import adapter
 
         class Ctx:
-            spec = {"roots": [{"name": "home", "host": "/Users/kim", "container": "/mnt/home", "mode": "ro"},  # scrub: allow
-                              {"name": "d", "host": r"D:\data", "container": "/mnt/d", "mode": "ro"}]}  # scrub: allow
-        argv = ["compare", "/Users/kim/ref", "--profile=/Users/kim/p.json", r"D:\data\cand", "/opt/jdk/26", "x"]  # scrub: allow
+            spec = {"roots": [{"name": "work", "host": "/srv/work", "container": "/mnt/work", "mode": "ro"},
+                              {"name": "data", "host": "/data", "container": "/mnt/data", "mode": "ro"}]}
+        argv = ["compare", "/srv/work/ref", "--profile=/srv/work/p.json", "/data/cand", "/opt/jdk/26", "x"]
         self.assertEqual(adapter._translate(Ctx(), argv),
-                         ["compare", "/mnt/home/ref", "--profile=/mnt/home/p.json", "/mnt/d/cand", "/opt/jdk/26", "x"])
+                         ["compare", "/mnt/work/ref", "--profile=/mnt/work/p.json", "/mnt/data/cand", "/opt/jdk/26", "x"])
+        # Host and container paths look alike on Linux: a path under no root is refused unless it is the image's own.
+        for outside in ("/var/lib/wb/db/wb.sqlite", "/run/wb/secrets/wb_token", "--key=/etc/shadow", "/opt/../etc/x"):
+            with self.assertRaises(ParamError, msg=outside):
+                adapter._translate(Ctx(), [outside])
 
 
 class Startup(unittest.TestCase):
     def test_each_platform_starts_the_launcher_in_the_desktop_session(self):
         home = Path(tempfile.mkdtemp())
-        windows = startup.install_plan(REPO, "windows", home)
-        script = windows.commands[0][-1]
-        self.assertIn("-AtLogOn", script)
-        self.assertIn(str(REPO / "bin" / "wb-host.pyw"), script)
-        self.assertNotIn("PYTHONPATH", script)
-        self.assertNotEqual(Path(windows.commands[0][0]).name.lower(), "pwsh")  # Windows PowerShell is always there
         linux = startup.install_plan(REPO, "linux", home)
         unit = next(iter(linux.files.values()))
         self.assertIn("WantedBy=graphical-session.target", unit)
@@ -184,8 +183,10 @@ class Startup(unittest.TestCase):
         self.assertIn("<string>Aqua</string>", plist)
         self.assertIn("<key>RunAtLoad</key><true/>", plist)
         self.assertEqual(macos.commands[0][:2], ["launchctl", "bootstrap"])
-        for name in ("windows", "linux", "macos"):
+        for name in ("linux", "macos"):
             self.assertTrue(startup.uninstall_plan(REPO, name, home).commands)
+        with self.assertRaises(ValueError):
+            startup.install_plan(REPO, "windows", home)
 
     def test_apply_writes_and_removes_files(self):
         home = Path(tempfile.mkdtemp())

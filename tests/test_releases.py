@@ -525,7 +525,7 @@ class Deploy(unittest.TestCase):
             mock.patch.object(deploy, "host_suite", side_effect=suite),
             mock.patch.object(deploy, "Client", return_value=client),
             mock.patch.object(deploy, "_restart_host_runner", return_value="restarted"),
-            mock.patch.object(deploy, "_task_script", return_value=None),
+            mock.patch.object(deploy, "_host_runner_start", return_value=None),
             mock.patch.object(deploy, "_point_hooks"),
             mock.patch.object(deploy.time, "sleep"),
         ]
@@ -661,7 +661,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(code, 0)
         target = releases.current(self.config) / "bin"
         names = sorted(p.name for p in self.bin.iterdir())
-        self.assertEqual(names, ["wb", "wb.cmd"] if os.name == "nt" else ["wb"])
+        self.assertEqual(names, ["wb"])
         for path in self.bin.iterdir():
             text = path.read_text(encoding="utf-8")
             self.assertIn(setup.SHIM_MARKER, text)
@@ -697,7 +697,7 @@ class Setup(unittest.TestCase):
             self.assertEqual((record["bootstrap"], record["commit"], record["ci"]["reason"]), (True, sha, "untested"))
             self.assertIsNone(setup.bootstrap(self.config))  # one release is enough; wb deploy makes the rest
             self.assertIn("in service", setup.release_step(self.config)["action"])
-        self.assertTrue(setup.cli_command(self.config).endswith(("wb.cmd", "wb")))
+        self.assertTrue(setup.cli_command(self.config).endswith("/bin/wb"))
 
 
 class Nightly(unittest.TestCase):
@@ -720,30 +720,37 @@ class Nightly(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         current = str(releases.current(self.config))
         self.assertTrue(all(current in line for line in lines), lines)
-        ends = [line.rstrip('" ') for line in lines]  # the Windows line closes /TR's quote
-        self.assertTrue(ends[0].endswith("gc --nightly") and ends[1].endswith("backup"), lines)
+        self.assertTrue(lines[0].endswith("gc --nightly") and lines[1].endswith("backup"), lines)
 
-    @unittest.skipUnless(os.name == "nt", "the scheduled tasks are Windows'")
-    def test_setup_installs_each_task_the_scheduler_lacks_and_undo_removes_them(self):
+    def test_setup_installs_each_timer_the_user_lacks_and_undo_removes_them(self):
         import subprocess
         from unittest import mock
         from wb import nightly
+        home = self.base / "home"
+        folder = nightly.units_folder(home)
+        folder.mkdir(parents=True)
+        (folder / "wb-gc.timer").write_text("old", encoding="utf-8")  # one is installed already
         calls = []
 
-        def scheduler(argv, **_):
-            calls.append(argv[1])
-            held = argv[1] == "/Query" and argv[3] == "Workbench gc"  # one is installed already
-            return subprocess.CompletedProcess(argv, 0 if held or argv[1] != "/Query" else 1, "", "")
+        def systemctl(argv, **_):
+            calls.append(argv[2:])
+            return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(nightly.subprocess, "run", side_effect=scheduler):
-            actions = [step["action"] for step in nightly.steps(self.config)]
+        with mock.patch.object(nightly.subprocess, "run", side_effect=systemctl):
+            actions = [step["action"] for step in nightly.steps(self.config, home)]
             self.assertEqual(actions[0], "keep (installed)")
-            self.assertTrue(actions[1].startswith("install at 04:07"), actions)
+            self.assertTrue(actions[1].startswith("install the timer wb-backup.timer"), actions)
             said = []
-            self.assertEqual(nightly.install(self.config, say=said.append), 0)
-            self.assertEqual(calls.count("/Create"), 2)  # /F: an installed one is rewritten to the release's path
-            nightly.remove(say=said.append)
-            self.assertEqual(calls.count("/Delete"), 1)  # only what the scheduler holds
+            self.assertEqual(nightly.install(self.config, say=said.append, home=home), 0)
+            self.assertIn(["enable", "--now", "wb-gc.timer"], calls)
+            timer = (folder / "wb-gc.timer").read_text(encoding="utf-8")  # rewritten to the release's path
+            self.assertIn("OnCalendar=*-*-* 03:31:00", timer)
+            self.assertIn("Persistent=true", timer)
+            service = (folder / "wb-backup.service").read_text(encoding="utf-8")
+            self.assertIn(f"ExecStart={releases.current(self.config) / 'bin' / 'wb'} backup", service)
+            nightly.remove(say=said.append, home=home)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), [])
+            self.assertIn(["disable", "--now", "wb-backup.timer"], calls)
 
     def test_a_backup_keeps_its_newest_runs_and_nothing_else_is_touched(self):
         from wb import backup

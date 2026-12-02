@@ -254,19 +254,6 @@ class Types(unittest.TestCase):
         with self.assertRaises(types.ValueError_):
             types.validate({"a": {"type": "int"}}, {"b": 1})
 
-    def test_a_step_runs_the_console_python_beside_pythonw(self):
-        import sys as system
-        from unittest import mock
-        from wb_core import environments
-        folder = Path(tempfile.mkdtemp(prefix="wb-pythonw-"))
-        for name in ("pythonw.exe", "python.exe"):
-            (folder / name).write_bytes(b"")
-        with (mock.patch.object(environments.os, "name", "nt"),
-              mock.patch.object(system, "executable", str(folder / "pythonw.exe"))):
-            self.assertEqual(Path(environments.console_python()).name, "python.exe")
-        with mock.patch.object(system, "executable", str(folder / "python.exe")):
-            self.assertEqual(Path(environments.console_python()).name, "python.exe")
-
     def test_a_digest_is_how_a_path_input_is_recorded(self):
         self.assertEqual(types.normalise_spec("p", {"type": "path.in", "digest": "git"})["digest"], "git")
         self.assertEqual(types.normalise_spec("p", {"type": "path.in", "digest": "none"})["digest"], "none")
@@ -452,33 +439,43 @@ class Quiet(unittest.TestCase):
 
 class Paths(unittest.TestCase):
     def setUp(self):
-        self.map = PathMap([Root("projects", "D:\\", "/mnt/projects", "ro"),
-                            Root("out", "D:\\work\\out", "/mnt/out", "rw")])  # scrub: allow
+        self.map = PathMap([Root("projects", "/srv/projects", "/mnt/projects", "ro"),
+                            Root("out", "/srv/work/out", "/mnt/out", "rw")])
 
-    def test_windows_wsl_and_container_forms(self):
-        self.assertEqual(self.map.resolve("D:\\mymod\\tools").container, "/mnt/projects/mymod/tools")  # scrub: allow
-        self.assertEqual(self.map.resolve("/mnt/d/mymod/tools").container, "/mnt/projects/mymod/tools")
-        self.assertEqual(self.map.resolve("d:/work/out/x", need_write=True).container, "/mnt/out/x")  # scrub: allow
+    def test_host_and_container_forms(self):
+        self.assertEqual(self.map.resolve("/srv/projects/mymod/tools").container, "/mnt/projects/mymod/tools")
+        self.assertEqual(self.map.resolve("/mnt/projects/mymod/tools").container, "/mnt/projects/mymod/tools")
+        self.assertEqual(self.map.resolve("/srv/work/out/x", need_write=True).container, "/mnt/out/x")
         self.assertEqual(self.map.resolve("/mnt/out/x").container, "/mnt/out/x")
+        self.assertEqual(self.map.resolve("/srv/work/out").container, "/mnt/out")
+
+    def test_identity_mounts(self):
+        """A root mounted at its own host path (container = host) resolves to itself."""
+        same = PathMap([Root("work", "/srv/work", "/srv/work", "rw")])
+        self.assertEqual(same.resolve("/srv/work/a/b", need_write=True).container, "/srv/work/a/b")
+        self.assertEqual(same.to_host("/srv/work/a/b"), "/srv/work/a/b")
 
     def test_refusals(self):
         with self.assertRaises(PathError):
-            self.map.resolve("F:\\elsewhere")  # scrub: allow
-        with self.assertRaises(PathError) as refused:
-            self.map.resolve("D:\\mymod", need_write=True)  # scrub: allow
-        # A folder the job may not write: the refusal names where it may write, and its fix says so too.
-        self.assertIn("read-only; write under D:\\work\\out (out)", str(refused.exception))  # scrub: allow
-        self.assertEqual(refused.exception.fix, "give a folder under D:\\work\\out (out)")  # scrub: allow
-        with self.assertRaises(PathError) as nowhere:
-            PathMap([Root("projects", "D:\\", "/mnt/projects", "ro")]).resolve("D:\\x", need_write=True)  # scrub: allow
-        self.assertEqual(nowhere.exception.fix, "add a read-write root under [paths.roots]")
+            self.map.resolve("/srv/elsewhere")
         with self.assertRaises(PathError):
-            self.map.resolve("relative\\path")
+            self.map.resolve("/srv/projects-other/x")  # a sibling whose name starts like a root is not under it
+        with self.assertRaises(PathError) as refused:
+            self.map.resolve("/srv/projects/mymod", need_write=True)
+        # A folder the job may not write: the refusal names where it may write, and its fix says so too.
+        self.assertIn("read-only; write under /srv/work/out (out)", str(refused.exception))
+        self.assertEqual(refused.exception.fix, "give a folder under /srv/work/out (out)")
+        with self.assertRaises(PathError) as nowhere:
+            PathMap([Root("projects", "/srv/projects", "/mnt/projects", "ro")]).resolve("/srv/projects/x", need_write=True)
+        self.assertEqual(nowhere.exception.fix, "add a read-write root under [paths.roots]")
+        for value in ("relative/path", "C:/work", "/srv/work/out/../../etc/passwd"):  # scrub: allow
+            with self.assertRaises(PathError, msg=value):
+                self.map.resolve(value)
 
-    def test_host_path_in_caller_style(self):
-        self.assertEqual(self.map.to_host("/mnt/out/cmp-01/report.json"), "D:\\work\\out\\cmp-01\\report.json")  # scrub: allow
-        self.assertEqual(self.map.to_host("/mnt/out/cmp-01", "posix"), "/mnt/d/work/out/cmp-01")
-        self.assertEqual(self.map.to_host("/mnt/projects/mymod"), "D:\\mymod")  # scrub: allow
+    def test_host_path(self):
+        self.assertEqual(self.map.to_host("/mnt/out/cmp-01/report.json"), "/srv/work/out/cmp-01/report.json")
+        self.assertEqual(self.map.to_host("/mnt/projects"), "/srv/projects")
+        self.assertEqual(self.map.to_host("/var/lib/wb/jobs/x"), "/var/lib/wb/jobs/x")  # under no root: as it was
 
 
 class Lifecycle(unittest.TestCase):

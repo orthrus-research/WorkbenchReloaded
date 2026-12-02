@@ -1,19 +1,16 @@
 """Path translation between the caller's host paths and the container's mounts (spec 4.3).
 
-Callers may pass Windows paths (``D:\\x``), WSL paths (``/mnt/d/x``) or container paths. Each maps to the  (scrub: allow)
-root it falls under; a path under no root is refused. Results report host paths in the caller's style.
+Callers pass absolute POSIX paths: a host path under a root (``/srv/work/x``) or the container path it is mounted at
+(``/mnt/work/x``). Each maps to the root it falls under; a path under no root is refused. Results report host paths.
+On Linux the two spellings look alike, so a root's host folder is tried first, then its mount.
 """
 
 from __future__ import annotations
 
 import posixpath
-import re
 from dataclasses import dataclass
 
 from .settings import Root
-
-_WINDOWS = re.compile(r"^([A-Za-z]):[\\/]")
-_WSL = re.compile(r"^/mnt/([A-Za-z])(/|$)")
 
 
 class PathError(Exception):
@@ -24,36 +21,8 @@ class PathError(Exception):
         self.fix = fix
 
 
-def _win_norm(path: str) -> str:
-    return path.replace("/", "\\").rstrip("\\") or path
-
-
-def _to_wsl(windows: str) -> str:
-    drive, rest = windows[0].lower(), windows[2:].replace("\\", "/")
-    return f"/mnt/{drive}{rest}".rstrip("/") or "/"
-
-
-def _from_wsl(path: str) -> str:
-    match = _WSL.match(path)
-    drive = match.group(1).upper()
-    rest = path[len(match.group(0)):]
-    return f"{drive}:\\" + rest.replace("/", "\\")
-
-
-def _is_under(path: str, root: str, windows: bool) -> str | None:
+def under(path: str, root: str) -> str | None:
     """The relative part of ``path`` under ``root``, or None."""
-    if windows:
-        p, r = _win_norm(path), _win_norm(root)
-        pl, rl = p.lower(), r.lower()
-        if rl.endswith(":"):
-            rl += "\\"
-            r += "\\"
-        if pl == rl.rstrip("\\"):
-            return ""
-        prefix = rl if rl.endswith("\\") else rl + "\\"
-        if pl.startswith(prefix):
-            return p[len(prefix):].replace("\\", "/")
-        return None
     p, r = posixpath.normpath(path), posixpath.normpath(root)
     if p == r:
         return ""
@@ -75,53 +44,32 @@ class PathMap:
     def resolve(self, value: str, *, need_write: bool = False) -> Resolved:
         if not isinstance(value, str) or not value:
             raise PathError("expected a path")
-        candidates = []
-        if _WINDOWS.match(value):
-            candidates.append(("windows", value))
-        elif _WSL.match(value):
-            candidates.append(("windows", _from_wsl(value)))
-            candidates.append(("posix", value))
-        elif value.startswith("/"):
-            candidates.append(("posix", value))
-        else:
-            raise PathError(f"{value!r} is relative; pass an absolute path")
+        if not value.startswith("/"):
+            raise PathError(f"{value!r} is not an absolute POSIX path; pass one")
+        if ".." in value.split("/"):
+            raise PathError(f"{value!r} names a parent folder (..); pass the path it means")
         for root in sorted(self.roots, key=lambda r: -len(r.host)):
-            host_windows = bool(_WINDOWS.match(root.host))
-            for style, path in candidates:
-                relative = None
-                if style == "windows" and host_windows:
-                    relative = _is_under(path, root.host, True)
-                elif style == "posix" and not host_windows:
-                    relative = _is_under(path, root.host, False)
-                if relative is None and style == "posix":
-                    relative = _is_under(path, root.container, False)
-                if relative is not None:
-                    if ".." in relative.split("/"):
-                        raise PathError(f"{value!r} leaves root {root.name}")
-                    if need_write and root.mode != "rw":
-                        writable = [r for r in self.roots if r.mode == "rw"]
-                        named = ", ".join(f"{r.host} ({r.name})" for r in writable)
-                        raise PathError(f"{value!r} is under root {root.name}, which is read-only"
-                                        + (f"; write under {named}" if writable else ""),
-                                        fix=f"give a folder under {named}" if writable else
-                                        "add a read-write root under [paths.roots]")
-                    container = root.container if not relative else posixpath.join(root.container, relative) \
-                        if not _WINDOWS.match(root.container) else root.container.rstrip("\\") + "\\" + \
-                        relative.replace("/", "\\")
-                    return Resolved(container=container, root=root, relative=relative)
+            relative = under(value, root.host)
+            if relative is None:
+                relative = under(value, root.container)
+            if relative is None:
+                continue
+            if need_write and root.mode != "rw":
+                writable = [r for r in self.roots if r.mode == "rw"]
+                named = ", ".join(f"{r.host} ({r.name})" for r in writable)
+                raise PathError(f"{value!r} is under root {root.name}, which is read-only"
+                                + (f"; write under {named}" if writable else ""),
+                                fix=f"give a folder under {named}" if writable else
+                                "add a read-write root under [paths.roots]")
+            container = posixpath.join(root.container, relative) if relative else root.container
+            return Resolved(container=container, root=root, relative=relative)
         raise PathError(f"{value!r} is under no configured root (see [paths.roots]; "
                         f"{'roots: ' + ', '.join(r.name for r in self.roots) if self.roots else 'none configured'})")
 
-    def to_host(self, container_path: str, style: str = "windows") -> str:
-        """The host path of a container path, in the caller's style; unchanged if under no root."""
+    def to_host(self, container_path: str) -> str:
+        """The host path of a container path; unchanged if under no root."""
         for root in sorted(self.roots, key=lambda r: -len(r.container)):
-            relative = _is_under(container_path, root.container, bool(_WINDOWS.match(root.container)))
-            if relative is None:
-                continue
-            if _WINDOWS.match(root.host):
-                windows = root.host.rstrip("\\/") + ("\\" + relative.replace("/", "\\") if relative else "")
-                if len(root.host.rstrip("\\/")) == 2 and not relative:
-                    windows += "\\"
-                return windows if style == "windows" else _to_wsl(windows)
-            return posixpath.join(root.host, relative) if relative else root.host
+            relative = under(container_path, root.container)
+            if relative is not None:
+                return posixpath.join(root.host, relative) if relative else root.host
         return container_path

@@ -225,7 +225,7 @@ class Context:
 
     def java(self, version: str | int) -> Path:
         home = self.jdk(version)
-        exe = home / "bin" / ("java.exe" if os.name == "nt" else "java")
+        exe = home / "bin" / "java"
         return exe
 
     def secret(self, name: str) -> str:
@@ -245,7 +245,7 @@ class Context:
         from .paths import PathMap
         from .settings import Root
         roots = [Root(**r) for r in self.spec.get("roots", [])]
-        return PathMap(roots).to_host(str(container_path), self.spec.get("path_style", "windows"))
+        return PathMap(roots).to_host(str(container_path))
 
     def requote(self, quote: dict, reason: str):
         raise QuoteChanged(quote, reason)

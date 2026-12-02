@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -128,7 +127,7 @@ class Client:
         self.url = (url or found.url).rstrip("/")
         self.token = token if token is not None else found.token
         self.timeout = timeout
-        self.path_style = "windows" if sys.platform == "win32" else "posix"
+        self.path_style = "posix"
 
     # -- transport -------------------------------------------------------------------------------
     def request(self, method: str, path: str, body=None, headers: dict | None = None,

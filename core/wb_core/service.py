@@ -309,10 +309,11 @@ class Workbench:
     # ------------------------------------------------------------------------------------------
     # submission
     def submit(self, command: str, params: dict | None, *, out: str | None = None, fresh: bool = False,
-               path_style: str = "windows", idempotency_key: str | None = None, source: str = "api",
+               path_style: str = "posix", idempotency_key: str | None = None, source: str = "api",
                parent: str | None = None, caller: str | None = None, locks: list | None = None) -> dict:
-        if path_style not in ("windows", "posix"):
-            raise BadRequest("path_style must be windows or posix")
+        if path_style != "posix":
+            raise BadRequest(f"path_style {path_style!r}: this Workbench takes and gives POSIX paths only (path_style "
+                             "posix); a Windows caller reaches it through a POSIX client")
         locks = submit_locks(locks)
         if idempotency_key:
             row = self.db.one("SELECT id FROM job WHERE idempotency_key = ?", (idempotency_key,))
@@ -877,7 +878,7 @@ class Workbench:
     # ------------------------------------------------------------------------------------------
     # running one job
     def _spec(self, job: str, entry: Entry, params: dict, out: str | None, mode: str, handler: str,
-              quote: dict | None, path_style: str = "windows") -> dict:
+              quote: dict | None, path_style: str = "posix") -> dict:
         work = self.state / "jobs" / job
         module = entry.module
         sys_path = list(dict.fromkeys(str(m.directory.parent) for m in [module, *self.modules.values()]
@@ -1074,8 +1075,8 @@ class Workbench:
         host_params = dict(params)
         for name, spec in entry.command.params.items():
             if spec["type"] in ("path.in", "path.out") and host_params.get(name):
-                host_params[name] = self.paths.to_host(self.paths.resolve(host_params[name]).container, "windows")
-        host_out = self.paths.to_host(out, "windows") if out else None
+                host_params[name] = self.paths.to_host(self.paths.resolve(host_params[name]).container)
+        host_out = self.paths.to_host(out) if out else None
         run_id = self.host.start(entry.command.full, {"job": job, "params": host_params, "out": host_out,
                                                        "module_config": self.settings.modules.get(entry.module.name, {}),
                                                        "quote": quote})
@@ -1323,9 +1324,8 @@ class Workbench:
         row = self._job_row(job)
         stored = json.loads(row["envelope"]) if row["envelope"] else {}
         extra = stored.get("_extra", stored)
-        style = row["path_style"]
         artifacts = self.db.query("SELECT * FROM artifact WHERE job = ? ORDER BY name", (job,))
-        outputs = [{"name": a["name"], "host_path": self.paths.to_host(a["path"], style), "sha256": a["sha256"],
+        outputs = [{"name": a["name"], "host_path": self.paths.to_host(a["path"]), "sha256": a["sha256"],
                     "bytes": a["bytes"], "media_type": a["media_type"],
                     "url": f"/v1/jobs/{job}/artifacts/{a['name']}"} for a in artifacts]
         approval = None
@@ -1523,46 +1523,19 @@ def _git_head(path: Path) -> str | None:
 
 
 def process_mark(pid: int) -> str | None:
-    """What tells this process apart from any later one at the same PID: the boot and the start time on Linux, the
-    creation time on Windows. None when the process is gone or the system does not say."""
+    """What tells this process apart from any later one at the same PID: the boot and the start time. None when the
+    process is gone or the system does not say."""
     try:
-        if sys.platform.startswith("linux"):
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-            return f"{boot}:{stat[stat.rindex(')') + 2:].split()[19]}"  # field 22, starttime, after pid and comm
-        if os.name == "nt":
-            return _windows_created(pid)
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        return f"{boot}:{stat[stat.rindex(')') + 2:].split()[19]}"  # field 22, starttime, after pid and comm
     except (OSError, ValueError, IndexError):
         return None
-    return None
-
-
-def _windows_created(pid: int) -> str | None:
-    import ctypes
-    from ctypes import wintypes
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
-    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return None
-    try:
-        times = [wintypes.FILETIME() for _ in range(4)]
-        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-            return None
-        return f"win:{(times[0].dwHighDateTime << 32) | times[0].dwLowDateTime}"
-    finally:
-        kernel32.CloseHandle(handle)
 
 
 def _kill_pid(pid: int):
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
-        else:
-            os.kill(pid, 9)
+        os.kill(pid, 9)
     except (OSError, ProcessLookupError):
         pass
 

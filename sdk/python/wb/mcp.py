@@ -34,6 +34,7 @@ import json
 import mimetypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -749,12 +750,10 @@ def run_cli(words: list[str], cwd: str | None, seconds: float, call: Call,
     paths = [str(package)] + [str(path) for path in beside if path.is_dir()]
     environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONPATH": os.pathsep.join(
         paths + [path for path in [os.environ.get("PYTHONPATH")] if path])}
-    own_group = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} \
-        if os.name == "nt" else {"start_new_session": True}
     # -P: the folder the verb stands in is not searched for modules, so a wb package there cannot stand in for this one
     process = subprocess.Popen([*(program or [sys.executable, "-P", "-m", "wb"]), *words], cwd=cwd or None,
                                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, **own_group)
+                               stderr=subprocess.STDOUT, start_new_session=True)
     chunks: list[bytes] = []
 
     def read():
@@ -783,12 +782,7 @@ def run_cli(words: list[str], cwd: str | None, seconds: float, call: Call,
 def _stop(process: subprocess.Popen):
     """Ends a verb and everything it started."""
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            import signal
-            os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, signal.SIGKILL)
     except OSError:
         process.kill()
 
@@ -1045,10 +1039,7 @@ def client_config(config) -> dict:
     """The entry an MCP client's config takes to start this server from the release in service: the link, so the
     entry stays right through every deploy."""
     from . import releases
-    if os.name == "nt":
-        entry = {"command": "cmd.exe", "args": ["/c", str(releases.current(config) / "bin" / "wb.cmd"), "mcp"]}
-    else:
-        entry = {"command": str(releases.current(config) / "bin" / "wb"), "args": ["mcp"]}
+    entry = {"command": str(releases.current(config) / "bin" / "wb"), "args": ["mcp"]}
     return {"mcpServers": {"wb": entry}}
 
 

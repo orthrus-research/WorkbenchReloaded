@@ -15,7 +15,6 @@ mounts and the secrets can never drift from the config.
 
 from __future__ import annotations
 
-import getpass
 import hashlib
 import json
 import os
@@ -85,12 +84,7 @@ def code_source(config: wbconfig.Config, release: Path | None = None) -> Code | 
 
 def restrict(path: Path):
     """Makes a file readable by the current user only."""
-    if os.name == "nt":
-        user = os.environ.get("USERNAME") or getpass.getuser()
-        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-                       capture_output=True, check=False)
-    else:
-        os.chmod(path, 0o600)
+    os.chmod(path, 0o600)
 
 
 def write_secret_file(path: Path, value: str):

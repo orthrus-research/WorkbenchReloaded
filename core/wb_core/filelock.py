@@ -106,10 +106,7 @@ def sync(handle) -> None:
 
 
 def sync_folder(folder: Path) -> None:
-    """Puts a folder's entries on the disk, so a file moved into it stays moved. Windows journals a move itself and
-    cannot open a folder for this."""
-    if os.name == "nt":
-        return
+    """Puts a folder's entries on the disk, so a file moved into it stays moved."""
     try:
         handle = os.open(folder, os.O_RDONLY)
     except OSError:

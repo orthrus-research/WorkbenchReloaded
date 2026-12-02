@@ -31,11 +31,7 @@ def default_cache() -> Path:
 
 
 def console_python() -> str:
-    """Workbench's own interpreter as a step should run it: on Windows the host runner runs under pythonw.exe, which
-    has no console, so a program a step starts gets no output handles; python.exe beside it is the same Python."""
-    exe = Path(sys.executable)
-    if os.name == "nt" and exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
-        return str(exe.with_name("python.exe"))
+    """Workbench's own interpreter as a step should run it."""
     return sys.executable
 
 
@@ -52,7 +48,7 @@ def python_from(ctx: Context, files: list[Path], cache: Path, what: str) -> str:
         digest.update(f.read_bytes())
     digest.update(sys.version.encode())
     folder = cache / digest.hexdigest()[:20]
-    python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = folder / "bin" / "python"
     if not (folder / "ready").exists():
         # Two jobs may want one environment at once (two checks of one project): one builds it, the other waits for
         # it, never removing a folder the first is building. A lock outlives no build: venv and pip are given at most

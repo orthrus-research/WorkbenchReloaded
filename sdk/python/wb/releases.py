@@ -67,8 +67,6 @@ def info(release: Path) -> dict:
 
 
 def cli_command(config) -> str:
-    if os.name == "nt":
-        return f"cmd.exe //c {current(config) / 'bin' / 'wb.cmd'}"
     return str(current(config) / "bin" / "wb")
 
 

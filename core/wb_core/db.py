@@ -30,7 +30,7 @@ CORE_SCHEMA = [
         envelope TEXT,
         machine TEXT,
         out_dir TEXT,
-        path_style TEXT NOT NULL DEFAULT 'windows',
+        path_style TEXT NOT NULL DEFAULT 'posix',
         fresh INTEGER NOT NULL DEFAULT 0,
         cache_key TEXT,
         idempotency_key TEXT UNIQUE,

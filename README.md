@@ -10,12 +10,12 @@ Rich tooling for Minecraft developers, 1.12.2 first, behind one terse API. Ask W
 get a promise back at once, and receive one predictable result: a `wb/result/v1` envelope, the same shape for
 every command and in every language.
 
-```powershell
+```sh
 wb up                                                     # start the local container (127.0.0.1 only)
 wb ls                                                     # every command, active or not, and why
-wb run frames.compare reference=D:\work\ref candidate=D:\work\cand profile=near --out D:\work\out\cmp-01  # scrub: allow
+wb run frames.compare reference=/srv/work/ref candidate=/srv/work/cand profile=near --out /srv/work/out/cmp-01
 wb run vast.offers gpu="RTX 3060" max_dph=0.10
-wb run plan.run plan=D:\work\plans\turn.toml --out D:\work\out\turn-01  # scrub: allow
+wb run plan.run plan=/srv/work/plans/turn.toml --out /srv/work/out/turn-01
 ```
 
 ```python
@@ -321,7 +321,7 @@ approving or redeploying by mistake; it is no boundary against a program that ca
 link, so it stays right through every deploy:
 
 ```json
-{"mcpServers": {"wb": {"command": "cmd.exe", "args": ["/c", "<releases>\\current\\bin\\wb.cmd", "mcp"]}}}
+{"mcpServers": {"wb": {"command": "<releases>/current/bin/wb", "args": ["mcp"]}}}
 ```
 
 `wb mcp --list` prints the tools and the skills. A skill is a folder holding `SKILL.md`, whose frontmatter names it
@@ -335,14 +335,14 @@ approval. A settled envelope's `code` is the same number.
 
 ## Developing
 
-```powershell
+```sh
 python tests/run_all.py            # every suite; --quick skips the SDK and host suites
 python image/pins.py check         # image locks match image/pins.toml
 python schema/generate.py --check  # SDK envelope types match the schema
 wb build                           # docker build -f image/Dockerfile -t wb-core:dev .
 ```
 
-Run the CLI from a checkout with `bin\wb.cmd` (or `bin/wb`). The config folder is `~/.config/wb`; start from
+Run the CLI from a checkout with `bin/wb`. The config folder is `~/.config/wb`; start from
 `config.example`.
 
 The image holds its JDKs; other toolchains are optional. `image/pins.toml` pins them (`[tool.<name>]`: a download

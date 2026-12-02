@@ -236,10 +236,8 @@ DEFAULT_STATE = "/var/lib/wb"  # the container's state volume
 
 
 def native_state_dir() -> Path:
-    """A daemon run outside the container keeps its state in the user's own folder: LOCALAPPDATA on Windows,
-    XDG_STATE_HOME (or ~/.local/state) elsewhere."""
-    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "wb" / "state"
+    """A daemon run outside the container keeps its state in the user's own folder: XDG_STATE_HOME, else
+    ~/.local/state."""
     base = os.environ.get("XDG_STATE_HOME")
     return (Path(base) if base else Path.home() / ".local" / "state") / "wb"
 

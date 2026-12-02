@@ -74,12 +74,6 @@ def shims(config=None, folder: Path | None = None) -> dict[Path, str]:
     from . import releases
     folder = folder or bin_folder()
     bin_ = releases.current(_config(config)) / "bin"
-    if os.name == "nt":
-        cmd = bin_ / "wb.cmd"
-        return {folder / "wb.cmd": f'@echo off\r\nrem {SHIM_MARKER}: the release in service.\r\n'
-                                   f'call "{cmd}" %*\r\nexit /b %ERRORLEVEL%\r\n',
-                folder / "wb": f'#!/bin/sh\n# {SHIM_MARKER}: the release in service (for Git Bash).\n'
-                               f'exec "{cmd.as_posix()}" "$@"\n'}
     return {folder / "wb": f'#!/bin/sh\n# {SHIM_MARKER}: the release in service.\nexec "{bin_ / "wb"}" "$@"\n'}
 
 
@@ -91,9 +85,6 @@ def on_path(folder: Path, path: str | None = None) -> bool:
 
 def path_command(folder: Path) -> str:
     """The command a person runs to put ``folder`` on their own PATH; wb setup prints it and never runs it."""
-    if os.name == "nt":
-        return (f"[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', "
-                f"'User') + ';{folder}', 'User')   # in PowerShell; then open a new terminal")
     return f"echo 'export PATH=\"{folder}:$PATH\"' >> ~/.profile   # then open a new shell"
 
 

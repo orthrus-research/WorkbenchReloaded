@@ -241,52 +241,35 @@ class EgressOrder(unittest.TestCase):
 
 
 class GitFailures(unittest.TestCase):
-    """A git that fails says how: the exit code (a Windows NTSTATUS in hex), and the base's jobs file is "missing"
+    """A git that fails says how: its exit code, or the signal that ended it, and the base's jobs file is "missing"
     only when git says the path is not in the commit; any other failure is tried again, then the machine's problem."""
 
     def test_an_exit_code_reads_as_a_person_would(self):
         self.assertEqual(sandbox.ci.exit_text(128), "exit 128")
-        self.assertEqual(sandbox.ci.exit_text(3221225794), "exit 0xC0000142")
-        self.assertEqual(sandbox.ci.exit_text(-1073741502), "exit 0xC0000142")
+        self.assertEqual(sandbox.ci.exit_text(-9), "ended by SIGKILL")
+        self.assertEqual(sandbox.ci.exit_text(-200), "ended by signal 200")
         self.assertEqual(sandbox.ci.exit_text(None), "no exit code")
 
-    def test_only_a_silent_ntstatus_counts_as_a_start_that_failed(self):
-        self.assertTrue(sandbox.ci.silent_start_failure(3221225794, ""))
-        self.assertTrue(sandbox.ci.silent_start_failure(-1073741502, "  \n"))
-        self.assertFalse(sandbox.ci.silent_start_failure(3221225794, "fatal: something"))
-        self.assertFalse(sandbox.ci.silent_start_failure(128, ""))
-
-    def test_a_sandbox_git_that_did_not_start_is_tried_once_more_and_a_failure_names_its_exit_code(self):
+    def test_a_sandbox_git_failure_names_its_exit_code_and_is_not_run_again(self):
         from wb_core.module import EnvironmentProblem
-        answers = [subprocess.CompletedProcess(["git"], 3221225794, "", ""),
-                   subprocess.CompletedProcess(["git"], 0, "abc123", "")]
-        with mock.patch.object(sandbox.time, "sleep"):
-            with mock.patch.object(sandbox.subprocess, "run", side_effect=answers) as run:
-                self.assertEqual(sandbox._git(None, ["rev-parse", "HEAD"]), "abc123")
-        self.assertEqual(run.call_count, 2)
         said = subprocess.CompletedProcess(["git"], 128, "", "fatal: bad revision 'nope'")
         with mock.patch.object(sandbox.subprocess, "run", return_value=said) as run:
             with self.assertRaises(EnvironmentProblem) as caught:
                 sandbox._git(None, ["--git-dir", "/m", "rev-parse", "nope"])
         self.assertEqual(run.call_count, 1)
         self.assertEqual(str(caught.exception), "git rev-parse failed (exit 128): fatal: bad revision 'nope'")
-        silent = subprocess.CompletedProcess(["git"], 3221225794, "", "")
-        with mock.patch.object(sandbox.time, "sleep"), mock.patch.object(sandbox.subprocess, "run", return_value=silent):
+        # Killed without a word (out of memory, say): said as such, and not taken for a start that failed.
+        killed = subprocess.CompletedProcess(["git"], -9, "", "")
+        with mock.patch.object(sandbox.subprocess, "run", return_value=killed) as run:
             with self.assertRaises(EnvironmentProblem) as caught:
                 sandbox._git(None, ["rev-parse", "HEAD"])
-        self.assertEqual(str(caught.exception), "git rev-parse failed (exit 0xC0000142), with no output")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(str(caught.exception), "git rev-parse failed (ended by SIGKILL), with no output")
 
-    def test_a_docker_that_did_not_start_is_tried_once_more_and_a_failure_names_its_exit_code(self):
+    def test_a_docker_failure_names_its_exit_code_and_is_not_run_again(self):
         from types import SimpleNamespace
         from wb_core.module import EnvironmentProblem
         ctx = SimpleNamespace(log=SimpleNamespace(info=lambda *a, **k: None))
-        answers = [subprocess.CompletedProcess(["docker"], 3221225794, "", ""),
-                   subprocess.CompletedProcess(["docker"], 0, "wb-sandbox-tree-j1", "")]
-        with mock.patch.object(sandbox.time, "sleep"):
-            with mock.patch.object(sandbox, "_run_docker", side_effect=answers) as run:
-                done = sandbox._docker(ctx, ["volume", "create", "wb-sandbox-tree-j1"])
-        self.assertEqual((done.returncode, run.call_count), (0, 2))
-        # what docker itself reported is not tried again, and the message says the exit code and the words
         said = subprocess.CompletedProcess(["docker"], 1, "", "Error response from daemon: no space left on device")
         with mock.patch.object(sandbox, "_run_docker", return_value=said) as run:
             with self.assertRaises(EnvironmentProblem) as caught:
@@ -294,11 +277,6 @@ class GitFailures(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(str(caught.exception), "docker volume create failed (exit 1): Error response from daemon: "
                                                 "no space left on device")
-        silent = subprocess.CompletedProcess(["docker"], 3221225794, "", "")
-        with mock.patch.object(sandbox.time, "sleep"), mock.patch.object(sandbox, "_run_docker", return_value=silent):
-            with self.assertRaises(EnvironmentProblem) as caught:
-                sandbox._docker(ctx, ["volume", "create", "v"])
-        self.assertEqual(str(caught.exception), "docker volume create failed (exit 0xC0000142), with no output")
 
     def fake(self, *answers):
         calls = []

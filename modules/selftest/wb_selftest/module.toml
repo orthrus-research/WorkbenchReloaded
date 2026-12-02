@@ -75,7 +75,7 @@ params.text = { type = "string", default = "chained" }
 
 [[command]]
 name = "host-echo"
-summary = "Run on the Windows host under the GPU lease and report the turn token's presence."
+summary = "Run on the host under the GPU lease and report the turn token's presence."
 handler = "wb_selftest.commands:host_echo"
 runs_on = ["host"]
 resources = { gpu = true }

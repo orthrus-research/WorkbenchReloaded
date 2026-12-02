@@ -350,7 +350,7 @@ def start(argv: list[str], cwd: Path, env: dict) -> subprocess.Popen:
     """A game process with its console on a pipe and its stdin for commands, and no console window of its own,
     started by the core so it dies with whatever owns this process's tree (a worker, or wb play)."""
     try:
-        return owned_processes.start(argv, cwd=str(cwd), env=env, stdin=True, owned=True, no_window=True)
+        return owned_processes.start(argv, cwd=str(cwd), env=env, stdin=True, owned=True)
     except owned_processes.StartError as error:
         raise EnvironmentProblem(str(error)) from None
 

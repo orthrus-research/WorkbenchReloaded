@@ -1,4 +1,4 @@
-# Workbench Reloaded config: copy this folder to ~/.config/wb (Windows: %USERPROFILE%\.config\wb) and edit.
+# Workbench Reloaded config: copy this folder to ~/.config/wb and edit.
 #
 # This root file may hold everything. Files in subfolders are layered over it, and the deeper file wins: a file's
 # path is its namespace, so core/logging.toml fills [core.logging] and modules/vast.toml fills [modules.vast].
@@ -26,11 +26,11 @@ days = 30              # the age wb gc's rules use (wb gc --rules); pass records
                        # `wb gc --nightly` (the unattended classes only, never the lab home)
 
 [runner]
-# The Windows host runner (`wb host serve`): local GPU game sessions on this PC's card.
+# The host runner (`wb host serve`): local GPU game sessions on this machine's card.
 lab_home = '../Lab'    # relative to the Workbench checkout
-# To share a GPU lease and lanes with another tool on this PC:
-# lease_file = 'D:\work\locks\native-measurement.lock'  # scrub: allow
-# coordination_dir = 'D:\work\coordination'  # scrub: allow
+# To share a GPU lease and lanes with another tool on this machine:
+# lease_file = '/var/lib/wb-gpu/gpu.lock'
+# coordination_dir = '/var/lib/wb-gpu/coordination'
 # and the variable names its launchers join a held lease by (wb gpu run and host routines set them too):
 # token_env = ['CUBIC_LAB_TURN_LEASE']
 # lane_env = ['GPU_QUEUE_LANE']

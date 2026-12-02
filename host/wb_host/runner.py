@@ -179,7 +179,7 @@ class Runner:
                 "params": types.validate(run.command.params, run.body.get("params") or {}),
                 "work": str(work / "work"), "out": out, "module_config": run.body.get("module_config") or {},
                 "secrets": secrets, "jdks": self.jdks, "quote": run.body.get("quote"), "machine": "host",
-                "path_style": "windows", "roots": [], "sys_path": sys_path, "lab": self.lab,
+                "path_style": "posix", "roots": [], "sys_path": sys_path, "lab": self.lab,
                 "env": {"WB_LAB_HOME": str(self.lab_home), "WB_HOST_RUN": run.id,
                         "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination)}}
         env = dict(os.environ, PYTHONUNBUFFERED="1",

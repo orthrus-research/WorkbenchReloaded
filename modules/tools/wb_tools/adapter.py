@@ -12,7 +12,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -23,8 +22,6 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-_WINDOWS = re.compile(r"^[A-Za-z]:[\\/]")
-
 # The orthrus tool behind each command, where the command's own name differs from the tool's.
 TOOL_OF = {"jar.audit": "jar-audit", "jar.survey": "mod-survey", "source.format": "java-format"}
 # The tools that start a project's own code: the actions engine (ci.actions: its checks' steps) and the build receipt
@@ -33,9 +30,10 @@ PROJECT_CODE = {"actions", "receipt"}
 
 
 def _translate(ctx: Context, argv: list[str]) -> list[str]:
-    """Every absolute path in the arguments is tried against the roots, on any host OS. A Windows path under no
-    root cannot exist in the container, so it is refused; a POSIX path under no root may be a container path
-    (/opt/jdk/26), so it passes through unchanged."""
+    """Every absolute path in the arguments, all of them the caller's, is tried against the roots. A host path and a
+    container path look alike on Linux, so a path under no root is refused unless it is the image's own, read-only
+    under SYSTEM (a JDK, /opt/jdk/26, or the release): otherwise a caller could name the state, the config or a
+    secret (/var/lib/wb, /run/wb) and have a tool read it."""
     from wb_core.paths import PathError, PathMap
     from wb_core.settings import Root
     roots = [Root(**r) for r in ctx.spec.get("roots", [])]
@@ -45,14 +43,22 @@ def _translate(ctx: Context, argv: list[str]) -> list[str]:
     out = []
     for arg in argv:
         prefix, eq, value = arg.partition("=") if arg.startswith("--") and "=" in arg else ("", "", arg)
-        if _WINDOWS.match(value) or value.startswith("/"):
+        if value.startswith("/"):
             try:
                 value = mapping.resolve(value).container
             except PathError as error:
-                if _WINDOWS.match(value):
+                if not _system(value):
                     raise ParamError(str(error)) from None
         out.append(f"{prefix}{eq}{value}" if eq else value)
     return out
+
+
+SYSTEM = ("/opt",)  # what the image itself holds, read-only: its JDKs and Workbench's release
+
+
+def _system(path: str) -> bool:
+    from wb_core.paths import under
+    return ".." not in path.split("/") and any(under(path, folder) is not None for folder in SYSTEM)
 
 
 def _env_value(ctx: Context, value: str) -> str:

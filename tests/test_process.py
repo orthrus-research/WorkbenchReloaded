@@ -62,7 +62,7 @@ class Primitive(unittest.TestCase):
 
 # Owns its tree as a worker or wb play does, starts a sleeper through the core, prints its pid, then waits.
 OWNER = ("import sys, time; from wb_core import process; process.own_tree(); "
-         "p = process.start([sys.executable, '-c', 'import time; time.sleep(60)'], owned=True, no_window=True); "
+         "p = process.start([sys.executable, '-c', 'import time; time.sleep(60)'], owned=True); "
          "print(p.pid, flush=True); time.sleep(60)")
 
 

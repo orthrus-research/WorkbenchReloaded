@@ -1,29 +1,25 @@
-"""Starting wb-host when the user logs in, on each platform (spec 12; platform-neutral).
+"""Starting wb-host when the user logs in, on each platform (spec 12).
 
-wb-host runs game clients that open GPU windows, so it must live in the user's desktop session, never as a
-system service. Each platform has its own way to start a program at login:
+wb-host runs game clients that open GPU windows, so on a workstation it lives in the user's desktop session, never
+as a system service. Each platform has its own way to start a program at login:
 
 | platform | how                                                    |
 |----------|--------------------------------------------------------|
-| windows  | a Task Scheduler task, at logon, for the current user  |
 | linux    | a systemd --user unit, wanted by graphical-session.target (DISPLAY / WAYLAND_DISPLAY come with it) |
 | macos    | a launchd LaunchAgent in ~/Library/LaunchAgents, in the GUI session |
 
-Every backend starts the checkout's own launcher (bin/wb or bin\\wb.cmd), so nothing is installed and no global
-environment variable is set. ``plan`` returns what would be written and run; ``apply`` does it.
+Every backend starts the checkout's own launcher (bin/wb), so nothing is installed and no global environment
+variable is set. ``plan`` returns what would be written and run; ``apply`` does it.
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-TASK = "Workbench host runner"
 UNIT = "wb-host.service"
 LABEL = "cc.orthrus.wb-host"
 
@@ -44,39 +40,41 @@ class Plan:
         return "\n".join(lines)
 
 
-def _launcher(repo: Path, platform: str) -> Path:
-    return repo / "bin" / ("wb.cmd" if platform == "windows" else "wb")
+def _launcher(repo: Path) -> Path:
+    return repo / "bin" / "wb"
 
 
-def windowless_python() -> str:
-    """pythonw beside this interpreter (no console window), else the pyw launcher, else this interpreter."""
-    beside = Path(sys.executable).with_name("pythonw.exe")
-    if beside.exists():
-        return str(beside)
-    return shutil.which("pyw") or sys.executable
+def unit_file(home: Path | None = None) -> Path:
+    return Path(home or Path.home()) / ".config" / "systemd" / "user" / UNIT
 
 
-def powershell() -> str:
-    """Windows PowerShell ships with every Windows; PowerShell 7 (pwsh) is optional."""
-    return shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+def installed(home: Path | None = None) -> bool:
+    """Whether the host runner's unit is installed for this user."""
+    return unit_file(home).is_file()
+
+
+def exec_start(home: Path | None = None) -> str | None:
+    """The command the installed unit starts, or None when there is no unit."""
+    try:
+        text = unit_file(home).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return next((line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ExecStart=")), None)
+
+
+def restart() -> str:
+    """Restarts the installed unit; what happened, in words."""
+    if not installed():
+        return "no host runner unit is installed (wb host install --yes)"
+    done = subprocess.run(["systemctl", "--user", "restart", UNIT], capture_output=True, text=True)
+    return "restarted" if done.returncode == 0 else f"could not restart it: {(done.stderr or done.stdout).strip()}"
 
 
 def install_plan(repo: Path, platform: str, home: Path | None = None) -> Plan:
     home = Path(home or Path.home())
-    launcher = _launcher(repo, platform)
-    if platform == "windows":
-        python, script_file = windowless_python(), repo / "bin" / "wb-host.pyw"
-        script = (f"$a = New-ScheduledTaskAction -Execute '{python}' -Argument '\"{script_file}\"' -WorkingDirectory '{repo}'; "
-                  "$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
-                  "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
-                  "-ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; "
-                  f"Register-ScheduledTask -TaskName '{TASK}' -Action $a -Trigger $t -Settings $s -Force | Out-Null; "
-                  f"Start-ScheduledTask -TaskName '{TASK}'")
-        return Plan(platform, commands=[[powershell(), "-NoProfile", "-Command", script]],
-                    summary=f"Register the Task Scheduler task '{TASK}' for the current user: at logon run "
-                            f"{script_file} with {Path(python).name} (no console window)")
+    launcher = _launcher(repo)
     if platform == "linux":
-        unit = home / ".config" / "systemd" / "user" / UNIT
+        unit = unit_file(home)
         text = "\n".join([
             "[Unit]",
             "Description=Workbench host runner (wb host serve)",
@@ -128,14 +126,10 @@ def install_plan(repo: Path, platform: str, home: Path | None = None) -> Plan:
 
 def uninstall_plan(repo: Path, platform: str, home: Path | None = None) -> Plan:
     home = Path(home or Path.home())
-    if platform == "windows":
-        return Plan(platform, commands=[[powershell(), "-NoProfile", "-Command",
-                                         f"Unregister-ScheduledTask -TaskName '{TASK}' -Confirm:$false"]],
-                    summary=f"Remove the Task Scheduler task '{TASK}'")
     if platform == "linux":
         return Plan(platform, commands=[["systemctl", "--user", "disable", "--now", UNIT]],
                     summary=f"Disable and remove the systemd user unit {UNIT}",
-                    files={home / ".config" / "systemd" / "user" / UNIT: ""})
+                    files={unit_file(home): ""})
     if platform == "macos":
         plist = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
         uid = str(os.getuid()) if hasattr(os, "getuid") else "$UID"

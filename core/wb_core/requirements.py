@@ -30,7 +30,7 @@ def find_jdks(settings: Settings) -> dict[str, str]:
         if not root.is_dir():
             continue
         for home in sorted(root.iterdir()):
-            java = home / "bin" / ("java.exe" if os.name == "nt" else "java")
+            java = home / "bin" / "java"
             if not java.exists():
                 continue
             name = home.name

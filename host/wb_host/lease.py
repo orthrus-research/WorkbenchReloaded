@@ -1,7 +1,7 @@
 """The GPU lease: one lock file and a folder of lanes that every GPU user on the machine follows (spec S19).
 
 - The lease is the OS lock on byte 0 of the lock file; the owner is JSON from byte 1.
-- Checks never take the lock: on Windows they read byte 0, which the holder's lock makes unreadable.
+- Checks take the lock and release it at once: a held lease refuses them, so they know it is held.
 - Workbench takes its turn as the lane ``workbench`` in the coordination folder, with the queue's rule:
   the lease must have been free for the cooldown, and no live lane may be running or have waited longer.
 - Launchers under a Workbench job join the held lease through WB_TURN_TOKEN (the owner's turnToken), or through
@@ -17,10 +17,10 @@ lock, ``[runner] token_env`` and ``lane_env`` (and ``[lab] env``) the extra vari
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -57,13 +57,6 @@ def occupied(path: Path) -> bool:
     except OSError:
         return False
     with stream:
-        if sys.platform == "win32":
-            try:
-                stream.read(1)
-                return False
-            except OSError:
-                return True
-        import fcntl
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -86,17 +79,14 @@ class Lease:
     def __init__(self, path: Path, owner_info: dict):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.stream = os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600), "r+b", buffering=0)
+        # Group read-write: on a shared machine every GPU user opens this one lock, and its folder (setgid, the
+        # GPU users' group) gives the file that group.
+        self.stream = os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o660), "r+b", buffering=0)
         try:
             if os.path.getsize(self.path) == 0:
                 self.stream.write(b" ")
             self.stream.seek(0)
-            if sys.platform == "win32":
-                import msvcrt
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.stream.close()
             raise
@@ -116,12 +106,7 @@ class Lease:
             pass
         self.stream.seek(0)
         try:
-            if sys.platform == "win32":
-                import msvcrt
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(self.stream.fileno(), fcntl.LOCK_UN)
         finally:
             self.stream.close()
 
@@ -178,21 +163,6 @@ def _pid_alive(pid) -> bool:
         return False
     if pid <= 0:
         return False
-    if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return ctypes.get_last_error() == 5  # access denied: it exists
-        try:
-            code = wintypes.DWORD()
-            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return True
-            return code.value == 259  # STILL_ACTIVE: an exited process's handle may still open
-        finally:
-            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -406,13 +376,10 @@ def leave(coordination: Path, lane: str):
 
 
 def stop_tree(process: subprocess.Popen):
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
-    else:
-        try:
-            os.killpg(process.pid, 9)
-        except OSError:
-            process.kill()
+    try:
+        os.killpg(process.pid, 9)
+    except OSError:
+        process.kill()
 
 
 def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note: str = "", limit: float = LIMIT,
@@ -483,9 +450,8 @@ def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note:
         env.update({name: token for name in [TOKEN_ENV, *token_env]})
         env.update({name: lane for name in [LANE_ENV, *lane_env]})
         env.update({"WB_LEASE_FILE": str(lock), "WB_COORDINATION_DIR": str(coordination)})
-        flags = {"start_new_session": True} if os.name != "nt" else {}
         try:
-            process = subprocess.Popen(list(command), env=env, **flags)
+            process = subprocess.Popen(list(command), env=env, start_new_session=True)
         except OSError as error:
             log(f"{stamp()} cannot start {command[0]}: {error}")
             return 127
@@ -512,26 +478,15 @@ def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note:
 
 
 def detach(argv: list[str], coordination: Path, lane: str, cwd: Path | None = None) -> dict:
-    """Runs ``argv`` (a ``wb gpu run`` without --detach) as a process of its own that outlives the shell: no console,
-    a new process group, and out of the shell's job where the job allows it. Its log is in <coordination>/logs."""
+    """Runs ``argv`` (a ``wb gpu run`` without --detach) as a process of its own that outlives the shell: a session
+    of its own, with no terminal. Its log is in <coordination>/logs."""
     logs = Path(coordination) / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / f"{lane_name(lane)}-{time.strftime('%Y%m%d-%H%M%S')}.log"
-    flags = 0
-    if sys.platform == "win32":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     with open(log, "w", encoding="utf-8") as stream:
-        def launch(creationflags: int) -> subprocess.Popen:
-            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                                    cwd=str(cwd) if cwd else None, close_fds=True, creationflags=creationflags,
-                                    start_new_session=sys.platform != "win32")
-        try:
-            process = launch(flags | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0))
-            breakaway = sys.platform == "win32"
-        except OSError:  # the shell's job allows no breakaway: the turn still has no console to lose
-            process = launch(flags)
-            breakaway = False
-    return {"detached": process.pid, "log": str(log), "left_job": breakaway}
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                                   cwd=str(cwd) if cwd else None, close_fds=True, start_new_session=True)
+    return {"detached": process.pid, "log": str(log)}
 
 
 def paths(settings) -> tuple[Path, Path, dict]:

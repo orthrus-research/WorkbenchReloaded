@@ -448,13 +448,8 @@ def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedP
 
 
 def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
-    """A docker command of this machine's engine. One that died without a word with a Windows NTSTATUS never started
-    (wsl.exe, now and then, under load), so it is tried once more; a failure names its exit code."""
+    """A docker command of this machine's engine; a failure names its exit code."""
     done = _run_docker(args, timeout)
-    if done.returncode != 0 and ci.silent_start_failure(done.returncode, (done.stdout or "") + (done.stderr or "")):
-        ctx.log.info(f"docker {args[0]} did not start ({ci.exit_text(done.returncode)}, no output); trying again")
-        time.sleep(1)
-        done = _run_docker(args, timeout)
     if check and done.returncode != 0:
         said = (done.stderr or done.stdout or "").strip()[-400:]
         raise EnvironmentProblem(f"docker {' '.join(args[:2])} failed ({ci.exit_text(done.returncode)})"
@@ -490,15 +485,9 @@ def _isolated_env(empty_config: Path) -> dict:
 
 
 def _git(ctx: Context, args: list[str], check: bool = True, env: dict | None = None) -> str:
-    """git, for the sandbox's mirror and clone. One that died without a word with a Windows NTSTATUS never started
-    (a session out of resources does this now and then), so it is tried once more; a failure names its exit code."""
-    def once():
-        return subprocess.run(["git", *args], capture_output=True, text=True,
-                              env={**os.environ, **ci.GIT_SAFE, **(env or {})})
-    done = once()
-    if done.returncode != 0 and ci.silent_start_failure(done.returncode, (done.stdout or "") + (done.stderr or "")):
-        time.sleep(1)
-        done = once()
+    """git, for the sandbox's mirror and clone; a failure names its exit code."""
+    done = subprocess.run(["git", *args], capture_output=True, text=True,
+                          env={**os.environ, **ci.GIT_SAFE, **(env or {})})
     if check and done.returncode != 0:
         said = (done.stderr or done.stdout or "").strip()[-400:]
         raise EnvironmentProblem(f"git {args[0] if args[0] != '--git-dir' else args[2]} failed "
