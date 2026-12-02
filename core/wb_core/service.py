@@ -213,7 +213,8 @@ class Workbench:
                 self.aliases[alias] = name
 
     # The parts of the settings the running service was built around: a change to one needs a restart.
-    FIXED = ("api", "host", "state", "logging", "config", "image", "jdks")
+    # Parking is one of them: a module's startup hook runs only at start, so one unparked by a reload would skip it.
+    FIXED = ("api", "host", "state", "logging", "config", "image", "jdks", "modules")
 
     def reload_config(self) -> dict:
         """Re-reads the config folders. Module config, schedules, quotes and the budget apply to jobs that start from
@@ -619,9 +620,10 @@ class Workbench:
             self.hub.info(f"its host run {run} was not cancelled here ({error}); the runner ends it itself", job=job)
 
     def run_startup_hooks(self):
-        """Module startup hooks run before any new work, e.g. destroying rentals no running job holds."""
+        """Module startup hooks run before any new work, e.g. destroying rentals no running job holds. A parked module's
+        does not: the machine runs nothing of it."""
         for module in self.modules.values():
-            if not module.startup:
+            if not module.startup or module.name in self.settings.parked:
                 continue
             fake = Entry(module, Command(module=module.name, name="startup", summary="", handler=module.startup,
                                          version=module.version), None)
@@ -845,6 +847,7 @@ class Workbench:
 
     def _schedule_loop(self):
         due: dict[str, float] = {}
+        parked_told: set[str] = set()  # schedules passed over for a parked module, said once each
         for name, schedule in self.settings.schedules.items():
             if schedule["enabled"]:
                 due[name] = time.time() + 5
@@ -855,6 +858,14 @@ class Workbench:
                 due[name] = time.time() + schedule["every"]
                 command = schedule["command"]
                 entry = self.registry.get(command)
+                if entry is not None and entry.module.name in self.settings.parked:
+                    # A shared schedule (a market poller, a gate runner) for a module this machine parks: not this
+                    # machine's to run, which is no error.
+                    if name not in parked_told:
+                        parked_told.add(name)
+                        self.hub.info(f"schedule {name}: {command}'s module {entry.module.name} is parked here; "
+                                      "not run")
+                    continue
                 if entry is None or entry.command.spends or not entry.command.schedulable:
                     self.hub.error(f"schedule {name}: {command} cannot be scheduled")
                     continue

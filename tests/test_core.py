@@ -947,5 +947,75 @@ class Backup(unittest.TestCase):
             shutil.rmtree(restore, ignore_errors=True)
 
 
+class Parking(unittest.TestCase):
+    """A machine parks the modules it does not run ([core.modules] park): their manifests and config are still read,
+    but their commands are inactive and say why, their startup hooks and schedules do not run, and a module that
+    requires a parked one is inactive with it."""
+
+    PARK = "park = ['jar', 'vast', 'not-a-module']"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = Daemon(f"[core.modules]\n{cls.PARK}\n",
+                       files={"schedules.toml": "[market]\ncommand = 'vast.market'\nevery = '1m'\n"}).start()
+        cls.c = cls.d.client
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.stop()
+
+    def test_a_parked_modules_commands_are_inactive_and_say_why(self):
+        commands = {c["name"]: c for c in self.c.commands()}
+        audit = commands["jar.audit"]
+        self.assertFalse(audit["active"])
+        self.assertEqual((audit["reasons"][0]["kind"], audit["reasons"][0]["name"]), ("parked", "jar"))
+        self.assertIn("[core.modules] park", audit["reasons"][0]["fix"])
+        proof = commands["mixin.remap-proof"]  # requires the jar module, which is parked
+        self.assertFalse(proof["active"])
+        self.assertIn("module", [r["kind"] for r in proof["reasons"]])
+        self.assertTrue(commands["selftest.echo"]["active"])
+        refused = self.c.submit("jar.audit", {"argv": ["--help"]}).result(timeout=30)
+        self.assertEqual(refused.outcome, "environment")
+        self.assertEqual(refused["reasons"][0]["kind"], "parked")
+
+    def test_a_parked_modules_startup_hook_does_not_run(self):
+        self.assertNotIn("vast", self.d.workbench.hooks)
+        plain = Daemon().start()
+        try:
+            self.assertIn("vast", plain.workbench.hooks)  # the hook the parked machine passed over
+        finally:
+            plain.stop()
+
+    def test_a_schedule_for_a_parked_module_is_not_run(self):
+        time.sleep(8)  # the first round is due 5 s after start, and the loop looks every 2 s
+        ran = self.d.workbench.db.one("SELECT count(*) AS n FROM job WHERE command = 'vast.market'")["n"]
+        self.assertEqual(ran, 0)
+
+    def test_a_name_this_release_lacks_is_a_warning(self):
+        said = [w for w in self.d.settings.warnings if "not-a-module" in w]
+        self.assertEqual(len(said), 1, self.d.settings.warnings)
+        self.assertIn("passed over", said[0])
+
+    def test_a_change_to_parking_needs_a_restart(self):
+        d = self.d
+
+        def reloader():
+            fresh = resolve(wbconfig.load(d.config_dir, required=True), {m.name: m.config for m in d.modules})
+            fresh.core["api"]["port"] = d.port
+            return fresh
+        d.workbench.reloader = reloader
+        main_file = d.config_dir / "workbench.toml"
+        original = main_file.read_text(encoding="utf-8")
+        try:
+            main_file.write_text(original.replace(self.PARK, "park = ['jar']"), encoding="utf-8")
+            with self.assertRaises(WbError) as raised:
+                self.c.reload_config()
+            self.assertIn("core.modules", str(raised.exception))
+            self.assertIn("vast", d.workbench.settings.parked)  # nothing changed
+        finally:
+            main_file.write_text(original, encoding="utf-8")
+            d.workbench.reloader = None
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,12 @@
 
 ## 0.1.0 (unreleased)
 
+- A machine parks the modules it has no use for: `[core.modules] park = [...]`. A parked module's manifest and
+  config are still read (so a shared layer may configure it), but its commands are inactive with the setting as
+  their reason, a module that requires it is inactive with it, its startup hook and schedules do not run (a schedule
+  is passed over with one line in the log, not an error each round), and the host runner refuses its routines,
+  reading the config again first so unparking it needs no runner restart. A name the release lacks is a warning; a
+  change to the list needs `wb restart`, since startup hooks run only at start.
 - Seven defects a Linux host showed, found running the suite and an instance there: `bin/wb` is committed
   executable (it was `100644`, so every unit, shim, hook and MCP entry that ran it was refused on Linux); the
   entrypoint gives every folder it makes in an rw root to Workbench's user, not only the last (`mkdir -p` left the

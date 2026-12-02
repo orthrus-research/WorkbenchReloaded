@@ -35,6 +35,12 @@ CORE = {
                 "summary": "where the daemon keeps its database, jobs and logs; run natively, the default is the "
                            "user's own state folder"},
     },
+    "modules": {
+        "park": {"type": "list", "items": "string", "default": [],
+                 "summary": "modules this machine does not run: their manifests and config are still read, but their "
+                            "commands are inactive, their startup hooks and schedules do not run and the host runner "
+                            "refuses their routines; a change needs a restart"},
+    },
     "budget": {
         "cpu_cores": {"type": "float", "optional": True, "min": 0.5},
         "mem_gb": {"type": "float", "optional": True, "min": 0.5},
@@ -175,6 +181,11 @@ class Settings:
     warnings: list[str] = field(default_factory=list)  # old keys still read, each with what replaced it
 
     @property
+    def parked(self) -> set[str]:
+        """The modules this machine does not run ([core.modules] park)."""
+        return set((self.core.get("modules") or {}).get("park") or [])
+
+    @property
     def state_dir(self) -> Path:
         if os.environ.get("WB_STATE_DIR"):
             return Path(os.environ["WB_STATE_DIR"])
@@ -297,9 +308,16 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
         modules["ci"]["projects_root"] = workspace["root"]  # the one place relative repos resolve from
     lab = check_lab(values.get("lab"), config)
     _out_folders(config, roots, modules)
+    warnings = wbconfig.deprecations(config)
+    if module_schemas:
+        # A name this release does not have (misspelt, or a module a newer release adds) parks nothing: said, not
+        # refused, so a shared layer can park a module older releases lack.
+        warnings += [f"{_where(config, 'core.modules.park')}[core.modules] park names {name}, which this release "
+                     "does not have; it is passed over"
+                     for name in core["modules"]["park"] if name not in module_schemas]
     return Settings(config=config, core=core, roots=roots, secrets=secrets, schedules=schedules,
                     modules=modules, runner=runner, workspace=workspace, lab=lab, paths=paths,
-                    warnings=wbconfig.deprecations(config))
+                    warnings=warnings)
 
 
 def _out_folders(config: wbconfig.Config, roots: list[Root], modules: dict[str, dict]) -> None:
