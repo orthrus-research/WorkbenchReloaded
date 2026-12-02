@@ -36,6 +36,14 @@ set -eu
 # so whatever the daemon writes in them afterwards, with its ordinary umask, is behind a folder steps cannot enter; an
 # entry this list does not know is closed at the next start. No umask change: the allowed folders are meant to be
 # readable, and the private ones are closed by their folder, not by each file's mode.
+# Makes folder $1 and each missing one above it, one at a time, each given to $uid:$gid as it is made; folders that
+# were there already are left as they are.
+owned_path() {
+  [ -e "$1" ] && return 0
+  owned_path "$(dirname "$1")" || return 1
+  mkdir "$1" && chown "${uid}:${gid}" "$1"
+}
+
 close_state() {
   state="$1"; owner="$2"; group="$3"
   chown "${owner}:${group}" "$state"
@@ -84,7 +92,9 @@ if [ "$(id -u)" = "0" ]; then
     -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
   set -f; ifs="$IFS"; IFS=:
   for dir in ${WB_OWNED_DIRS:-}; do
-    mkdir -p "$dir" 2>/dev/null || continue
+    # Every folder made on the way is the user's too: mkdir -p would leave the ones between the root and the folder
+    # root's, in the user's own root on the host (a Linux bind mount keeps owners), where they could not remove them.
+    owned_path "$dir" 2>/dev/null || continue
     find "$dir" \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
   done
   IFS="$ifs"; set +f
