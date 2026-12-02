@@ -24,6 +24,20 @@ def default_outbox(inbox: Path) -> Path:
     return inbox.with_name(inbox.name.replace("inbox", "outbox"))
 
 
+def _take_back(request: Path, seconds: float = 2.0) -> bool:
+    """Removes a request nobody answered. A client reading it at that moment holds it open, and Windows refuses to
+    remove an open file: tried again for a little while. Whether it is gone."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            request.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
 def send(ctx: Context, inbox: str, action: str, args: dict, timeout: float, outbox: str | None = None):
     if action not in ACTIONS:
         raise ParamError(f"action: {action!r} is none of {', '.join(ACTIONS)}")
@@ -42,9 +56,9 @@ def send(ctx: Context, inbox: str, action: str, args: dict, timeout: float, outb
     while not answer.is_file():
         ctx.check_cancel()
         if time.monotonic() >= deadline:
-            request.unlink(missing_ok=True)
+            left = "" if _take_back(request) else f"; the request is still in {ctx.host_path(inbox_path)}, held open"
             ctx.finding(f"no answer to {action} within {timeout:g} s: is the client running with -Dwb.driver=true, "
-                        f"and its outbox {ctx.host_path(outbox_path)}?")
+                        f"and its outbox {ctx.host_path(outbox_path)}?{left}")
             return {"answer": None}
         time.sleep(0.2)
     reply = json.loads(answer.read_text(encoding="utf-8"))

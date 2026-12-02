@@ -446,9 +446,17 @@ def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedP
 
 
 def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
+    """A docker command of this machine's engine. One that died without a word with a Windows NTSTATUS never started
+    (wsl.exe, now and then, under load), so it is tried once more; a failure names its exit code."""
     done = _run_docker(args, timeout)
+    if done.returncode != 0 and ci.silent_start_failure(done.returncode, (done.stdout or "") + (done.stderr or "")):
+        ctx.log.info(f"docker {args[0]} did not start ({ci.exit_text(done.returncode)}, no output); trying again")
+        time.sleep(1)
+        done = _run_docker(args, timeout)
     if check and done.returncode != 0:
-        raise EnvironmentProblem(f"docker {args[0]} failed: {(done.stderr or done.stdout).strip()[-400:]}")
+        said = (done.stderr or done.stdout or "").strip()[-400:]
+        raise EnvironmentProblem(f"docker {' '.join(args[:2])} failed ({ci.exit_text(done.returncode)})"
+                                 + (f": {said}" if said else ", with no output"))
     return done
 
 
