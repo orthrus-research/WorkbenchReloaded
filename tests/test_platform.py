@@ -164,6 +164,24 @@ class ToolPaths(unittest.TestCase):
         self.assertEqual(adapter._translate(Ctx(), argv),
                          ["compare", "/mnt/home/ref", "--profile=/mnt/home/p.json", "/mnt/d/cand", "/opt/jdk/26", "x"])
 
+    def test_a_posix_path_under_no_root_is_refused_unless_it_is_the_images(self):
+        """On a Linux host a host path and a container path look alike: one under no root could name the state, the
+        config or a secret, so only the image's own read-only /opt passes through."""
+        sys.path.insert(0, str(REPO / "modules" / "tools"))
+        from wb_core.module import ParamError
+        from wb_tools import adapter
+
+        class Ctx:
+            spec = {"roots": [{"name": "work", "host": "/srv/work", "container": "/mnt/work", "mode": "ro"}]}
+        self.assertEqual(adapter._translate(Ctx(), ["/opt/jdk/26/bin/java", "/opt/wb/release", "/srv/work/a.jar"]),
+                         ["/opt/jdk/26/bin/java", "/opt/wb/release", "/mnt/work/a.jar"])
+        for outside in ("/var/lib/wb/db/wb.sqlite", "/run/wb/secrets/wb_token", "--key=/etc/shadow", "/opt/../etc/x",
+                        "/optional/x"):
+            with self.assertRaises(ParamError, msg=outside):
+                adapter._translate(Ctx(), [outside])
+        # Machine config's tool_env (a scrub's terms file in the config folder) is not the caller's: it passes as given.
+        self.assertEqual(adapter._env_value(Ctx(), "/run/wb/config/scrub-rules.toml"), "/run/wb/config/scrub-rules.toml")
+
 
 class Startup(unittest.TestCase):
     def test_each_platform_starts_the_launcher_in_the_desktop_session(self):

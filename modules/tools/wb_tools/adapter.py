@@ -33,9 +33,10 @@ PROJECT_CODE = {"actions", "receipt"}
 
 
 def _translate(ctx: Context, argv: list[str]) -> list[str]:
-    """Every absolute path in the arguments is tried against the roots, on any host OS. A Windows path under no
-    root cannot exist in the container, so it is refused; a POSIX path under no root may be a container path
-    (/opt/jdk/26), so it passes through unchanged."""
+    """Every absolute path in the arguments, all of them the caller's, is tried against the roots, on any host OS. A
+    path under no root is refused unless it is the image's own, read-only under SYSTEM (a JDK, /opt/jdk/26, or the
+    release): on a Linux host a host path and a container path look alike, and passing one through let a caller name
+    the state, the config or a secret (/var/lib/wb, /run/wb) and have a tool read it."""
     from wb_core.paths import PathError, PathMap
     from wb_core.settings import Root
     roots = [Root(**r) for r in ctx.spec.get("roots", [])]
@@ -49,10 +50,22 @@ def _translate(ctx: Context, argv: list[str]) -> list[str]:
             try:
                 value = mapping.resolve(value).container
             except PathError as error:
-                if _WINDOWS.match(value):
+                if _WINDOWS.match(value) or not _system(value):
                     raise ParamError(str(error)) from None
         out.append(f"{prefix}{eq}{value}" if eq else value)
     return out
+
+
+SYSTEM = ("/opt",)  # what the image itself holds, read-only: its JDKs and Workbench's release
+
+
+def _system(path: str) -> bool:
+    """Whether ``path`` is under SYSTEM, naming no parent folder."""
+    import posixpath
+    if ".." in path.split("/"):
+        return False
+    normal = posixpath.normpath(path)
+    return any(normal == folder or normal.startswith(folder + "/") for folder in SYSTEM)
 
 
 def _env_value(ctx: Context, value: str) -> str:
