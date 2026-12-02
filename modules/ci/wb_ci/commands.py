@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -167,20 +168,41 @@ def _host_repo(ctx: Context, name: str, repo: str) -> str:
     return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
 
 
+# Whether the processes this module starts are Windows processes. A Windows exit code may be an NTSTATUS; on Linux
+# and macOS a negative return code is the signal that ended the process (subprocess's -N), never a status.
+WINDOWS = os.name == "nt"
+# The signals whose numbers Linux and macOS share, for naming one where this Python's own table lacks it.
+POSIX_SIGNALS = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 13: "SIGPIPE",
+                 14: "SIGALRM", 15: "SIGTERM"}
+
+
+def _signal_name(number: int) -> str | None:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return POSIX_SIGNALS.get(number)
+
+
 def exit_text(code: int | None) -> str:
     """An exit code as a person reads it: a Windows NTSTATUS (a process that could not start or was ended, such as
-    0xC0000142 when a DLL could not initialise) in hex, any other in decimal."""
+    0xC0000142 when a DLL could not initialise) in hex; elsewhere a process ended by a signal by the signal's name;
+    any other in decimal."""
     if code is None:
         return "no exit code"
+    if code < 0 and not WINDOWS:
+        name = _signal_name(-code)
+        return f"ended by {name}" if name else f"ended by signal {-code}"
     if code < 0:
         code &= 0xFFFFFFFF
-    return f"exit 0x{code:08X}" if code >= 0xC0000000 else f"exit {code}"
+    return f"exit 0x{code:08X}" if WINDOWS and code >= 0xC0000000 else f"exit {code}"
 
 
 def silent_start_failure(code: int | None, output: str) -> bool:
     """Whether a tool died without a word with a Windows NTSTATUS: a start that failed (a session out of resources
-    does this to a process now and then), worth one more try, unlike anything the tool itself reported."""
-    if code is None or output.strip():
+    does this to a process now and then), worth one more try, unlike anything the tool itself reported. Only a
+    Windows process can: elsewhere a silent negative code is a signal (a kill, the out-of-memory killer), which
+    another try would not mend."""
+    if not WINDOWS or code is None or output.strip():
         return False
     return (code & 0xFFFFFFFF) >= 0xC0000000
 

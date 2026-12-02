@@ -242,7 +242,13 @@ class EgressOrder(unittest.TestCase):
 
 class GitFailures(unittest.TestCase):
     """A git that fails says how: the exit code (a Windows NTSTATUS in hex), and the base's jobs file is "missing"
-    only when git says the path is not in the commit; any other failure is tried again, then the machine's problem."""
+    only when git says the path is not in the commit; any other failure is tried again, then the machine's problem.
+    These are a Windows host's processes, whatever host runs the tests."""
+
+    def setUp(self):
+        windows = mock.patch.object(sandbox.ci, "WINDOWS", True)
+        windows.start()
+        self.addCleanup(windows.stop)
 
     def test_an_exit_code_reads_as_a_person_would(self):
         self.assertEqual(sandbox.ci.exit_text(128), "exit 128")
@@ -328,6 +334,44 @@ class GitFailures(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertIn("exit 128", str(caught.exception))
         self.assertIn("unable to read", str(caught.exception))
+
+
+class PosixFailures(unittest.TestCase):
+    """On Linux and macOS a negative return code is the signal that ended the process: it is said by name, and never
+    taken for a Windows start that failed, so a git or docker killed without a word is not run again."""
+
+    def setUp(self):
+        posix = mock.patch.object(sandbox.ci, "WINDOWS", False)
+        posix.start()
+        self.addCleanup(posix.stop)
+
+    def test_a_signal_reads_by_its_name(self):
+        self.assertEqual(sandbox.ci.exit_text(-9), "ended by SIGKILL")
+        self.assertEqual(sandbox.ci.exit_text(-15), "ended by SIGTERM")
+        self.assertEqual(sandbox.ci.exit_text(-200), "ended by signal 200")
+        self.assertEqual(sandbox.ci.exit_text(128), "exit 128")
+        self.assertEqual(sandbox.ci.exit_text(3221225794), "exit 3221225794")  # no NTSTATUS outside Windows
+
+    def test_a_silent_kill_is_not_a_start_that_failed(self):
+        for code in (-9, -1073741502, 3221225794):
+            self.assertFalse(sandbox.ci.silent_start_failure(code, ""), code)
+
+    def test_a_killed_git_or_docker_runs_once(self):
+        from types import SimpleNamespace
+        from wb_core.module import EnvironmentProblem
+        killed = subprocess.CompletedProcess(["git"], -9, "", "")
+        with mock.patch.object(sandbox.time, "sleep"), \
+                mock.patch.object(sandbox.subprocess, "run", return_value=killed) as run:
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._git(None, ["rev-parse", "HEAD"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(str(caught.exception), "git rev-parse failed (ended by SIGKILL), with no output")
+        ctx = SimpleNamespace(log=SimpleNamespace(info=lambda *a, **k: None))
+        with mock.patch.object(sandbox.time, "sleep"), \
+                mock.patch.object(sandbox, "_run_docker", return_value=killed) as run:
+            with self.assertRaises(EnvironmentProblem):
+                sandbox._docker(ctx, ["volume", "create", "v"])
+        self.assertEqual(run.call_count, 1)
 
 
 class Verdicts(unittest.TestCase):
