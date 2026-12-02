@@ -1,0 +1,12 @@
+# [modules.share]: a team's shared space. A space is a bucket of an S3-compatible service; none is built in, and a
+# space is reached only with an access key a machine holds of its own (named in secrets.toml), so a space configured
+# here is no use to a machine without one. See modules/share/README.md.
+#
+# space = "team"            # the space a command uses when it names none
+# member = "<your name>"    # recorded on each file you put; set it on each machine, not in a shared layer
+#
+# [modules.share.spaces.team]
+# base_url = "https://<account id>.r2.cloudflarestorage.com"
+# bucket = "<bucket>"
+# key_id_secret = "share_key_id"    # the secret holding this machine's access key id
+# secret = "share_secret"           # the secret holding its secret access key
