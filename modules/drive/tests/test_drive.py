@@ -831,6 +831,26 @@ class AgentSend(unittest.TestCase):
         self.assertIn("no answer to quit", ctx.findings[0])
         self.assertEqual(list(self.inbox.glob("*.json")), [])  # the unanswered request is taken back
 
+    def test_a_request_held_open_as_it_is_taken_back_is_tried_again(self):
+        # a client reading the request when the wait runs out holds it open, and Windows refuses to remove it then
+        from unittest import mock
+        from wb_drive import agent
+        real = Path.unlink
+        refusals = iter([PermissionError(32, "being used by another process")] * 2)
+
+        def unlink(path, missing_ok=False):
+            if path.suffix == ".json" and path.parent == self.inbox:
+                error = next(refusals, None)
+                if error is not None:
+                    raise error
+            return real(path, missing_ok=missing_ok)
+        with mock.patch.object(Path, "unlink", unlink), mock.patch.object(agent.time, "sleep"):
+            ctx, result = self.send("quit", timeout=0.3)
+        self.assertIsNone(result["answer"])
+        self.assertIn("no answer to quit", ctx.findings[0])
+        self.assertNotIn("held open", ctx.findings[0])
+        self.assertEqual(list(self.inbox.glob("*.json")), [])
+
     def test_requests_it_cannot_send_are_refused(self):
         from wb_core.module import ParamError
         with self.assertRaises(ParamError):

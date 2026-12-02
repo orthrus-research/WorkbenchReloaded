@@ -2,6 +2,9 @@
 
 ## 0.1.0 (unreleased)
 
+- `drive.send` takes back a request nobody answered even when the client is reading it at that moment: Windows
+  refuses to remove an open file, so it tries again for up to two seconds, and says so in the finding if the
+  request stays, instead of failing with a `PermissionError`.
 - A sandboxed run's docker command that dies without a word with a Windows NTSTATUS (it never started, which
   `wsl.exe` does now and then under load) is tried once more, as `git` is; a docker failure names its exit code,
   and says when there was no output, instead of ending in an empty "docker volume failed:".
