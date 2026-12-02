@@ -254,6 +254,78 @@ class Engines(unittest.TestCase):
         self.assertEqual(ROOTLESS.label, "workstation/wb/docker-rootless")
 
 
+class ServerUnits(unittest.TestCase):
+    """A server's instance as system units: the core, a headless display and the host runner on it."""
+
+    def server(self, **kw):
+        from wb_host import units
+        return units.Server(instance="lab2", config=Path("/etc/wb"), release=Path("/opt/wb/lab2/current"), **kw)
+
+    def test_each_part_is_a_unit_of_the_instance_with_its_paths_written_out(self):
+        from wb_host import units
+        root = Path(tempfile.mkdtemp())
+        plan = units.server_plan(self.server(), root)
+        names = sorted(p.relative_to(root).as_posix() for p in plan.files)
+        self.assertEqual(names, ["etc/systemd/system/wb-core@lab2.service",  # scrub: allow
+                                 "etc/systemd/system/wb-display@lab2.service",  # scrub: allow
+                                 "etc/systemd/system/wb-host@lab2.service",  # scrub: allow
+                                 "etc/sysusers.d/wb.conf", "etc/tmpfiles.d/wb.conf", "etc/wb/xorg-lab2.conf"])
+        core = plan.files[root / "etc/systemd/system/wb-core@lab2.service"]  # scrub: allow
+        self.assertIn("ExecStart=/opt/wb/lab2/current/bin/wb up --foreground", core)
+        self.assertIn("ExecStop=/opt/wb/lab2/current/bin/wb down", core)
+        self.assertIn("Environment=WB_INSTANCE=lab2", core)
+        self.assertIn("StateDirectory=wb-lab2", core)  # /var/lib/wb-lab2: the run folder of wb.deployment
+        self.assertIn("SupplementaryGroups=docker", core)
+        host = plan.files[root / "etc/systemd/system/wb-host@lab2.service"]  # scrub: allow
+        self.assertIn("Requires=wb-display@lab2.service", host)  # scrub: allow
+        self.assertIn("Environment=DISPLAY=:90", host)
+        self.assertIn("SupplementaryGroups=video render wb-gpu wb", host)
+        self.assertIn("ExecStart=/opt/wb/lab2/current/bin/wb host serve", host)
+        self.assertEqual(plan.commands[-1], ["systemctl", "enable", "--now", "wb-display@lab2.service",  # scrub: allow
+                                             "wb-core@lab2.service", "wb-host@lab2.service"])  # scrub: allow
+        self.assertIn("d /var/lib/wb-gpu 2775 root wb-gpu -", plan.files[root / "etc/tmpfiles.d/wb.conf"])
+
+    def test_the_display_is_xorg_on_the_gpu_or_xvfb(self):
+        from wb_host import units
+        xorg = units.display_unit(self.server())
+        self.assertIn("ExecStart=/usr/bin/Xorg :90 -config /etc/wb/xorg-lab2.conf", xorg)
+        self.assertIn('Option "AllowEmptyInitialConfiguration" "true"', units.xorg_conf(self.server()))
+        xvfb = units.server_plan(self.server(headless="xvfb", display=7), Path(tempfile.mkdtemp()))
+        text = "".join(xvfb.files.values())
+        self.assertIn("ExecStart=/usr/bin/Xvfb :7 -screen 0 1920x1080x24", text)
+        self.assertNotIn("xorg-lab2.conf", " ".join(str(p) for p in xvfb.files))
+        with self.assertRaises(ValueError):
+            units.server_plan(self.server(headless="wayland"))
+
+    def test_podman_needs_no_docker_group(self):
+        from wb_host import units
+        core = units.core_unit(self.server(engine="podman"))
+        self.assertNotIn("docker", core)
+        self.assertIn("After=network-online.target podman.socket", core)
+
+    def test_uninstall_keeps_the_users_and_the_state(self):
+        from wb_host import units
+        root = Path(tempfile.mkdtemp())
+        plan = units.server_uninstall_plan(self.server(), root)
+        self.assertEqual(plan.commands[0], ["systemctl", "disable", "--now", "wb-host@lab2.service",  # scrub: allow
+                                            "wb-core@lab2.service", "wb-display@lab2.service"])  # scrub: allow
+        self.assertFalse(any("sysusers" in str(p) or "tmpfiles" in str(p) for p in plan.files))
+
+    def test_a_servers_core_makes_the_host_token_its_runner_reads(self):
+        base = Path(tempfile.mkdtemp())
+        (base / "config").mkdir()
+        (base / "config" / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n",
+                                                        encoding="utf-8")
+        with mock.patch.dict(os.environ, {"WB_RUN": str(base / "run"), "WB_RELEASES": str(base / "releases")}):
+            compose.write(wbconfig.load(base / "config"), deployment=SERVER)
+        for name in ("token", "host.token"):
+            self.assertEqual(stat.S_IMODE((base / "run" / name).stat().st_mode), 0o640, name)
+        workstation = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"WB_RUN": str(workstation / "run"), "WB_RELEASES": str(base / "releases")}):
+            compose.write(wbconfig.load(base / "config"), deployment=DOCKER)
+        self.assertFalse((workstation / "run" / "host.token").exists())  # wb-host, the same user, makes its own
+
+
 class ToolPaths(unittest.TestCase):
     def test_host_paths_are_translated_and_the_rest_refused(self):
         sys.path.insert(0, str(REPO / "modules" / "tools"))

@@ -86,6 +86,25 @@ Every command, where it runs and what it does: [docs/commands.md](docs/commands.
 
 The former standalone tools' commands kept their earlier names as aliases (`tools.jar-audit` runs `jar.audit`).
 
+## Deployment
+
+Workbench is deployed on Linux, as one of two kinds (`[core.deployment] kind`), each an instance of a name
+(`[core.deployment] instance`, default `wb`) on a container engine (`[core.deployment] engine`, default `auto`).
+
+| | workstation | server |
+|---|---|---|
+| config | `~/.config/wb` | `/etc/wb` (every user's, when they have no folder of their own) |
+| token, compose file, deploy records | `~/.config/wb/run` (0600) | `/var/lib/wb-<instance>/run` (0640, group `wb`) |
+| releases | `~/.local/share/wb/releases` | `/opt/wb/releases` |
+| lab home, GPU lease | `~/.local/share/wb/lab` | `/var/lib/wb-host/<instance>/lab`; one lease for every GPU user in `/var/lib/wb-gpu` |
+| started by | the engine (`unless-stopped`) and a `systemd --user` unit for wb-host, in the desktop session | system units `wb-core@<instance>`, `wb-display@<instance>` (Xorg on the GPU, or Xvfb) and `wb-host@<instance>` |
+
+The engine is Docker as root (the host's network), rootless Docker (a port on loopback; its RootlessKit must let
+containers reach the host's loopback, `DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`), rootless Podman
+(the host's network, `keep-id`) or Docker Desktop. `wb host install` shows what it would install for the kind, and
+`--yes` installs it; a server's units are root's (`sudo wb host install --yes`), with `[runner] display` and
+`[runner] headless` for the display game sessions run on. `wb up --foreground` is what `wb-core@<instance>` runs.
+
 ## CI
 
 `ci.run project=NAME` runs a project's checks (its `project.toml`; an older commit's `actions.toml`) from a clean clone, with every repository the jobs

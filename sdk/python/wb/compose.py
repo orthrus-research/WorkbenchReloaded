@@ -100,10 +100,10 @@ def write_secret_file(path: Path, value: str, mode: int = 0o600):
     os.chmod(path, mode & 0o640)  # past the umask
 
 
-def ensure_host_token(run: Path) -> Path:
+def ensure_host_token(run: Path, mode: int = 0o600) -> Path:
     path = run / "host.token"
     if not path.exists():
-        write_secret_file(path, pysecrets.token_urlsafe(32))
+        write_secret_file(path, pysecrets.token_urlsafe(32), mode=mode)
     return path
 
 
@@ -227,6 +227,10 @@ def write(config: wbconfig.Config, warnings: list | None = None, release: Path |
     run = wbconfig.run_folder(config)
     run.mkdir(parents=True, exist_ok=True)
     write_secret_file(run / "token", pysecrets.token_urlsafe(32), mode=deployment.token_mode())
+    if deployment.server:
+        # The host runner is a user of its own on a server, who reads the run folder but cannot write in it: the core
+        # makes its token, readable by the wb group the runner is in.
+        ensure_host_token(run, mode=deployment.token_mode())
     document = generate(config, run, deployment, warnings=warnings, code=code_source(config, release))
     service = document["services"]["wb"]
     if service.get("network_mode") == "host":

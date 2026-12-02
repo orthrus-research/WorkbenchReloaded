@@ -120,6 +120,11 @@ HOST_RUNNER = {
                          "summary": "the folder where every GPU user publishes its lane; defaults to "
                                     "<lab_home>/coordination, a server's /var/lib/wb-gpu/coordination"},
     "lane": {"type": "string", "default": "workbench", "summary": "Workbench's lane name in the coordination folder"},
+    "display": {"type": "int", "default": 90, "min": 1, "max": 999,
+                "summary": "a server's headless X display (:<n>) that wb-host runs game sessions on"},
+    "headless": {"type": "enum", "values": ["xorg", "xvfb"], "default": "xorg",
+                 "summary": "a server's headless display: xorg on the GPU (no monitor), or xvfb (software GL, for "
+                            "sessions that measure nothing on the GPU)"},
     "abandon_after": {"type": "duration", "default": "10m",
                       "summary": "a run the daemon has not asked about for this long is cancelled: the daemon that "
                                  "started it is gone, and nobody would see its result"},
