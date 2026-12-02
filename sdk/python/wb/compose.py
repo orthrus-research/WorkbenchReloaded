@@ -220,6 +220,9 @@ def write(config: wbconfig.Config, warnings: list | None = None, release: Path |
     run = folder / "run"
     run.mkdir(parents=True, exist_ok=True)
     write_secret_file(run / "token", pysecrets.token_urlsafe(32))
+    # The host runner's token is made here, not only by `wb host serve`: the compose file mounts it only if it is
+    # there, so a core started before its runner had none, and every host routine was refused with 401.
+    ensure_host_token(run)
     document = generate(config, run, warnings=warnings, code=code_source(config, release))
     service = document["services"]["wb"]
     if service.get("network_mode") == "host":

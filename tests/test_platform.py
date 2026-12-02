@@ -83,6 +83,21 @@ class Compose(unittest.TestCase):
         self.assertEqual(document["secrets"]["wb_token"]["file"], f"/engine{(self.run / 'token').as_posix()}")
         self.assertEqual(service["labels"]["cc.orthrus.wb.profile"], "windows/wsl")
 
+    def test_wb_up_makes_the_host_token_so_the_core_has_it_whichever_starts_first(self):
+        """The compose file mounts the host runner's token only if it exists; wb host serve made it, so a core started
+        before its runner had none and every host routine was refused with 401."""
+        from unittest import mock
+        (self.run / "token").unlink()
+        environment = {"WB_RELEASES": str(Path(tempfile.mkdtemp()) / "releases")}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(platform, "profile", return_value=platform.Profile("linux", "native")):
+            path, _ = compose.write(wbconfig.load(self.folder))
+            made = (self.run / "host.token").read_text(encoding="ascii")
+            document = __import__("json").loads(path.read_text(encoding="utf-8"))
+            self.assertIn("wb_host_token", document["secrets"])
+            compose.write(wbconfig.load(self.folder))  # a second wb up keeps the runner's token: the runner holds it
+        self.assertEqual((self.run / "host.token").read_text(encoding="ascii"), made)
+
     def test_wsl_engine_without_mirrored_networking_is_refused(self):
         from unittest import mock
         with mock.patch.object(platform, "wsl_networking", return_value="nat"):
@@ -164,6 +179,24 @@ class ToolPaths(unittest.TestCase):
         self.assertEqual(adapter._translate(Ctx(), argv),
                          ["compare", "/mnt/home/ref", "--profile=/mnt/home/p.json", "/mnt/d/cand", "/opt/jdk/26", "x"])
 
+    def test_a_posix_path_under_no_root_is_refused_unless_it_is_the_images(self):
+        """On a Linux host a host path and a container path look alike: one under no root could name the state, the
+        config or a secret, so only the image's own read-only /opt passes through."""
+        sys.path.insert(0, str(REPO / "modules" / "tools"))
+        from wb_core.module import ParamError
+        from wb_tools import adapter
+
+        class Ctx:
+            spec = {"roots": [{"name": "work", "host": "/srv/work", "container": "/mnt/work", "mode": "ro"}]}
+        self.assertEqual(adapter._translate(Ctx(), ["/opt/jdk/26/bin/java", "/opt/wb/release", "/srv/work/a.jar"]),
+                         ["/opt/jdk/26/bin/java", "/opt/wb/release", "/mnt/work/a.jar"])
+        for outside in ("/var/lib/wb/db/wb.sqlite", "/run/wb/secrets/wb_token", "--key=/etc/shadow", "/opt/../etc/x",
+                        "/optional/x"):
+            with self.assertRaises(ParamError, msg=outside):
+                adapter._translate(Ctx(), [outside])
+        # Machine config's tool_env (a scrub's terms file in the config folder) is not the caller's: it passes as given.
+        self.assertEqual(adapter._env_value(Ctx(), "/run/wb/config/scrub-rules.toml"), "/run/wb/config/scrub-rules.toml")
+
 
 class Startup(unittest.TestCase):
     def test_each_platform_starts_the_launcher_in_the_desktop_session(self):
@@ -198,6 +231,17 @@ class Startup(unittest.TestCase):
         removal.commands = []
         startup.apply(removal, removing=True)
         self.assertFalse(unit.exists())
+
+
+class Launcher(unittest.TestCase):
+    def test_the_launcher_is_committed_executable(self):
+        """Units, shims, hooks and the MCP entry all run bin/wb itself; a release is a git archive, so its mode is the
+        one git records. A checkout made on Windows cannot see the bit, so git's record is what is checked."""
+        import subprocess
+        listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-s", "bin/wb"], capture_output=True, text=True)
+        if listed.returncode != 0 or not listed.stdout:
+            self.skipTest("not a git checkout")
+        self.assertTrue(listed.stdout.startswith("100755 "), listed.stdout)
 
 
 class Links(unittest.TestCase):
