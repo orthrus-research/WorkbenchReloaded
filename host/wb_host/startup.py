@@ -48,25 +48,35 @@ def unit_file(home: Path | None = None) -> Path:
     return Path(home or Path.home()) / ".config" / "systemd" / "user" / UNIT
 
 
-def installed(home: Path | None = None) -> bool:
-    """Whether the host runner's unit is installed for this user."""
-    return unit_file(home).is_file()
+def _installed_file(deployment=None, home: Path | None = None) -> Path:
+    """The host runner's installed unit: the deployment's (a server's is the system's wb-host@<instance>), else the
+    user's wb-host.service."""
+    return deployment.unit_file("wb-host") if deployment is not None else unit_file(home)
 
 
-def exec_start(home: Path | None = None) -> str | None:
+def installed(home: Path | None = None, deployment=None) -> bool:
+    """Whether the host runner's unit is installed."""
+    return _installed_file(deployment, home).is_file()
+
+
+def exec_start(home: Path | None = None, deployment=None) -> str | None:
     """The command the installed unit starts, or None when there is no unit."""
     try:
-        text = unit_file(home).read_text(encoding="utf-8")
+        text = _installed_file(deployment, home).read_text(encoding="utf-8")
     except OSError:
         return None
     return next((line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ExecStart=")), None)
 
 
-def restart() -> str:
+def restart(deployment=None) -> str:
     """Restarts the installed unit; what happened, in words."""
-    if not installed():
+    if not installed(deployment=deployment):
         return "no host runner unit is installed (wb host install --yes)"
-    done = subprocess.run(["systemctl", "--user", "restart", UNIT], capture_output=True, text=True)
+    if deployment is not None:
+        command = deployment.systemctl("restart", "wb-host")
+    else:
+        command = ["systemctl", "--user", "restart", UNIT]
+    done = subprocess.run(command, capture_output=True, text=True)
     return "restarted" if done.returncode == 0 else f"could not restart it: {(done.stderr or done.stdout).strip()}"
 
 

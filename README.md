@@ -101,7 +101,9 @@ Workbench is deployed on Linux, as one of two kinds (`[core.deployment] kind`), 
 
 The engine is Docker as root (the host's network), rootless Docker (a port on loopback; its RootlessKit must let
 containers reach the host's loopback, `DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`), rootless Podman
-(the host's network, `keep-id`) or Docker Desktop. `wb host install` shows what it would install for the kind, and
+(the host's network, `keep-id`) or Docker Desktop. Only Docker as root has run end to end so far, with both kinds'
+lifecycles (a server's without its units installed); rootless Docker and Podman, an installed server and its
+headless Xorg display are written to their documentation and not yet run. `wb host install` shows what it would install for the kind, and
 `--yes` installs it; a server's units are root's (`sudo wb host install --yes`), with `[runner] display` and
 `[runner] headless` for the display game sessions run on. `wb up --foreground` is what `wb-core@<instance>` runs.
 

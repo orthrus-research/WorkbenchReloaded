@@ -80,6 +80,18 @@ class Runner:
         self._watching = threading.Event()
 
     # -- runs ------------------------------------------------------------------------------------
+    def deployment_env(self) -> dict:
+        """The deployment a routine runs under, as the variables wb.deployment reads: the instance (the sandbox finds
+        the daemon's image by its compose project), the kind, and the engine the config names (none for auto)."""
+        from wb.deployment import named
+        table = (getattr(self.settings, "core", None) or {}).get("deployment") or {}
+        found = named(table.get("kind", "workstation"), table.get("instance", "wb"))
+        env = {"WB_INSTANCE": found.instance, "WB_KIND": found.kind}
+        engine = os.environ.get("WB_ENGINE") or table.get("engine") or "auto"
+        if engine != "auto":
+            env["WB_ENGINE"] = engine
+        return env
+
     def start(self, name: str, body: dict) -> str:
         if name not in self.routines:
             raise KeyError(f"{name} is not a declared host routine")
@@ -181,7 +193,8 @@ class Runner:
                 "secrets": secrets, "jdks": self.jdks, "quote": run.body.get("quote"), "machine": "host",
                 "path_style": "posix", "roots": [], "sys_path": sys_path, "lab": self.lab,
                 "env": {"WB_LAB_HOME": str(self.lab_home), "WB_HOST_RUN": run.id,
-                        "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination)}}
+                        "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination),
+                        **self.deployment_env()}}
         env = dict(os.environ, PYTHONUNBUFFERED="1",
                    PYTHONPATH=os.pathsep.join(sys_path + [os.environ.get("PYTHONPATH", "")]).strip(os.pathsep))
         env.update({f"JAVA_HOME_{key}_X64": home for key, home in self.jdks.items() if key.isdigit()})

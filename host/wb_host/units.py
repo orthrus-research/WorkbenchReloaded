@@ -16,6 +16,7 @@ for every GPU user of the machine, /var/lib/wb-gpu, the wb-gpu group's (setgid, 
 group's). sysusers.d makes the users and groups, tmpfiles.d the shared folders.
 
 ``server_plan`` returns what would be written and run; installing it is root's (``sudo wb host install --yes``).
+The units pass ``systemd-analyze verify``; they have not yet been installed and run on a machine.
 """
 
 from __future__ import annotations
@@ -185,8 +186,11 @@ def sysusers() -> str:
 def tmpfiles(server: Server) -> str:
     gpu = server.gpu_folder
     return "\n".join([
-        "# Workbench: the machine's one GPU lease and its lanes, the wb-gpu group's (setgid keeps what is made there",
-        "# the group's).",
+        "# Workbench: the instance's config (root's, read by the wb group: the core and wb-host), where its releases",
+        "# are kept, and the machine's one GPU lease and its lanes, the wb-gpu group's (setgid keeps what is made",
+        "# there the group's).",
+        f"d {server.config} 0750 root wb -",
+        f"d {server.release.parent} 0755 root root -",
         f"d {gpu} 2775 root wb-gpu -",
         f"d {gpu}/coordination 2775 root wb-gpu -",
         f"d {gpu}/coordination/logs 2775 root wb-gpu -",

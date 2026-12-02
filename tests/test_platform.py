@@ -202,6 +202,11 @@ class Kinds(unittest.TestCase):
         self.assertEqual((runner["lab_home"], runner["lease_file"]), ("/srv/lab", "/srv/lab/l.lock"))
         self.assertIsNone(runner.get("coordination_dir"))  # a workstation's lanes stay under its lab home
         self.assertEqual(runner["token_file"], str(folder / "run" / "host.token"))
+        from wb_core.settings import SettingsError
+        (folder / "workbench.toml").write_text("[core.deployment]\ninstance = 'Not_Valid'\n", encoding="utf-8")
+        with self.assertRaises(SettingsError) as refused:
+            resolve(wbconfig.load(folder))
+        self.assertIn("workbench.toml", str(refused.exception))
 
     def test_a_user_without_a_folder_of_their_own_reaches_the_servers(self):
         home, system = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
@@ -283,7 +288,9 @@ class ServerUnits(unittest.TestCase):
         self.assertIn("ExecStart=/opt/wb/lab2/current/bin/wb host serve", host)
         self.assertEqual(plan.commands[-1], ["systemctl", "enable", "--now", "wb-display@lab2.service",  # scrub: allow
                                              "wb-core@lab2.service", "wb-host@lab2.service"])  # scrub: allow
-        self.assertIn("d /var/lib/wb-gpu 2775 root wb-gpu -", plan.files[root / "etc/tmpfiles.d/wb.conf"])
+        made = plan.files[root / "etc/tmpfiles.d/wb.conf"]
+        for line in ("d /etc/wb 0750 root wb -", "d /opt/wb/lab2 0755 root root -", "d /var/lib/wb-gpu 2775 root wb-gpu -"):
+            self.assertIn(line, made)
 
     def test_the_display_is_xorg_on_the_gpu_or_xvfb(self):
         from wb_host import units
@@ -325,6 +332,62 @@ class ServerUnits(unittest.TestCase):
             compose.write(wbconfig.load(base / "config"), deployment=DOCKER)
         host = workstation / "run" / "host.token"  # made here too: the core may start before wb-host
         self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o600)
+
+
+class ServerLifecycle(unittest.TestCase):
+    """On a server the instance's units own the container and the runner: wb up, down and deploy go through them."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n",
+                                                   encoding="utf-8")
+
+    def test_up_and_down_start_and_stop_the_core_unit(self):
+        import subprocess
+        ran = []
+        with mock.patch.object(compose.subprocess, "run",
+                               side_effect=lambda argv, **_: ran.append(argv) or subprocess.CompletedProcess(argv, 0)), \
+                mock.patch.object(compose, "_wait_for_health", return_value={"ok": True}):
+            compose.up(wbconfig.load(self.folder))
+            compose.down(wbconfig.load(self.folder))
+        self.assertEqual(ran, [["systemctl", "start", "wb-core@lab2.service"],  # scrub: allow
+                               ["systemctl", "stop", "wb-core@lab2.service"]])  # scrub: allow
+
+    def test_the_host_runner_restarts_through_its_system_unit(self):
+        import subprocess
+        from wb_host import startup
+        units = Path(tempfile.mkdtemp())
+        found = Deployment("server", "lab2")
+        with mock.patch.object(Deployment, "unit_file", lambda self, part: units / self.unit(part)):
+            self.assertIn("no host runner unit", startup.restart(found))
+            (units / "wb-host@lab2.service").write_text("[Service]\nExecStart=/opt/wb/lab2/current/bin/wb host serve\n",  # scrub: allow
+                                                         encoding="utf-8")
+            self.assertEqual(startup.exec_start(deployment=found), "/opt/wb/lab2/current/bin/wb host serve")
+            with mock.patch.object(startup.subprocess, "run",
+                                   return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                self.assertEqual(startup.restart(found), "restarted")
+        self.assertEqual(run.call_args[0][0], ["systemctl", "restart", "wb-host@lab2.service"])  # scrub: allow
+
+    def test_a_routine_runs_under_the_deployment_it_was_started_for(self):
+        from types import SimpleNamespace
+        from wb_host.runner import Runner
+        runner = Runner.__new__(Runner)
+        runner.settings = SimpleNamespace(core={"deployment": {"kind": "server", "instance": "lab2", "engine": "podman"}})
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runner.deployment_env(), {"WB_INSTANCE": "lab2", "WB_KIND": "server", "WB_ENGINE": "podman"})
+            runner.settings.core["deployment"]["engine"] = "auto"
+            self.assertNotIn("WB_ENGINE", runner.deployment_env())
+
+    def test_the_lease_lock_is_the_groups_whatever_the_umask(self):
+        from wb_host import lease
+        lock = Path(tempfile.mkdtemp()) / "gpu.lock"
+        before = os.umask(0o022)
+        try:
+            held = lease.Lease(lock, {"who": "test"})
+        finally:
+            os.umask(before)
+        held.close()
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o660)
 
 
 class ToolPaths(unittest.TestCase):

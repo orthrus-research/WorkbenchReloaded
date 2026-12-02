@@ -83,6 +83,10 @@ class Lease:
         # GPU users' group) gives the file that group.
         self.stream = os.fdopen(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o660), "r+b", buffering=0)
         try:
+            os.fchmod(self.stream.fileno(), 0o660)  # past the creator's umask (022 would leave the group out)
+        except OSError:
+            pass  # another user's lock: its creator set the mode
+        try:
             if os.path.getsize(self.path) == 0:
                 self.stream.write(b" ")
             self.stream.seek(0)

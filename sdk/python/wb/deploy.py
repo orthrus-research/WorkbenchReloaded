@@ -291,15 +291,22 @@ def image_step(release: Path, tools: list[str], tag: str = IMAGE) -> dict:
 
 
 # -- the processes --------------------------------------------------------------------------------------------------
-def _restart_host_runner() -> str:
+def _server(config):
+    """The server deployment the config describes, or None on a workstation (whose units are the user's)."""
+    from . import deployment
+    found = deployment.describe(config)
+    return found if found.server else None
+
+
+def _restart_host_runner(config=None) -> str:
     from wb_host import startup
-    return startup.restart()
+    return startup.restart(_server(config) if config is not None else None)
 
 
-def _host_runner_start() -> str | None:
+def _host_runner_start(config=None) -> str | None:
     """What the host runner's installed unit starts, or None when none is installed."""
     from wb_host import startup
-    return startup.exec_start()
+    return startup.exec_start(deployment=_server(config) if config is not None else None)
 
 
 def _point_hooks(wanted: str):
@@ -399,20 +406,24 @@ def main(args) -> int:
 
     # 5. Both processes, together.
     _say("restarting the daemon on the release")
+    server = _server(config)
+    # A server's unit runs the release in service (current), so current names the release before the unit starts.
+    before = releases.point(config, release) if server else None
     compose.down(config)
     try:
         health = compose.up(config, release=release)
-    except (compose.ComposeError, wbconfig.ConfigError) as error:
+    except (compose.ComposeError, wbconfig.ConfigError, subprocess.CalledProcessError) as error:
         _say(f"the daemon did not come back: {error}")
         return 3
-    before = releases.point(config, release)
+    if not server:
+        before = releases.point(config, release)
     _point_hooks(releases.cli_command(config))
     _say(f"current release: {release.name}" + (f" (was {before.name})" if before and before != release else ""))
-    started = _host_runner_start()
+    started = _host_runner_start(config)
     if started is not None and not started.startswith(str(releases.current(config))):
         _say(f"the host runner's unit still starts {started}; point it at the release once with "
              f"`{releases.current(config) / 'bin' / 'wb'} host install --yes`")
-    _say(f"the host runner: {_restart_host_runner()}")
+    _say(f"the host runner: {_restart_host_runner(config)}")
     host = None
     for _ in range(30):
         time.sleep(1)

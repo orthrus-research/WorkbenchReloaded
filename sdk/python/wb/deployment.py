@@ -19,7 +19,10 @@ A deployment has three parts:
   A rootless engine maps container root to the user who runs it, so Workbench runs as root there (still dropping every
   capability but those that start and stop a step user, as image/entrypoint.sh does) and the step users' uids fall in
   the user's subordinate range. Rootless Docker reaches the host's loopback only when RootlessKit allows it
-  (``DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false``); ``check`` says so.
+  (``DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false``); compose.check_engine says so.
+
+  Only Docker as root has run end to end. The rootless rows and Podman follow the engines' documentation and are
+  not yet run: 10.0.2.2 is the host address RootlessKit's slirp4netns network documents, assumed, not observed.
 
 The kind and instance come from ``[core.deployment]`` (``WB_KIND`` and ``WB_INSTANCE`` win); the engine is found by
 asking the CLIs, unless ``[core.deployment] engine`` or ``WB_ENGINE`` names one.
@@ -39,7 +42,7 @@ KINDS = ("workstation", "server")
 ENGINES = ("docker", "podman", "docker-desktop")
 INSTANCE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 DEFAULT_INSTANCE = "wb"
-ROOTLESS_HOST = "10.0.2.2"  # the host as RootlessKit's slirp4netns or pasta network names it
+ROOTLESS_HOST = "10.0.2.2"  # the host as RootlessKit's slirp4netns network documents it (not yet run)
 SERVER_CONFIG = Path("/etc/wb")
 GPU_GROUP_FOLDER = Path("/var/lib/wb-gpu")  # the server's one GPU lease and lanes, shared by every GPU user
 
@@ -127,6 +130,16 @@ class Deployment:
     def unit(self, name: str) -> str:
         """A unit's name: the server's are instances of a template (wb-core@<instance>.service)."""
         return f"{name}@{self.instance}.service" if self.server else f"{name}.service"
+
+    def systemctl(self, action: str, part: str) -> list[str]:
+        """The systemctl command that does ``action`` to one of this deployment's units (wb-core, wb-host)."""
+        return ["systemctl", *self.scope, action, self.unit(part)]
+
+    def unit_file(self, part: str) -> Path:
+        """Where the unit of ``part`` is installed: the user's units on a workstation, the system's on a server."""
+        if self.server:
+            return Path("/etc/systemd/system") / self.unit(part)
+        return _xdg("XDG_CONFIG_HOME", ".config") / "systemd" / "user" / self.unit(part)
 
     def state_home(self) -> Path:
         """Where the server keeps what is not in the engine's volume: /var/lib/wb-<instance>."""

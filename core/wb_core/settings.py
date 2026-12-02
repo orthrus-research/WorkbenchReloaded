@@ -264,8 +264,11 @@ def native_state_dir() -> Path:
 def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
     """Fills the host runner's places the config leaves to the deployment (wb.deployment): the lab home, the run
     folder's host token and, on a server, the one GPU lease and lanes every GPU user shares."""
-    from wb.deployment import named
-    found = named(deployment["kind"], deployment["instance"])
+    from wb.deployment import DeploymentError, named
+    try:
+        found = named(deployment["kind"], deployment["instance"])
+    except DeploymentError as error:
+        raise SettingsError(f"{_where(config, 'core.deployment.instance')}{error}") from None
     if not runner["lab_home"]:
         runner["lab_home"] = str(found.lab_home())
     if not runner["token_file"]:

@@ -276,6 +276,11 @@ def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None, f
     it answers. ``foreground`` (a server's unit): runs the engine's compose attached, in place of this process, so
     systemd supervises the container itself."""
     from . import deployment as deployments
+    if not foreground and deployments.describe(config).server:
+        # A server's container is its unit's: start the unit, which runs wb up --foreground, and wait for it.
+        found = deployments.describe(config)
+        subprocess.run(found.systemctl("start", "wb-core"), check=True, text=True)
+        return _wait_for_health(wait)
     deployment = deployments.of(config)
     check_engine(deployment)
     warnings: list[str] = []
@@ -287,6 +292,10 @@ def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None, f
         sys.stdout.flush()
         os.execvp(compose[0], [*compose, "--abort-on-container-exit"])
     subprocess.run([*compose, "-d"], check=True, text=True)
+    return _wait_for_health(wait)
+
+
+def _wait_for_health(wait: float) -> dict:
     from .client import Client, WbError
     client = Client()
     deadline = time.time() + wait
@@ -301,6 +310,11 @@ def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None, f
 
 
 def down(config: wbconfig.Config):
+    from . import deployment as deployments
+    found = deployments.describe(config)
+    if found.server:  # its unit stops it; a compose down beside it would be restarted by systemd
+        subprocess.run(found.systemctl("stop", "wb-core"), check=True, text=True)
+        return
     path = wbconfig.run_folder(config) / "compose.generated.yaml"
     if path.exists():
         subprocess.run([*engine_command(config), "compose", "-f", str(path), "down"], check=True, text=True)
