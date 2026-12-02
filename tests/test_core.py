@@ -254,6 +254,7 @@ class Types(unittest.TestCase):
         with self.assertRaises(types.ValueError_):
             types.validate({"a": {"type": "int"}}, {"b": 1})
 
+    @unittest.skipUnless(sys.platform == "win32", "pythonw.exe and its Windows paths are Windows'")
     def test_a_step_runs_the_console_python_beside_pythonw(self):
         import sys as system
         from unittest import mock
