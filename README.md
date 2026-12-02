@@ -194,6 +194,26 @@ a launch file (below): `wb play`, `lab.build` and `lab.run`.
 The drive agent (`mods/drive-agent`) is a small client mod a session adds: it captures views once they settle and
 answers requests on the game's own thread (status, screenshot, chat, keys, clicks), which `drive.send` writes.
 
+## Deployment
+
+A machine says what it is deployed as in `[core.deployment]`; a machine that sets nothing is a workstation named
+`wb` on the engine it has, generated exactly as before the table existed.
+
+- `kind`: `workstation` (the config folder's `run/`, the user's releases) or `server`, a shared or headless Linux
+  machine: the token and compose file in `/var/lib/wb-<instance>/run` (the token readable by the `wb` group),
+  releases in `/opt/wb/releases`, the lab home in `/var/lib/wb-host/<instance>/lab` and one GPU lease for every user
+  in `/var/lib/wb-gpu`. A user with no config folder of their own reaches a server's `/etc/wb`.
+- `instance`: another name keeps a second Workbench on one machine apart: its compose project, its state volume
+  (`<instance>-state`) and a server's folders.
+- `engine`: `auto` finds the one the machine has. Docker as root (on Windows through Docker Desktop or in WSL, on
+  Linux natively) shares the host's network or publishes on loopback as before; `docker-rootless` publishes on
+  loopback and reaches wb-host at RootlessKit's `10.0.2.2`, refused unless RootlessKit lets containers reach the
+  host's loopback (`DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`); `podman` shares the host's network,
+  with `keep-id` when rootless. Only Docker as root has run so far; the rootless engines and Podman follow their
+  documentation and have not.
+
+A server's system units and lifecycle are not here yet: this decides the folders, the names and the engine.
+
 ## Config layers
 
 A machine's config folder can lie over shared folders: `[core.config] layers = [...]` in its `workbench.toml`. A

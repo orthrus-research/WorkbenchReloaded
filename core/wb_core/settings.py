@@ -35,6 +35,19 @@ CORE = {
                 "summary": "where the daemon keeps its database, jobs and logs; run natively, the default is the "
                            "user's own state folder"},
     },
+    "deployment": {
+        "kind": {"type": "enum", "values": ["workstation", "server"], "default": "workstation",
+                 "summary": "workstation: one developer's desktop (the config folder's run/, the user's releases); "
+                            "server: a shared or headless Linux machine (/var/lib/wb-<instance>/run, /opt/wb/releases, "
+                            "/var/lib/wb-host/<instance>/lab, one GPU lease in /var/lib/wb-gpu)"},
+        "instance": {"type": "string", "default": "wb",
+                     "summary": "the name that keeps two Workbenches on one machine apart: the compose project, the "
+                                "state volume (<instance>-state) and a server's folders"},
+        "engine": {"type": "enum", "values": ["auto", "docker", "docker-rootless", "docker-desktop", "docker-wsl",
+                                              "podman", "podman-rootless"], "default": "auto",
+                   "summary": "the container engine; auto: the one this machine has (rootless and Podman are not yet "
+                              "run)"},
+    },
     "modules": {
         "park": {"type": "list", "items": "string", "default": [],
                  "summary": "modules this machine does not run: their manifests and config are still read, but their "
@@ -56,7 +69,7 @@ CORE = {
     },
     "image": {
         "name": {"type": "string", "default": "wb-core:dev"},
-        "volume": {"type": "string", "default": "wb-state"},
+        "volume": {"type": "string", "default": "", "summary": "empty: <instance>-state, wb-state for the default"},
         "tools": {"type": "list", "items": "string", "default": [],
                   "summary": "optional tools built into the image (image/pins.toml [tool.<name>]); wb build installs them"},
     },
@@ -104,13 +117,17 @@ SCHEDULE_FIELDS = {"command": {"type": "string"}, "every": {"type": "duration", 
                    "params": {"type": "object", "default": {}}, "enabled": {"type": "bool", "default": True}}
 HOST_RUNNER = {
     "port": {"type": "int", "default": 7378},
-    "lab_home": {"type": "string", "default": "../Lab",
-                 "summary": "the host's lab home; relative paths are from the Workbench checkout"},
+    "lab_home": {"type": "string", "default": "",
+                 "summary": "the host's lab home; relative paths are from the Workbench checkout; empty: ../Lab, "
+                            "a server's /var/lib/wb-host/<instance>/lab"},
     "lease_file": {"type": "string", "optional": True,
-                   "summary": "the GPU lease file; defaults to <lab_home>/lease/gpu.lock"},
-    "token_file": {"type": "string", "default": "~/.config/wb/run/host.token"},
+                   "summary": "the GPU lease file; defaults to <lab_home>/lease/gpu.lock, a server's "
+                              "/var/lib/wb-gpu/gpu.lock (one for every GPU user)"},
+    "token_file": {"type": "string", "default": "",
+                   "summary": "the host runner's token; empty: ~/.config/wb/run/host.token, a server's run folder's"},
     "coordination_dir": {"type": "string", "optional": True,
-                         "summary": "the folder where every GPU user publishes its lane; defaults to <lab_home>/coordination"},
+                         "summary": "the folder where every GPU user publishes its lane; defaults to "
+                                    "<lab_home>/coordination, a server's /var/lib/wb-gpu/coordination"},
     "lane": {"type": "string", "default": "workbench", "summary": "Workbench's lane name in the coordination folder"},
     "abandon_after": {"type": "duration", "default": "10m",
                       "summary": "a run the daemon has not asked about for this long is cancelled: the daemon that "
@@ -255,6 +272,35 @@ def native_state_dir() -> Path:
     return (Path(base) if base else Path.home() / ".local" / "state") / "wb"
 
 
+WORKSTATION_LAB_HOME = "../Lab"
+WORKSTATION_HOST_TOKEN = "~/.config/wb/run/host.token"
+
+
+def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
+    """Fills the host runner's places the config leaves empty. A workstation keeps what every machine had before
+    ([runner] lab_home ../Lab, the token in ~/.config/wb/run); a server takes its own and, beside them, the one GPU
+    lease and lanes every GPU user shares."""
+    from wb.deployment import DeploymentError, named
+    try:
+        found = named(deployment["kind"], deployment["instance"])
+    except DeploymentError as error:
+        raise SettingsError(f"{_where(config, 'core.deployment.instance')}{error}") from None
+    if not runner["lab_home"]:
+        runner["lab_home"] = str(found.lab_home() or WORKSTATION_LAB_HOME)
+    if not runner["token_file"]:
+        # Where `wb up` makes the host token: the run folder of this config folder. Spelled as before when that is
+        # the same file (the config folder is ~/.config/wb); a config folder elsewhere (WB_CONFIG) had its runner
+        # read ~/.config/wb's token while the core mounted its own, and every host routine was refused with 401.
+        folder = Path(config.folder) if config.folder else wbconfig.default_folder()
+        token = found.run_folder(folder) / "host.token"
+        same = not found.server and Path(os.path.expanduser(WORKSTATION_HOST_TOKEN)) == token
+        runner["token_file"] = WORKSTATION_HOST_TOKEN if same else str(token)
+    gpu = found.gpu_folder()
+    if gpu is not None:
+        runner["lease_file"] = runner.get("lease_file") or str(gpu / "gpu.lock")
+        runner["coordination_dir"] = runner.get("coordination_dir") or str(gpu / "coordination")
+
+
 def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = None) -> Settings:
     values = config.values
     unknown = set(values) - TOP_LEVEL
@@ -303,6 +349,7 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
     modules = {name: _check(config, f"modules.{name}", schema, module_values.get(name))
                for name, schema in module_schemas.items()}
     runner = _check(config, "runner", HOST_RUNNER, values.get("runner"))
+    _deployment_places(config, core["deployment"], runner)
     workspace = _check(config, "workspace", WORKSPACE, values.get("workspace"))
     if workspace["root"] and "ci" in modules and not modules["ci"].get("projects_root"):
         modules["ci"]["projects_root"] = workspace["root"]  # the one place relative repos resolve from

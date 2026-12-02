@@ -20,6 +20,12 @@ port = 7377            # published on 127.0.0.1 only; `wb up` refuses anything w
                                  # are inactive and say so, and their startup hooks, schedules and host routines do
                                  # not run; a change needs `wb restart`
 
+[core.deployment]
+# Unset, a machine is a workstation named wb on the engine it has, exactly as before this table existed.
+# kind = "workstation"   # or "server": a shared Linux machine's folders (/var/lib/wb-<instance>, /opt/wb/releases)
+# instance = "wb"        # another name keeps a second Workbench on this machine apart: project, volume, folders
+# engine = "auto"        # docker, docker-rootless, docker-desktop, docker-wsl, podman, podman-rootless
+
 [core.inputs]
 # max_files = 200000   # an input folder past either limit is refused once it is listed, before any file is read
 # max_gb = 64

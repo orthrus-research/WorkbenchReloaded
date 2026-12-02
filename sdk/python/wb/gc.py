@@ -120,7 +120,8 @@ def places_from(config) -> Places:
     records = workspace.folder("records")
     runner = config.values.get("runner") or {}
     # [lab] home, else the lab home wb-host names ([runner] lab_home), as wb play and the doctor read it.
-    home = (config.values.get("lab") or {}).get("home") or runner.get("lab_home") or "../Lab"
+    from . import deployment
+    home = (config.values.get("lab") or {}).get("home") or runner.get("lab_home") or         str(deployment.describe(config).lab_home() or "../Lab")  # resolve()'s default: a server's, else ../Lab
     lab = Path(os.path.expanduser(str(home)))
     lab = lab if lab.is_absolute() else (REPO / lab).resolve()
     previous = ((deploy._records(config).get("releases") or [{}])[-1] or {}).get("previous")

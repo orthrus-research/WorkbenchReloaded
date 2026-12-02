@@ -103,7 +103,10 @@ class Endpoint:
 
 
 def run_folder() -> Path:
-    return wbconfig.default_folder() / "run"
+    try:
+        return wbconfig.run_folder()
+    except Exception:  # noqa: BLE001 - a config that does not load (any way) leaves the default; the client still runs
+        return wbconfig.default_folder() / "run"
 
 
 def discover() -> Endpoint:

@@ -432,8 +432,10 @@ def uses_gradle(config, targets: list[str]) -> list[str]:
 # the run
 
 def _docker_command() -> list[str]:
-    """The docker CLI of this machine's engine: docker itself, or docker in the WSL distro through wsl.exe."""
-    return wb_platform.docker_command()
+    """The CLI of this machine's engine: docker itself, docker in the WSL distro through wsl.exe, or podman when
+    WB_ENGINE names it (the host runner passes the deployment's engine)."""
+    from wb import deployment
+    return deployment.engine_cli()
 
 
 def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedProcess:
@@ -467,7 +469,8 @@ def _image(ctx: Context) -> str:
     configured = str(ctx.config.get("sandbox_image") or "")
     if configured:
         return configured
-    done = _docker(ctx, ["ps", "--filter", "label=com.docker.compose.project=wb", "--filter",
+    instance = os.environ.get("WB_INSTANCE") or "wb"  # the deployment's, as the host runner passes it
+    done = _docker(ctx, ["ps", "--filter", f"label=com.docker.compose.project={instance}", "--filter",
                          "label=com.docker.compose.service=wb", "--format", "{{.Image}}"], check=False)
     image = next((line.strip() for line in (done.stdout or "").splitlines() if line.strip()), "")
     if image:
