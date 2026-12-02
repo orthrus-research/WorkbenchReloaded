@@ -19,8 +19,11 @@
 #   - /var/lib/wb-steps (WB_STEPS_DIR) is the steps' area: the clean trees a run checks and each run's home, each the
 #     run's own group's (2770), so Workbench makes them, the run's steps write in them and no other run's may enter;
 #     the area and the folders above the runs' own are passed through only (0711), and the pool's locks are Workbench's;
-#   - the Gradle home steps build with (WB_STEPS_GRADLE_HOME) is the common step group's and group-writable, shared by
-#     every run, but for gradle.properties and init.d, which Gradle runs and only Workbench writes;
+#   - each user of the pool builds in a Gradle home of its own (WB_STEPS_GRADLE_HOME-steps/<uid>), which Gradle
+#     makes everything in, since it sets the modes of what it keeps there and only an owner may; Workbench owns
+#     the home itself (sticky) and what Gradle runs from it (gradle.properties, init.d), and this script leaves
+#     the owners inside alone. The shared home (WB_STEPS_GRADLE_HOME) is their read-only dependency cache: the
+#     common step group's, readable and never writable by steps;
 #   - Workbench keeps setuid and setgid, to start a step as a step user, and kill, to stop it; the step itself
 #     starts with no capabilities and no way to gain one (setpriv --no-new-privs, in the actions engine).
 set -eu
@@ -55,6 +58,7 @@ close_state() {
     [ -e "$entry" ] && [ ! -L "$entry" ] || continue
     case "${entry##*/}" in
       gradle|python|pins) ;;
+      gradle-steps) chmod 711 "$entry" ;;  # passed through to each user's own Gradle home
       *) chmod go-rwx "$entry" ;;
     esac
   done
@@ -76,7 +80,8 @@ if [ "$(id -u)" = "0" ]; then
   getent group "$gid" >/dev/null 2>&1 || echo "wbhost:x:${gid}:" >> /etc/group
   getent passwd "$uid" >/dev/null 2>&1 || echo "wbhost:x:${uid}:${gid}:Workbench:/home/wb:/bin/sh" >> /etc/passwd  # scrub: allow (container path)
   mkdir -p /var/lib/wb
-  find /var/lib/wb -path "$gradle" -prune -o \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
+  find /var/lib/wb \( -path "$gradle" -o -path "${gradle}-steps" \) -prune -o \( ! -uid "$uid" -o ! -gid "$gid" \) \
+    -exec chown -h "${uid}:${gid}" {} + 2>/dev/null || true
   set -f; ifs="$IFS"; IFS=:
   for dir in ${WB_OWNED_DIRS:-}; do
     mkdir -p "$dir" 2>/dev/null || continue
@@ -115,8 +120,8 @@ if [ "$(id -u)" = "0" ]; then
     chown "${uid}:${step_gid}" "$steps" "$steps/trees" "$steps/homes" "$steps/jobs" "$steps/pool"
     chmod 0711 "$steps" "$steps/trees" "$steps/homes" "$steps/jobs"
     chmod 0700 "$steps/pool"
-    # The shared Gradle home: the step group's, group-writable and setgid (files steps made keep their owner), but for
-    # what Gradle runs, which stays Workbench's and closed to steps. Its parent (the state's cache folder) is made
+    # The shared Gradle home, the steps' read-only dependency cache: the step group's, readable and setgid, never
+    # writable by steps (a step builds in a home of its own), and what Gradle runs stays Workbench's. Its parent (the state's cache folder) is made
     # Workbench's first: on a new state volume mkdir -p would leave it root's, and Workbench could make nothing else
     # there (its Python environments).
     parent="$(dirname "$gradle")"
@@ -126,13 +131,13 @@ if [ "$(id -u)" = "0" ]; then
     fi
     mkdir -p "$gradle"
     chown "${uid}:${step_gid}" "$gradle"
-    chmod 2775 "$gradle"
+    chmod 2755 "$gradle"
     find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
       ! -gid "$step_gid" -exec chgrp -h "$step_gid" {} + 2>/dev/null || true
     find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
-      -type d ! -perm -2070 -exec chmod g+rwxs {} + 2>/dev/null || true
+      -type d \( ! -perm -2050 -o -perm -020 \) -exec chmod g+rxs,g-w {} + 2>/dev/null || true
     find "$gradle" -mindepth 1 \( -path "$gradle/init.d" -o -path "$gradle/gradle.properties" \) -prune -o \
-      -type f ! -perm -060 -exec chmod g+rw {} + 2>/dev/null || true
+      -type f \( ! -perm -040 -o -perm -020 \) -exec chmod g+r,g-w {} + 2>/dev/null || true
     for kept in "$gradle/init.d" "$gradle/gradle.properties"; do
       [ -e "$kept" ] && chown -R "${uid}:${gid}" "$kept" && chmod -R go-w "$kept"
     done

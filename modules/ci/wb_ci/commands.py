@@ -302,11 +302,19 @@ def _gradle_home(ctx: Context) -> tuple[Path, dict]:
     home.mkdir(parents=True, exist_ok=True)
     steps = _step_user()
     if steps and ctx.machine != "host":
-        # Gradle runs as the step user and makes its caches here, shared by every run through the common step group;
-        # what it runs from here (gradle.properties, init.d) this process writes, and they stay closed to steps (the
-        # entrypoint keeps them so across restarts).
-        os.chown(home, -1, steps.group or steps.gid)
-        os.chmod(home, 0o2775)
+        # Gradle runs as the step user, and it sets the modes of folders it keeps in its home (its daemon folder 700),
+        # which only their owner may: a home shared by several users fails as soon as one user runs Gradle where
+        # another made a folder. So each user of the pool has a home of its own, in which Gradle makes everything;
+        # this process owns the home itself and writes what Gradle runs from it (gradle.properties, init.d), which
+        # the step cannot change, nor, the home being sticky, rename or remove. The shared home is the steps'
+        # read-only dependency cache (_read_only_cache).
+        area = _steps_gradle_area(home)
+        area.mkdir(exist_ok=True)
+        os.chmod(area, 0o711)
+        home = area / str(steps.uid)
+        home.mkdir(exist_ok=True)
+        os.chown(home, -1, steps.gid)
+        os.chmod(home, 0o3770)
     jdks = sorted({v for k, v in (getattr(ctx, "_jdks", {}) or {}).items() if k[:1].isdigit()})
     lines = ["# written by Workbench's ci module", f"org.gradle.java.installations.paths={','.join(jdks)}",
              "org.gradle.java.installations.auto-detect=false", "org.gradle.java.installations.auto-download=false"]
@@ -324,6 +332,20 @@ def _gradle_home(ctx: Context) -> tuple[Path, dict]:
         (home / "init.d" / REPOSITORY_SCRIPT).unlink(missing_ok=True)
         return home, {"script": None, "versions": 0, "substitutions": 0, "host": True}
     return home, _serve_repository(ctx, home)
+
+
+def _steps_gradle_area(shared: Path) -> Path:
+    """Where the pool's users' Gradle homes are: beside the shared home (the entrypoint leaves their owners alone)."""
+    return shared.parent / f"{shared.name}-steps"
+
+
+def _read_only_cache(ctx: Context, home: Path) -> dict:
+    """For Gradle in a user's own home: the shared home's dependency cache, read-only (Gradle reads what it has and
+    downloads only the rest into the user's home), so a user's first build does not fetch everything again."""
+    shared = _folder(ctx, "gradle_home", _state() / "cache" / "gradle")
+    if home == shared or not (shared / "caches" / "modules-2").is_dir():
+        return {}
+    return {"GRADLE_RO_DEP_CACHE": str(shared / "caches")}
 
 
 def _serve_repository(ctx: Context, home: Path) -> dict:
@@ -426,8 +448,12 @@ def _open_to_steps(checkout: Path, gid: int):
 
 
 def _close_to_steps(path: Path):
-    """``path`` and what is under it: nothing the step group may write."""
-    for folder, dirs, files in os.walk(path, followlinks=False) if path.is_dir() else [(str(path.parent), [], [path.name])]:
+    """``path`` and what is under it, never the folder it is in: nothing the step group may write."""
+    if not path.is_dir() or path.is_symlink():
+        if path.exists() and not path.is_symlink():
+            os.chmod(path, path.stat().st_mode & ~0o022)
+        return
+    for folder, dirs, files in os.walk(path, followlinks=False):
         here = Path(folder)
         for item in [here, *(here / d for d in dirs), *(here / f for f in files)]:
             if not item.is_symlink():
@@ -800,7 +826,8 @@ def _environment(ctx: Context, entry: dict, config, root: Path, work: Path, set:
                 "uses": identities.get("WB_USES_IDENTITY", ""),
                 # a pure check's key covers the files it reads from another project, as laid out here
                 "tools": {p: str(work / _project(ctx, p)["source"].name) for p in tools}}
-    env = {**_jdk_env(ctx, major), "GRADLE_USER_HOME": str(gradle_home), "WB_PIN_CACHE": str(pins),
+    env = {**_jdk_env(ctx, major), "GRADLE_USER_HOME": str(gradle_home), **_read_only_cache(ctx, gradle_home),
+           "WB_PIN_CACHE": str(pins),
            "WB_GRADLE": str(launcher), **({"GRADLE_OPTS": gradle_opts} if gradle_opts else {}),
            **{k: str(v) for k, v in (entry.get("env") or {}).items()}, **({"WB_COLD": "1"} if cold else {})}
     if clean and not cold and not stand_ins:

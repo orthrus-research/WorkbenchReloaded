@@ -2,6 +2,14 @@
 
 ## 0.1.0 (unreleased)
 
+- A check that builds with Gradle in the container runs again: since checks' steps stopped running as
+  Workbench, Gradle failed at once in the shared Gradle home ("Could not set file mode 700" on its daemon
+  folder), because it sets the modes of folders it keeps there and only their owner may. Each user of the
+  step pool now builds in a Gradle home of its own (`cache/gradle-steps/<uid>`), in which Gradle makes
+  everything; Workbench owns the home itself (sticky) and what Gradle runs from it (`gradle.properties`,
+  `init.d`), which a step can neither change nor replace. The shared home is the steps' read-only
+  dependency cache (`GRADLE_RO_DEP_CACHE`), so a user's first build does not fetch everything again, and
+  steps can no longer write it. Closing a file to steps no longer closes the folder it is in.
 - Each job that runs a project's code in the container has a step user of its own: the entrypoint makes a pool (`WB_STEP_POOL`
   users from `WB_STEP_UID`, default 32 from 1101, each with a group of its own) beside the common step group
   (`WB_STEP_GID`, 1100), and a job takes the first free user of it, held by a lock only Workbench reaches that the
