@@ -2,6 +2,15 @@
 
 ## 0.1.0 (unreleased)
 
+- A team can share files through a space: a bucket of an S3-compatible service such as Cloudflare R2, which each
+  developer reaches with an access key of their own, named in their machine's `secrets.toml`, so one key is revoked
+  without touching the others and a machine without a key can do nothing with a space. The new `share` module puts,
+  gets, lists, reads and removes files in its `share/` area, kept until removed, or its `tmp/` area, cleared a day
+  after a put by the bucket's lifecycle rule. A put reads every path first and never replaces other bytes unless
+  asked, and each write is conditional, so a put racing another is refused, not lost. A get never writes outside its
+  folder, whatever names another developer chose, and checks each file against the SHA-256 recorded at its put.
+  `share.link` makes a link anyone may download one file from until it expires, at most seven days, signed with the
+  machine's key so it stops working when that key is revoked. See `modules/share/README.md`.
 - `ci.sandbox-run` gives a check what `ci.run` gives it from the set and from other projects: the set's inputs
   when the base names what it uses (`[uses]`), not only when a step names `{gradle}`, so a step's own tools find
   the Store through `GRADLE_OPTS` as under `ci.run`; a third entry with module notation from the Store by its

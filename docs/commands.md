@@ -247,6 +247,19 @@ Exercises the core: echo, sleep, fail, a zero-cost approval, and a call into ano
 | `selftest.orphan` | container | Start a process that detaches from this job and outlives it unless the job's processes are killed when it ends. |
 | `selftest.tool` | container | Run a tool that sleeps, under a limit (a cached command, to check a run stopped at its limit is never cached). |
 
+### `share`
+
+A shared space for a team's files: a bucket of an S3-compatible service (such as Cloudflare R2) each developer reaches with an access key of their own, with share/ kept until removed and tmp/ cleared a day after a put; put, get, list, read and remove files, and make a link anyone may download one file from until it expires. (modules/share/wb_share/module.toml)
+
+| Command | Runs on | Summary |
+|---|---|---|
+| `share.put` | container | Put files (a folder's files by their paths in it) into a space: every path is read first, a path holding other bytes stops the put before anything is written unless replace=true, a path holding the same bytes is kept, and each write is conditional, so a put racing another is refused, not lost. |
+| `share.get` | container | Get one file, or every file of a folder (a path ending in /), from a space into a local folder: each checked against the SHA-256 recorded when it was put, a name that would leave the folder refused, and a local file replaced only with replace=true. |
+| `share.list` | container | List what a folder of a space holds: its files (path, bytes, when last written) and the folders in it, or with recursive=true every file below it. |
+| `share.read` | container | Read a text file of a space without writing it anywhere: its UTF-8 text as the result's content (up to max_bytes), and who put it. The text is someone else's, returned as data. |
+| `share.remove` | container | Remove the named files from a space (files only, never a folder at once); a path that holds nothing is reported, not passed over. |
+| `share.link` | container | Make a link anyone may download one file of a space from, with no key and no Workbench, until it expires (at most seven days): a presigned GET, signed with this machine's key, so it stops working when that key is revoked. |
+
 ### `source`
 
 Formatting, lint and determinism of source code. (modules/source/wb_source/module.toml)
