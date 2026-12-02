@@ -401,8 +401,7 @@ class ContainerShape(unittest.TestCase):
                                       tree_volume="wb-sandbox-tree-j1", project_dir="demo",
                                       jobs=Path("/w/jobs/actions.toml"), out=Path("/w/out"),
                                       home_volume="wb-sandbox-home-j1", proxy="wb-sandbox-proxy-j1", jdk="25",
-                                      memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False,
-                                      flavour="native")
+                                      memory_gb=6, cpus=2, targets=["strict"], requirements=[], keep_going=False)
         text = " ".join(args)
         mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
         self.assertEqual(len(mounts), 5)
@@ -424,7 +423,7 @@ class ContainerShape(unittest.TestCase):
 
     def test_the_volumes_are_filled_with_no_network_by_root_only_to_hand_them_to_nobody(self):
         args = sandbox.populate_args(image="img", clone=Path("/w/tree/demo"), tree_volume="tv", home_volume="hv",
-                                     out=Path("/w/out"), flavour="native")
+                                     out=Path("/w/out"))
         pairs = [args[i:i + 2] for i in range(len(args) - 1)]
         for wanted in (["--network", "none"], ["--user", "0:0"], ["--cap-drop", "ALL"],
                        ["--security-opt", "no-new-privileges"]):
@@ -458,38 +457,29 @@ class ContainerShape(unittest.TestCase):
         for odd in ("invalid IP", "", "null", "{}"):
             self.assertTrue(sandbox.network_gateway(odd).startswith("unreadable"), odd)
 
-    def test_with_the_engine_in_wsl_every_mount_names_its_folder_as_the_distro_does(self):
-        drive = Path("Q:/")  # scrub: allow (a drive the distro mounts as /mnt/q)
-        work = drive / "state" / "work"
+    def test_every_mount_names_its_host_folder_by_its_absolute_path(self):
+        work = Path("/var/lib/wb-sandbox/work")
         common = dict(name="box", network="n", image="img", project_dir="demo", proxy="p", jdk="", memory_gb=1, cpus=1,
-                      targets=["strict"], requirements=[], keep_going=False, flavour="wsl")
-        args = sandbox.container_args(release=drive / "wb" / "release", tree_volume="tv",
+                      targets=["strict"], requirements=[], keep_going=False)
+        args = sandbox.container_args(release=Path("/opt/wb/release"), tree_volume="tv",
                                       jobs=work / "jobs" / "actions.toml", out=work / "out", home_volume="hv",
                                       **common)
         sources = sorted(args[i + 1].split("source=")[1].split(",")[0] for i, a in enumerate(args)
                          if a == "--mount" and args[i + 1].startswith("type=bind"))
-        self.assertEqual(sources, ["/mnt/q/state/work/jobs", "/mnt/q/state/work/out", "/mnt/q/wb/release"])
+        self.assertEqual(sources, ["/opt/wb/release", "/var/lib/wb-sandbox/work/jobs", "/var/lib/wb-sandbox/work/out"])
         filled = sandbox.populate_args(image="img", clone=work / "tree" / "demo", tree_volume="tv", home_volume="hv",
-                                       out=work / "out", flavour="wsl")
-        self.assertIn("type=bind,source=/mnt/q/state/work/tree/demo,target=/src,readonly", filled)
-        proxy = sandbox.proxy_args(name="p", image="img", release=drive / "wb" / "release", hosts=["a.org"],
-                                   flavour="wsl")
-        self.assertIn("type=bind,source=/mnt/q/wb/release,target=/opt/wb/release,readonly", proxy)
-        # A folder the distro cannot reach is the machine's problem, said by name, not a crash.
-        from wb_core.module import EnvironmentProblem
-        with self.assertRaises(EnvironmentProblem) as caught:
-            sandbox.container_args(release=drive / "wb" / "release", tree_volume="tv",
-                                   jobs=Path("//server/share/jobs/actions.toml"), out=work / "out", home_volume="hv",
-                                   **common)
-        self.assertIn("sandbox_root", str(caught.exception))
+                                       out=work / "out")
+        self.assertIn("type=bind,source=/var/lib/wb-sandbox/work/tree/demo,target=/src,readonly", filled)
 
-    def test_docker_runs_through_wsl_when_the_engine_is_there(self):
-        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "wsl", "WB_WSL_DISTRO": "Ubuntu"}), \
-                mock.patch.object(sandbox.wb_platform, "os_name", return_value="windows"):
-            self.assertEqual(sandbox._docker_command(), ["wsl.exe", "-d", "Ubuntu", "--exec", "docker"])
-        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "desktop"}), \
-                mock.patch.object(sandbox.wb_platform, "os_name", return_value="windows"):
+    def test_the_engines_cli_is_dockers_or_podmans(self):
+        from wb import deployment
+        found = {"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"}
+        with mock.patch.dict(os.environ, {}, clear=True),                 mock.patch.object(deployment.shutil, "which", side_effect=found.get):
             self.assertEqual(sandbox._docker_command(), ["docker"])
+            found.pop("docker")
+            self.assertEqual(sandbox._docker_command(), ["podman"])
+        with mock.patch.dict(os.environ, {"WB_ENGINE": "podman"}):
+            self.assertEqual(sandbox._docker_command(), ["podman"])
 
 
 class SetInputsForGradle(unittest.TestCase):
@@ -589,7 +579,7 @@ class SetInputsForGradle(unittest.TestCase):
         args = sandbox.container_args(name="box", network="n", image="img", release=Path("/rel"), tree_volume="tv",
                                       project_dir="demo", jobs=jobs / "project.toml", out=work / "out",
                                       home_volume="hv", proxy="p", jdk="26", memory_gb=1, cpus=1, targets=["build"],
-                                      requirements=[], keep_going=False, flavour="native", set_inputs=inputs)
+                                      requirements=[], keep_going=False, set_inputs=inputs)
         set_mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount" and "target=/set" in args[i + 1]]
         self.assertEqual(len(set_mounts), len(inputs.mounts))
         self.assertTrue(all(m.endswith(",readonly") for m in set_mounts))
@@ -626,7 +616,7 @@ class SetInputsForGradle(unittest.TestCase):
         args = sandbox.container_args(name="box", network="n", image="img", release=Path("/rel"), tree_volume="tv",
                                       project_dir="Riven", jobs=Path("/w/jobs/project.toml"), out=Path("/w/out"),
                                       home_volume="hv", proxy="p", jdk="26", memory_gb=1, cpus=1, targets=["quality"],
-                                      requirements=[], keep_going=False, flavour="native",
+                                      requirements=[], keep_going=False,
                                       lent=[(Path("/w/tree/Cubature"), "/work/Cubature")])
         lent = [args[i + 1] for i, a in enumerate(args) if a == "--mount" and "target=/work/Cubature" in args[i + 1]]
         self.assertEqual(len(lent), 1)
@@ -773,9 +763,6 @@ class SandboxRun(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # The stand-in is docker itself, on whatever engine this machine has: the mounts name this machine's folders.
-        flavour = mock.patch.object(sandbox.wb_platform, "docker_flavour", return_value="native")
-        flavour.start()
-        self.addCleanup(flavour.stop)
         self.calls = []
         run, docker = fake_docker(self.calls, json.dumps({"verdict": "refused", "host": "example.org", "port": 443}))
         for target, value in ((sandbox.subprocess, run), (sandbox, docker)):
@@ -909,7 +896,7 @@ def _docker_ready() -> str | None:
     """Why the real-docker test cannot run here, or None when it can."""
     if os.environ.get("WB_SANDBOX_DOCKER") == "0":
         return "WB_SANDBOX_DOCKER=0"
-    # The engine as the command finds it: docker, or docker in WSL through wsl.exe.
+    # The engine as the command finds it: docker, else podman (wb.deployment).
     if shutil.which(sandbox._docker_command()[0]) is None:
         return f"no {sandbox._docker_command()[0]}"
     image = os.environ.get("WB_SANDBOX_IMAGE", sandbox.DEFAULT_IMAGE)

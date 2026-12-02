@@ -102,7 +102,10 @@ class Endpoint:
 
 
 def run_folder() -> Path:
-    return wbconfig.default_folder() / "run"
+    try:
+        return wbconfig.run_folder()
+    except wbconfig.ConfigError:
+        return wbconfig.default_folder() / "run"
 
 
 def discover() -> Endpoint:

@@ -28,6 +28,7 @@ from pathlib import Path, PurePosixPath
 from . import config as wbconfig
 
 DEFAULT_PORT = 7377
+HOST_PORT = 7378  # wb-host's, unless [runner] port says otherwise
 STATE = "/var/lib/wb"
 # The folders Workbench itself writes under [paths] out, as container paths: the entrypoint gives each to Workbench's
 # user. The old [modules.toolchain] pin_cache is still one of them for this release (see wbconfig.OLD_FOLDER_KEYS).
@@ -87,12 +88,16 @@ def restrict(path: Path):
     os.chmod(path, 0o600)
 
 
-def write_secret_file(path: Path, value: str):
+def write_secret_file(path: Path, value: str, mode: int = 0o600):
+    """Writes a secret no one else can read while it is written: made with ``mode`` (0o640 on a server, where the
+    folder's group is Workbench's clients), never wider."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         path.unlink()
-    path.write_text(value, encoding="ascii")
-    restrict(path)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode & 0o640)
+    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+        handle.write(value)
+    os.chmod(path, mode & 0o640)  # past the umask
 
 
 def ensure_host_token(run: Path) -> Path:
@@ -123,32 +128,30 @@ def owned_dirs(config: wbconfig.Config) -> list[str]:
     return owned
 
 
-def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | None = None,
+def generate(config: wbconfig.Config, run: Path, deployment=None, warnings: list | None = None,
              code: Code | None = None) -> dict:
-    """The compose document for this machine's platform profile (see wb.platform). A configured secret whose file
-    is missing is left out with a warning: the commands that need it show as inactive, the rest of Workbench runs.
-    ``code`` is mounted read-only for the entrypoint to run (``code_source``)."""
+    """The compose document for this machine's deployment (wb.deployment: its kind, instance and engine). A configured
+    secret whose file is missing is left out with a warning: the commands that need it show as inactive, the rest of
+    Workbench runs. ``code`` is mounted read-only for the entrypoint to run (``code_source``)."""
     warnings = warnings if warnings is not None else []
-    from . import platform
-    profile = profile or platform.profile()
-
-    def engine(path) -> str:  # a host path as the engine names it (an engine in WSL: /mnt/<drive>/...)
-        return platform.engine_path(path, profile.docker)
-
+    from . import deployment as deployments
+    deployment = deployment or deployments.of(config)
+    engine = deployment.engine
     core = config.table("core")
     api = core.get("api", {}) if isinstance(core.get("api"), dict) else {}
     port = int(api.get("port", DEFAULT_PORT))
     publish = api.get("publish", "127.0.0.1")
     if publish not in ("127.0.0.1", "localhost", "::1"):
         raise ComposeError(f"core.api.publish = {publish!r}: Workbench is published on loopback only (D3)")
+    host_port = int(config.get("runner.port") or HOST_PORT)
     image = (core.get("image") or {}).get("name", "wb-core:dev")
-    volume = (core.get("image") or {}).get("volume", "wb-state")
+    volume = deployment.volume((core.get("image") or {}).get("volume", ""))
     volumes = [f"{volume}:{STATE}"]
     if config.folder:
-        volumes.append(f"{engine(config.folder)}:{CONFIG_MOUNT}:ro")
+        volumes.append(f"{config.folder}:{CONFIG_MOUNT}:ro")
     layer_mounts = [f"{LAYERS_MOUNT}/{index}" for index in range(len(config.layers))]
     for layer, mount in zip(config.layers, layer_mounts):
-        volumes.append(f"{engine(layer)}:{mount}:ro")
+        volumes.append(f"{layer}:{mount}:ro")
     for name, root in wbconfig.roots(config).items():
         host = os.path.expanduser(root["host"])
         container = wbconfig.root_mount(name, root)
@@ -157,33 +160,35 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
             raise ComposeError(f"paths.roots.{name}.mode must be ro or rw")
         if not Path(host).exists():
             raise ComposeError(f"paths.roots.{name}.host {host} does not exist")
-        volumes.append(f"{engine(host)}:{container}:{mode}")
+        volumes.append(f"{host}:{container}:{mode}")
     if code is not None:
-        volumes.append(f"{engine(code.host)}:{RELEASE_MOUNT}:ro")
-    secrets = {"wb_token": {"file": engine(run / "token")}}
+        volumes.append(f"{code.host}:{RELEASE_MOUNT}:ro")
+    secrets = {"wb_token": {"file": str(run / "token")}}
     service_secrets = ["wb_token"]
     host_token = run / "host.token"
     if host_token.exists():
-        secrets["wb_host_token"] = {"file": engine(host_token)}
+        secrets["wb_host_token"] = {"file": str(host_token)}
         service_secrets.append("wb_host_token")
     for name, entry in (config.table("secrets") or {}).items():
         host = Path(os.path.expanduser(entry["host"]))
         if not host.exists():
             warnings.append(f"secret {name}: {host} does not exist; left out (commands that need it are inactive)")
             continue
-        secrets[name] = {"file": engine(host)}
+        secrets[name] = {"file": str(host)}
         service_secrets.append(name)
     service = {
         "image": image,
-        "restart": "unless-stopped",
+        # A server's unit runs the container in the foreground and restarts it; elsewhere the engine does.
+        "restart": "no" if deployment.server else "unless-stopped",
         "init": True,
         "volumes": volumes,
         "secrets": [{"source": name, "target": f"{SECRETS_MOUNT}/{name}"} for name in service_secrets],
-        "environment": {"WB_CONFIG": CONFIG_MOUNT, "WB_IN_CONTAINER": "1", "WB_HOST_URL": profile.host_url,
-                        "WB_SECRETS_DIR": SECRETS_MOUNT,
+        "environment": {"WB_CONFIG": CONFIG_MOUNT, "WB_IN_CONTAINER": "1",
+                        "WB_HOST_URL": f"http://{engine.host_address()}:{host_port}",
+                        "WB_SECRETS_DIR": SECRETS_MOUNT, "WB_INSTANCE": deployment.instance,
                         "WB_CONFIG_LAYERS": ":".join(layer_mounts)},  # the container's own path separator
         "stop_grace_period": "2m",
-        "labels": {"cc.orthrus.wb.profile": f"{profile.os}/{profile.docker}"},
+        "labels": {"cc.orthrus.wb.deployment": deployment.label},
     }
     if code is not None:
         service["environment"]["WB_RELEASE"] = code.release
@@ -192,29 +197,37 @@ def generate(config: wbconfig.Config, run: Path, profile=None, warnings: list | 
     owned = owned_dirs(config)
     if owned:
         service["environment"]["WB_OWNED_DIRS"] = ":".join(owned)  # the container's own path separator
-    if profile.os == "linux" and hasattr(os, "getuid"):
-        # Bind-mounted roots belong to this user; the image's entrypoint runs Workbench as them (image/entrypoint.sh).
-        service["environment"]["WB_UID"] = str(os.getuid())
-        service["environment"]["WB_GID"] = str(os.getgid())
-    if profile.host_networking:
-        # A native Linux engine, or one in WSL whose mirrored networking shares Windows' loopback: share the
-        # host's network and listen on its loopback only. Nothing is published, and wb-host stays on 127.0.0.1 too.
+    # Bind-mounted roots belong to whoever provisioned Workbench; the entrypoint runs Workbench as the uid that is
+    # them inside the container (image/entrypoint.sh), which a rootless engine maps differently.
+    uid, gid = engine.run_as(os.getuid(), os.getgid())
+    service["environment"]["WB_UID"] = str(uid)
+    service["environment"]["WB_GID"] = str(gid)
+    if engine.name == "podman" and engine.rootless:
+        # keep-id: the user is the same uid inside, so the roots stay theirs; the entrypoint still starts as root.
+        service["userns_mode"] = "keep-id"
+        service["user"] = "0:0"
+    if engine.host_networking:
+        # The host's own network, listening on its loopback only: nothing is published, and wb-host stays on
+        # 127.0.0.1 too.
         service["network_mode"] = "host"
         service["environment"]["WB_API_LISTEN"] = "127.0.0.1"
         service["environment"]["WB_API_PORT"] = str(port)
     else:
-        # Docker Desktop: publish on the host's loopback; host.docker.internal reaches the host's loopback.
+        # A network of the engine's own: publish on the host's loopback only, and name the host for the container.
         service["ports"] = [f"127.0.0.1:{port}:{port}"]
-        service["extra_hosts"] = ["host.docker.internal:host-gateway"]
-    return {"name": "wb", "services": {"wb": service}, "volumes": {volume: {}}, "secrets": secrets}
+        if engine.name == "docker-desktop":
+            service["extra_hosts"] = ["host.docker.internal:host-gateway"]
+    return {"name": deployment.instance, "services": {"wb": service}, "volumes": {volume: {}}, "secrets": secrets}
 
 
-def write(config: wbconfig.Config, warnings: list | None = None, release: Path | None = None) -> tuple[Path, int]:
-    folder = config.folder or wbconfig.default_folder()
-    run = folder / "run"
+def write(config: wbconfig.Config, warnings: list | None = None, release: Path | None = None,
+          deployment=None) -> tuple[Path, int]:
+    from . import deployment as deployments
+    deployment = deployment or deployments.of(config)
+    run = wbconfig.run_folder(config)
     run.mkdir(parents=True, exist_ok=True)
-    write_secret_file(run / "token", pysecrets.token_urlsafe(32))
-    document = generate(config, run, warnings=warnings, code=code_source(config, release))
+    write_secret_file(run / "token", pysecrets.token_urlsafe(32), mode=deployment.token_mode())
+    document = generate(config, run, deployment, warnings=warnings, code=code_source(config, release))
     service = document["services"]["wb"]
     if service.get("network_mode") == "host":
         if service["environment"].get("WB_API_LISTEN") != "127.0.0.1":
@@ -231,35 +244,46 @@ def write(config: wbconfig.Config, warnings: list | None = None, release: Path |
     return path, port
 
 
-def docker(*args: str, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
-    from . import platform
-    return subprocess.run([*platform.docker_command(), *args], check=check, text=True, capture_output=capture)
+def engine_command(config: wbconfig.Config | None = None) -> list[str]:
+    """The CLI of this machine's engine: the one [core.deployment] engine names, else the one on PATH. Nothing is
+    asked of the engine; only ``up`` needs to know how it runs (rootless or not)."""
+    from . import deployment as deployments
+    try:
+        named = str((config if config is not None else wbconfig.load()).get("core.deployment.engine") or "auto")
+    except wbconfig.ConfigError:
+        named = "auto"
+    if named != "auto" and not os.environ.get("WB_ENGINE"):
+        return deployments.Engine(named).command
+    return deployments.engine_cli()
 
 
-def check_engine(profile=None):
-    """Refuses an engine the container could not reach wb-host from: one in WSL needs mirrored networking, without
-    which the distro's 127.0.0.1 is not Windows' and the host runner is out of reach."""
-    from . import platform
-    profile = profile or platform.profile()
-    if profile.docker != "wsl":
-        return
-    mode = platform.wsl_networking()
-    if mode != "mirrored":
-        raise ComposeError(f"the engine runs in WSL with {mode or 'unknown'} networking; Workbench needs mirrored "
-                           "networking there (networkingMode=mirrored under [wsl2] in .wslconfig, then wsl --shutdown) "
-                           "so that the container and wb-host share one loopback")
+def check_engine(deployment):
+    """Refuses a deployment the container could not reach wb-host from, before anything starts."""
+    engine = deployment.engine
+    if engine.name == "docker" and engine.rootless and \
+            os.environ.get("DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK", "").lower() != "false":
+        raise ComposeError("the engine is rootless Docker, whose containers reach the host's loopback (where wb-host "
+                           "listens) only when RootlessKit allows it: set DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_"
+                           "LOOPBACK=false for dockerd (systemctl --user edit docker) and in this environment, then "
+                           "restart it; or use Docker as root, or Podman")
 
 
-def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None) -> dict:
+def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None, foreground: bool = False) -> dict:
     """Starts the container on ``release`` (default: the release in service, else this checkout) and waits until
-    it answers."""
-    from . import platform
-    check_engine()
+    it answers. ``foreground`` (a server's unit): runs the engine's compose attached, in place of this process, so
+    systemd supervises the container itself."""
+    from . import deployment as deployments
+    deployment = deployments.of(config)
+    check_engine(deployment)
     warnings: list[str] = []
-    path, port = write(config, warnings, release)
+    path, port = write(config, warnings, release, deployment)
     for warning in warnings:
         print(f"wb: {warning}", file=sys.stderr)
-    docker("compose", "-f", platform.engine_path(path), "up", "-d", "--remove-orphans")
+    compose = [*deployment.engine.compose, "-f", str(path), "up", "--remove-orphans"]
+    if foreground:
+        sys.stdout.flush()
+        os.execvp(compose[0], [*compose, "--abort-on-container-exit"])
+    subprocess.run([*compose, "-d"], check=True, text=True)
     from .client import Client, WbError
     client = Client()
     deadline = time.time() + wait
@@ -274,11 +298,9 @@ def up(config: wbconfig.Config, wait: float = 90, release: Path | None = None) -
 
 
 def down(config: wbconfig.Config):
-    folder = config.folder or wbconfig.default_folder()
-    path = folder / "run" / "compose.generated.yaml"
+    path = wbconfig.run_folder(config) / "compose.generated.yaml"
     if path.exists():
-        from . import platform
-        docker("compose", "-f", platform.engine_path(path), "down")
+        subprocess.run([*engine_command(config), "compose", "-f", str(path), "down"], check=True, text=True)
 
 
 def image_inputs(root: Path) -> list[Path]:
@@ -321,8 +343,7 @@ def inputs_digest(root: Path, tools: list[str] | None = None) -> str:
 def image_label(tag: str) -> str | None:
     """The inputs digest the image ``tag`` was built from: None when there is no such image, "" when it records
     none (an image from before the label)."""
-    from . import platform
-    done = subprocess.run([*platform.docker_command(), "image", "inspect", "--format", "{{json .Config.Labels}}", tag],
+    done = subprocess.run([*engine_command(), "image", "inspect", "--format", "{{json .Config.Labels}}", tag],
                           capture_output=True, text=True)
     if done.returncode != 0:
         return None
@@ -359,15 +380,13 @@ def build(tag: str = "wb-core:dev", tools: list[str] | None = None, root: Path |
         if unknown:
             raise ComposeError(f"[core.image] tools names {unknown[0]}, which image/pins.toml does not pin "
                                f"(pinned: {', '.join(sorted(pinned)) or 'none'})")
-    from . import platform
-    dockerfile = platform.engine_path(root / "image" / "Dockerfile")
-    command = [*platform.docker_command(), "build", "-f", dockerfile, "-t", tag]
+    command = [*engine_command(), "build", "-f", str(root / "image" / "Dockerfile"), "-t", tag]
     if tools:
         command += ["--build-arg", "TOOLS=" + ",".join(tools)]
     command += ["--label", f"{INPUTS_LABEL}={inputs_digest(root, tools)}"]
-    return subprocess.run([*command, platform.engine_path(root)]).returncode
+    return subprocess.run([*command, str(root)]).returncode
 
 
 if __name__ == "__main__":  # pragma: no cover
-    print(json.dumps(generate(wbconfig.load(), wbconfig.default_folder() / "run"), indent=2))
+    print(json.dumps(generate(wbconfig.load(), wbconfig.run_folder()), indent=2))
     sys.exit(0)

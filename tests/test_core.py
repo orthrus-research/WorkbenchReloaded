@@ -48,7 +48,7 @@ class ConfigMerge(unittest.TestCase):
 
     def test_root_mount_matches_compose_in_the_container(self):
         import os
-        from wb import compose, platform
+        from wb import compose, deployment
         self.write("paths.toml", "[roots.out]\nhost = '%s'\nmode = 'rw'\n" % self.folder.as_posix())
         config = wbconfig.load(self.folder)
         os.environ["WB_IN_CONTAINER"] = "1"
@@ -59,7 +59,7 @@ class ConfigMerge(unittest.TestCase):
         run = self.folder / "run"
         run.mkdir()
         (run / "token").write_text("t", encoding="ascii")
-        mounts = compose.generate(config, run, platform.Profile("windows", "desktop"))["services"]["wb"]["volumes"]
+        mounts = compose.generate(config, run, deployment.Deployment(engine=deployment.Engine("docker-desktop")))["services"]["wb"]["volumes"]
         self.assertEqual(root.container, "/mnt/out")
         self.assertIn(f"{self.folder.as_posix()}:/mnt/out:rw", mounts)
         self.assertEqual(resolve(config).roots[0].container, self.folder.as_posix())  # natively: the host path
@@ -97,11 +97,11 @@ class ConfigMerge(unittest.TestCase):
             self.assertEqual(wbconfig.load(self.folder).layers, [])
         finally:
             os.environ.pop("WB_CONFIG_LAYERS")
-        from wb import compose, platform
+        from wb import compose, deployment
         run = self.folder / "run"
         run.mkdir(exist_ok=True)
         (run / "token").write_text("t", encoding="ascii")
-        service = compose.generate(config, run, platform.Profile("windows", "desktop"))["services"]["wb"]
+        service = compose.generate(config, run, deployment.Deployment(engine=deployment.Engine("docker-desktop")))["services"]["wb"]
         self.assertIn(f"{shared.resolve()}:/run/wb/layers/0:ro", service["volumes"])
         self.assertEqual(service["environment"]["WB_CONFIG_LAYERS"], "/run/wb/layers/0")
         (shared / "workbench.toml").write_text("[core.config]\nlayers = ['elsewhere']\n", encoding="utf-8")
@@ -149,7 +149,7 @@ class ConfigMerge(unittest.TestCase):
     def test_paths_out_names_the_out_root_and_the_folders_in_it_once(self):
         import os
         from unittest import mock
-        from wb import compose, platform
+        from wb import compose, deployment
         from wb.workspace import Workspace
         out, projects = Path(tempfile.mkdtemp(prefix="wb-out-")), Path(tempfile.mkdtemp(prefix="wb-projects-"))
         self.write("paths.toml", f"out = '{out.as_posix()}'\n[roots.projects]\nhost = '{projects.as_posix()}'\n")
@@ -177,7 +177,7 @@ class ConfigMerge(unittest.TestCase):
         self.assertEqual(workspace.host_path("/mnt/out/store/x"), Path(out.as_posix()) / "store" / "x")
         run = Path(tempfile.mkdtemp(prefix="wb-run-"))
         (run / "token").write_text("t", encoding="ascii")
-        service = compose.generate(config, run, platform.Profile("windows", "desktop"))["services"]["wb"]
+        service = compose.generate(config, run, deployment.Deployment(engine=deployment.Engine("docker-desktop")))["services"]["wb"]
         self.assertIn(f"{out.as_posix()}:/mnt/out:rw", service["volumes"])
         self.assertIn(f"{projects.as_posix()}:/mnt/projects:ro", service["volumes"])
         self.assertEqual(service["environment"]["WB_OWNED_DIRS"],

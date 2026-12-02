@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import config as wbconfig
 
-CONTAINER = "wb-wb-1"
+SERVICE = "wb"  # the compose file's one service
 KEEP = 14  # backups kept: two weeks of nightly runs
 _MADE = re.compile(r"\d{8}-\d{6}\Z")  # how main() names a backup's folder
 STATE_DB = "/var/lib/wb/db/wb.sqlite"
@@ -106,19 +106,22 @@ def main(args) -> int:
     folder = _target(config, args.to) / time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True, exist_ok=True)
     script = snapshot_script(STATE_DB, SNAPSHOT)
-    from . import platform
-    docker = platform.docker_command()
+    # Through the generated compose file and its service, never a container's name: that is the engine's to choose
+    # (docker compose and podman compose spell it differently) and the instance's.
+    from . import compose
+    service = [*compose.engine_command(config), "compose", "-f",
+               str(wbconfig.run_folder(config) / "compose.generated.yaml")]
     try:
-        subprocess.run([*docker, "exec", CONTAINER, "python3", "-c", script], check=True, capture_output=True,
+        subprocess.run([*service, "exec", "-T", SERVICE, "python3", "-c", script], check=True, capture_output=True,
                        text=True)
-        subprocess.run([*docker, "cp", f"{CONTAINER}:{SNAPSHOT}", platform.engine_path(folder / "wb.sqlite")],
+        subprocess.run([*service, "cp", f"{SERVICE}:{SNAPSHOT}", str(folder / "wb.sqlite")],
                        check=True, capture_output=True, text=True)
     except (OSError, subprocess.CalledProcessError) as error:
         detail = getattr(error, "stderr", "") or str(error)
         print(f"wb: the database could not be backed up: {detail.strip()[-300:]}", file=sys.stderr)
         return 3
     finally:
-        subprocess.run([*docker, "exec", CONTAINER, "rm", "-f", SNAPSHOT], capture_output=True)
+        subprocess.run([*service, "exec", "-T", SERVICE, "rm", "-f", SNAPSHOT], capture_output=True)
     manifest = {"made": time.strftime("%Y-%m-%dT%H:%M:%S"), "files": {}}
     database = folder / "wb.sqlite"
     manifest["files"]["wb.sqlite"] = {"sha256": _sha256(database), "bytes": database.stat().st_size,

@@ -353,8 +353,8 @@ class ComposeCode(unittest.TestCase):
         self.folder.cleanup()
 
     def service(self, code):
-        from wb import compose, platform
-        return compose.generate(self.config, self.run_dir, platform.Profile("windows", "desktop"), code=code)[
+        from wb import compose, deployment
+        return compose.generate(self.config, self.run_dir, deployment.Deployment(engine=deployment.Engine("docker-desktop")), code=code)[
             "services"]["wb"]
 
     def test_the_release_in_service_is_mounted_read_only_and_named(self):

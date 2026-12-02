@@ -1,17 +1,26 @@
-"""Platform neutrality: the compose profile per Docker flavour, login start-up on each OS, and directory links."""
+"""The deployment: the compose file per kind and engine, the folders a kind keeps, login start-up, and links."""
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import REPO  # noqa: E402
 
-from wb import compose, platform  # noqa: E402
+from wb import compose, deployment, platform  # noqa: E402
 from wb import config as wbconfig  # noqa: E402
+from wb.deployment import Deployment, Engine  # noqa: E402
 from wb_host import startup  # noqa: E402
+
+DOCKER = Deployment("workstation", "wb", Engine("docker"))
+ROOTLESS = Deployment("workstation", "wb", Engine("docker", rootless=True))
+PODMAN = Deployment("workstation", "wb", Engine("podman", rootless=True))
+DESKTOP = Deployment("workstation", "wb", Engine("docker-desktop"))
+SERVER = Deployment("server", "lab2", Engine("docker"))
 
 
 class Compose(unittest.TestCase):
@@ -22,24 +31,83 @@ class Compose(unittest.TestCase):
         self.run.mkdir()
         (self.run / "token").write_text("t", encoding="ascii")
 
-    def test_desktop_publishes_on_loopback(self):
-        document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("windows", "desktop"))
-        service = document["services"]["wb"]
-        self.assertEqual(service["ports"], ["127.0.0.1:7377:7377"])
-        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://host.docker.internal:7378")
+    def service(self, deployment, **kw):
+        return compose.generate(wbconfig.load(self.folder), self.run, deployment, **kw)["services"]["wb"]
+
+    def test_docker_as_root_shares_the_host_loopback(self):
+        service = self.service(DOCKER)
+        self.assertEqual(service["network_mode"], "host")
+        self.assertNotIn("ports", service)
+        self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
+        self.assertEqual((service["environment"]["WB_UID"], service["environment"]["WB_GID"]),
+                         (str(os.getuid()), str(os.getgid())))
+        self.assertEqual(service["restart"], "unless-stopped")
+        self.assertEqual(service["labels"]["cc.orthrus.wb.deployment"], "workstation/wb/docker")
+
+    def test_the_host_runners_port_comes_from_config(self):
+        (self.folder / "workbench.toml").write_text("[core.api]\nport = 7477\n[runner]\nport = 7578\n",
+                                                   encoding="utf-8")
+        service = self.service(DOCKER)
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7578")
+        self.assertEqual(service["environment"]["WB_API_PORT"], "7477")
+
+    def test_rootless_docker_publishes_on_loopback_and_runs_as_container_root(self):
+        service = self.service(ROOTLESS)
         self.assertNotIn("network_mode", service)
+        self.assertEqual(service["ports"], ["127.0.0.1:7377:7377"])
+        self.assertNotIn("extra_hosts", service)
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://10.0.2.2:7378")
+        self.assertEqual((service["environment"]["WB_UID"], service["environment"]["WB_GID"]), ("0", "0"))
+
+    def test_rootless_docker_without_the_host_loopback_is_refused(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(compose.ComposeError) as raised:
+                compose.check_engine(ROOTLESS)
+        self.assertIn("DISABLE_HOST_LOOPBACK=false", str(raised.exception))
+        with mock.patch.dict(os.environ, {"DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK": "false"}):
+            compose.check_engine(ROOTLESS)
+        for fine in (DOCKER, PODMAN, DESKTOP):
+            compose.check_engine(fine)
+
+    def test_rootless_podman_keeps_the_users_id_and_the_host_network(self):
+        service = self.service(PODMAN)
+        self.assertEqual(service["network_mode"], "host")
+        self.assertEqual((service["userns_mode"], service["user"]), ("keep-id", "0:0"))
+        self.assertEqual(service["environment"]["WB_UID"], str(os.getuid()))
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
+        self.assertNotIn("userns_mode", self.service(DOCKER))
+
+    def test_docker_desktop_publishes_on_loopback_and_names_the_host(self):
+        service = self.service(DESKTOP)
+        self.assertEqual(service["ports"], ["127.0.0.1:7377:7377"])
+        self.assertEqual(service["extra_hosts"], ["host.docker.internal:host-gateway"])
+        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://host.docker.internal:7378")
+        self.assertEqual(service["environment"]["WB_UID"], "1000")
+
+    def test_an_instance_names_the_project_and_its_volume(self):
+        document = compose.generate(wbconfig.load(self.folder), self.run, SERVER)
+        self.assertEqual(document["name"], "lab2")
+        self.assertEqual(list(document["volumes"]), ["lab2-state"])
+        service = document["services"]["wb"]
+        self.assertEqual(service["volumes"][0], "lab2-state:/var/lib/wb")
+        self.assertEqual(service["environment"]["WB_INSTANCE"], "lab2")
+        self.assertEqual(service["restart"], "no")  # its unit supervises it
+        default = compose.generate(wbconfig.load(self.folder), self.run, DOCKER)
+        self.assertEqual((default["name"], list(default["volumes"])), ("wb", ["wb-state"]))  # as before
+        (self.folder / "workbench.toml").write_text("[core.image]\nvolume = 'kept'\n", encoding="utf-8")
+        self.assertEqual(list(compose.generate(wbconfig.load(self.folder), self.run, SERVER)["volumes"]), ["kept"])
 
     def test_missing_secret_is_left_out_with_a_warning(self):
         (self.folder / "secrets.toml").write_text("[vast_api_key]\nhost = 'no/such/file'\n", encoding="utf-8")
         warnings = []
-        document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("windows", "desktop"),
-                                    warnings)
+        document = compose.generate(wbconfig.load(self.folder), self.run, DOCKER, warnings)
         self.assertNotIn("vast_api_key", document["secrets"])
         self.assertNotIn("vast_api_key", [s["source"] for s in document["services"]["wb"]["secrets"]])
         self.assertIn("vast_api_key", warnings[0])
 
     def test_the_config_its_layers_and_every_secret_are_mounted_under_the_private_folder(self):
-        # Mounted files keep their drive's modes; the entrypoint makes /run/wb Workbench's alone, so a check's steps,
+        # Mounted files keep their own modes; the entrypoint makes /run/wb Workbench's alone, so a check's steps,
         # which run as a user of their own, reach none of them (image/entrypoint.sh).
         layer = Path(tempfile.mkdtemp())
         secret = self.folder / "vast.key"
@@ -48,8 +116,7 @@ class Compose(unittest.TestCase):
                                                    encoding="utf-8")
         (self.folder / "secrets.toml").write_text(f"[vast_api_key]\nhost = '{secret.as_posix()}'\n", encoding="utf-8")
         (self.run / "host.token").write_text("h", encoding="ascii")
-        document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("linux", "native"))
-        service = document["services"]["wb"]
+        service = self.service(DOCKER)
         self.assertEqual(sorted((s["source"], s["target"]) for s in service["secrets"]),
                          [("vast_api_key", "/run/wb/secrets/vast_api_key"), ("wb_host_token", "/run/wb/secrets/wb_host_token"),
                           ("wb_token", "/run/wb/secrets/wb_token")])
@@ -61,38 +128,6 @@ class Compose(unittest.TestCase):
         self.assertEqual((environment["WB_CONFIG"], environment["WB_SECRETS_DIR"], environment["WB_CONFIG_LAYERS"]),
                          ("/run/wb/config", "/run/wb/secrets", "/run/wb/layers/0"))
 
-    def test_native_linux_shares_the_host_loopback(self):
-        document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("linux", "native"))
-        service = document["services"]["wb"]
-        self.assertEqual(service["network_mode"], "host")
-        self.assertNotIn("ports", service)
-        self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
-        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
-
-    def test_wsl_engine_shares_the_loopback_and_names_drive_paths_its_way(self):
-        from unittest import mock
-        with mock.patch.object(platform, "engine_path", side_effect=lambda p, f=None: f"/engine{Path(p).as_posix()}"):
-            document = compose.generate(wbconfig.load(self.folder), self.run, platform.Profile("windows", "wsl"))
-        service = document["services"]["wb"]
-        self.assertEqual(service["network_mode"], "host")
-        self.assertNotIn("ports", service)
-        self.assertNotIn("extra_hosts", service)
-        self.assertEqual(service["environment"]["WB_API_LISTEN"], "127.0.0.1")
-        self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
-        self.assertEqual(service["volumes"][1], f"/engine{self.folder.as_posix()}:/run/wb/config:ro")
-        self.assertEqual(document["secrets"]["wb_token"]["file"], f"/engine{(self.run / 'token').as_posix()}")
-        self.assertEqual(service["labels"]["cc.orthrus.wb.profile"], "windows/wsl")
-
-    def test_wsl_engine_without_mirrored_networking_is_refused(self):
-        from unittest import mock
-        with mock.patch.object(platform, "wsl_networking", return_value="nat"):
-            with self.assertRaises(compose.ComposeError) as raised:
-                compose.check_engine(platform.Profile("windows", "wsl"))
-        self.assertIn("mirrored", str(raised.exception))
-        with mock.patch.object(platform, "wsl_networking", return_value="mirrored"):
-            compose.check_engine(platform.Profile("windows", "wsl"))
-        compose.check_engine(platform.Profile("windows", "desktop"))  # asks WSL nothing
-
     def test_folders_workbench_writes_in_an_rw_root_are_given_to_its_user(self):
         out, src = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
         (self.folder / "paths.toml").write_text(
@@ -103,8 +138,7 @@ class Compose(unittest.TestCase):
         (modules / "ci.toml").write_text("pin_cache = '/mnt/out/cache/pins'\nrecords = '/mnt/out/ci/records'\n",
                                          encoding="utf-8")
         (modules / "toolchain.toml").write_text("pin_cache = '/mnt/out/cache/pins'\n", encoding="utf-8")
-        environment = compose.generate(wbconfig.load(self.folder), self.run,
-                                       platform.Profile("windows", "desktop"))["services"]["wb"]["environment"]
+        environment = self.service(DOCKER)["environment"]
         self.assertEqual(environment["WB_OWNED_DIRS"], "/mnt/out/cache/pins:/mnt/out/ci/records")
         # A ro root, a root itself, a relative path and an escape are never given away.
         (modules / "toolchain.toml").write_text("", encoding="utf-8")
@@ -112,44 +146,112 @@ class Compose(unittest.TestCase):
             (modules / "ci.toml").write_text(f"pin_cache = '{value}'\n", encoding="utf-8")
             self.assertEqual(compose.owned_dirs(wbconfig.load(self.folder)), [], value)
         (modules / "ci.toml").write_text("", encoding="utf-8")
-        environment = compose.generate(wbconfig.load(self.folder), self.run,
-                                       platform.Profile("windows", "desktop"))["services"]["wb"]["environment"]
-        self.assertNotIn("WB_OWNED_DIRS", environment)
+        self.assertNotIn("WB_OWNED_DIRS", self.service(DOCKER)["environment"])
+
+    def test_a_servers_token_is_readable_by_its_group_and_a_workstations_by_its_user_alone(self):
+        for kind, mode in (("workstation", 0o600), ("server", 0o640)):
+            path = self.folder / f"{kind}.token"
+            compose.write_secret_file(path, "x", mode=Deployment(kind).token_mode())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, kind)
+            self.assertEqual(path.read_text(encoding="ascii"), "x")
+
+
+class Kinds(unittest.TestCase):
+    """What each kind keeps where."""
+
+    def test_a_workstation_keeps_the_users_folders(self):
+        home = Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(home / "data")}):
+            self.assertEqual(DOCKER.releases(), home / "data" / "wb" / "releases")
+            self.assertEqual(DOCKER.lab_home(), home / "data" / "wb" / "lab")
+        self.assertEqual(DOCKER.run_folder(home / "cfg"), home / "cfg" / "run")
+        self.assertIsNone(DOCKER.gpu_folder())
+        self.assertEqual((DOCKER.scope, DOCKER.unit("wb-host")), (["--user"], "wb-host.service"))
+
+    def test_a_server_keeps_the_machines_folders(self):
+        self.assertEqual(SERVER.run_folder(Path("/etc/wb")), Path("/var/lib/wb-lab2/run"))
+        self.assertEqual(SERVER.releases(), Path("/opt/wb/lab2"))
+        self.assertEqual(Deployment("server").releases(), Path("/opt/wb/releases"))
+        self.assertEqual(SERVER.lab_home(), Path("/var/lib/wb-host/lab2/lab"))
+        self.assertEqual(SERVER.gpu_folder(), Path("/var/lib/wb-gpu"))  # one lease for every instance and user
+        self.assertEqual((SERVER.scope, SERVER.unit("wb-host")), ([], "wb-host@lab2.service"))  # scrub: allow
+
+    def test_kind_and_instance_are_checked_and_the_environment_wins(self):
+        with self.assertRaises(deployment.DeploymentError):
+            Deployment("laptop")
+        for bad in ("WB", "1st", "a_b", "x" * 32):
+            with self.assertRaises(deployment.DeploymentError, msg=bad):
+                Deployment("workstation", bad)
+        with mock.patch.dict(os.environ, {"WB_KIND": "server", "WB_INSTANCE": "ci"}):
+            found = deployment.named("workstation", "wb")
+        self.assertEqual((found.kind, found.instance), ("server", "ci"))
+
+    def test_the_settings_take_the_lab_and_the_lease_from_the_kind(self):
+        from wb_core.settings import resolve
+        folder = Path(tempfile.mkdtemp())
+        (folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n",
+                                              encoding="utf-8")
+        runner = resolve(wbconfig.load(folder)).runner
+        self.assertEqual(runner["lab_home"], "/var/lib/wb-host/lab2/lab")
+        self.assertEqual((runner["lease_file"], runner["coordination_dir"]),
+                         ("/var/lib/wb-gpu/gpu.lock", "/var/lib/wb-gpu/coordination"))
+        self.assertEqual(runner["token_file"], "/var/lib/wb-lab2/run/host.token")
+        (folder / "workbench.toml").write_text("[runner]\nlab_home = '/srv/lab'\nlease_file = '/srv/lab/l.lock'\n",
+                                              encoding="utf-8")
+        runner = resolve(wbconfig.load(folder)).runner
+        self.assertEqual((runner["lab_home"], runner["lease_file"]), ("/srv/lab", "/srv/lab/l.lock"))
+        self.assertIsNone(runner.get("coordination_dir"))  # a workstation's lanes stay under its lab home
+        self.assertEqual(runner["token_file"], str(folder / "run" / "host.token"))
+
+    def test_a_user_without_a_folder_of_their_own_reaches_the_servers(self):
+        home, system = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(home)}, clear=False), \
+                mock.patch.object(wbconfig, "SYSTEM_FOLDER", system):
+            os.environ.pop("WB_CONFIG", None)
+            self.assertEqual(wbconfig.default_folder(), home / "wb")  # no server config either
+            (system / "workbench.toml").write_text("", encoding="utf-8")
+            self.assertEqual(wbconfig.default_folder(), system)
+            (home / "wb").mkdir()
+            self.assertEqual(wbconfig.default_folder(), home / "wb")  # their own wins
 
 
 class Engines(unittest.TestCase):
-    """Where the docker CLI runs and how host paths reach it, per Docker flavour."""
+    """Which engine this machine has, as its CLIs say."""
 
-    def test_wsl_engine_paths_are_the_distros(self):
-        cases = {r"D:\work\ref": "/mnt/d/work/ref", "E:\\": "/mnt/e",  # scrub: allow
-                 "e:/a/b/": "/mnt/e/a/b", "C:": "/mnt/c"}  # scrub: allow
-        for host, engine in cases.items():
-            self.assertEqual(platform.engine_path(host, "wsl"), engine, host)
-        for host in (r"\\server\share\x", "relative\\x"):
-            with self.assertRaises(ValueError):
-                platform.engine_path(host, "wsl")
-        self.assertEqual(platform.engine_path(r"D:\work", "desktop"), r"D:\work")  # scrub: allow
+    def detect(self, answers: dict, which: dict, name="auto"):
+        def ask(argv, timeout=20):
+            return answers.get(argv[0])
+        with mock.patch.object(deployment, "_ask", side_effect=ask), \
+                mock.patch.object(deployment.shutil, "which", side_effect=which.get), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            return deployment.detect_engine(name)
 
-    def test_docker_runs_in_the_engines_distro(self):
-        from unittest import mock
-        with mock.patch.dict(os.environ, {"WB_WSL_DISTRO": "Lab"}):
-            self.assertEqual(platform.docker_command("wsl"), ["wsl.exe", "-d", "Lab", "--exec", "docker"])
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(platform.docker_command("wsl"), ["wsl.exe", "--exec", "docker"])
-        self.assertEqual(platform.docker_command("desktop"), ["docker"])
-        self.assertEqual(platform.docker_command("native"), ["docker"])
+    def test_docker_as_root_rootless_or_desktop(self):
+        docker = {"docker": "/usr/bin/docker"}
+        self.assertEqual(self.detect({"docker": '{"SecurityOptions": ["name=seccomp"]}'}, docker), Engine("docker"))
+        self.assertEqual(self.detect({"docker": '{"SecurityOptions": ["name=seccomp", "name=rootless"]}'}, docker),
+                         Engine("docker", rootless=True))
+        self.assertEqual(self.detect({"docker": '{"OperatingSystem": "Docker Desktop"}'}, docker),
+                         Engine("docker-desktop"))
 
-    def test_windows_without_a_docker_cli_uses_wsl(self):
-        from unittest import mock
-        found = {"docker": None, "wsl.exe": r"C:\Windows\System32\wsl.exe"}  # scrub: allow
-        with mock.patch.object(platform, "os_name", return_value="windows"), \
-                mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch.object(platform.shutil, "which", side_effect=found.get):
-            self.assertEqual(platform.docker_flavour(), "wsl")
-            found["docker"] = r"C:\Program Files\Docker\docker.exe"  # scrub: allow
-            self.assertEqual(platform.docker_flavour(), "desktop")
-        with mock.patch.dict(os.environ, {"WB_DOCKER_FLAVOUR": "wsl"}):
-            self.assertEqual(platform.docker_flavour(), "wsl")
+    def test_podman_when_docker_does_not_answer(self):
+        both = {"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"}
+        self.assertEqual(self.detect({"podman": "true"}, both), Engine("podman", rootless=True))
+        self.assertEqual(self.detect({"podman": "false"}, {"podman": "/usr/bin/podman"}), Engine("podman"))
+
+    def test_none_is_said_and_a_named_one_is_taken(self):
+        with self.assertRaises(deployment.DeploymentError):
+            self.detect({}, {})
+        self.assertEqual(self.detect({"podman": "true"}, {}, name="podman"), Engine("podman", rootless=True))
+        with mock.patch.dict(os.environ, {"WB_ENGINE": "nerdctl"}):
+            with self.assertRaises(deployment.DeploymentError):
+                deployment.detect_engine()
+
+    def test_commands_per_engine(self):
+        self.assertEqual(Engine("docker").compose, ["docker", "compose"])
+        self.assertEqual(Engine("podman", rootless=True).compose, ["podman", "compose"])
+        self.assertEqual(Engine("podman").label, "podman")
+        self.assertEqual(ROOTLESS.label, "workstation/wb/docker-rootless")
 
 
 class ToolPaths(unittest.TestCase):

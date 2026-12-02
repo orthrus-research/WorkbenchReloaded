@@ -352,4 +352,8 @@ class HostServer(ThreadingHTTPServer):
         self.runner, self.token = runner, token
         super().__init__(("127.0.0.1", port), _Handler)
         port = self.server_address[1]
-        self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"host.docker.internal:{port}"}
+        # The names the core calls this loopback by, per engine (wb.deployment): the host's own network, Docker
+        # Desktop's host name, and rootless Docker's way to the host (RootlessKit forwards it to this loopback).
+        from wb.deployment import ROOTLESS_HOST
+        self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"host.docker.internal:{port}",
+                        f"{ROOTLESS_HOST}:{port}"}

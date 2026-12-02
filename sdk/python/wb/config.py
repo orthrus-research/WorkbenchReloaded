@@ -56,11 +56,29 @@ class Config:
         return self.origins.get(dotted)
 
 
+SYSTEM_FOLDER = Path("/etc/wb")  # a server's config folder (wb.deployment), every user's when they have none
+
+
 def default_folder() -> Path:
+    """WB_CONFIG, else the user's own folder (XDG_CONFIG_HOME/wb, ~/.config/wb), else a server's /etc/wb when the user
+    has none, so every user of a shared machine reaches its one Workbench."""
     explicit = os.environ.get("WB_CONFIG")
     if explicit:
         return Path(explicit)
-    return Path.home() / ".config" / "wb"
+    base = os.environ.get("XDG_CONFIG_HOME")
+    own = (Path(base) if base else Path.home() / ".config") / "wb"
+    if not own.exists() and (SYSTEM_FOLDER / ROOT_FILE).is_file():
+        return SYSTEM_FOLDER
+    return own
+
+
+def run_folder(config: "Config | None" = None) -> Path:
+    """Where ``wb up`` writes the token, the compose file and the endpoint, and wb deploy its records: the config
+    folder's run/ on a workstation, /var/lib/wb-<instance>/run on a server (wb.deployment)."""
+    from . import deployment
+    config = config if config is not None else load()
+    folder = Path(config.folder or default_folder())
+    return deployment.describe(config).run_folder(folder)
 
 
 def namespace_of(folder: Path, path: Path) -> tuple[str, ...]:

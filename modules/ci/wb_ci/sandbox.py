@@ -27,9 +27,8 @@ command keeps every trusted step for itself and gives the commit's code only a c
   JDKs and the set's plugins from the Store, and a Store of the run's own holding only the files the base's
   [uses] reads, each checked against its SHA-256. Nothing is fetched into or written to the Store; the rescue
   repository and the pin cache are not given, as on the host.
-- docker is this machine's engine as wb.platform finds it: Docker Desktop's or a native CLI, or on Windows an engine
-  in a WSL distro, reached through wsl.exe with every mounted folder named as the distro names it (/mnt/<drive>/...).
-  The sandbox's own folders must then be on a drive.
+- docker is this machine's engine as wb.deployment finds it: Docker (as root or rootless) or Podman, whose CLIs take
+  the same arguments here. The daemon's image is found by the deployment's instance (WB_INSTANCE), its compose project.
 
 The commit's code can still make its own checks pass by changing the build: the verdict says what the base's checks
 reported on that tree, and a review reads the change."""
@@ -47,7 +46,6 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wb import platform as wb_platform
 from wb_core.module import Context, EnvironmentProblem, ParamError
 
 from . import commands as ci
@@ -67,14 +65,9 @@ DEFAULT_IMAGE = "wb-core:dev"
 # ---------------------------------------------------------------------------------------------
 # what the run is: pure, so the tests can read it
 
-def mount_source(path: Path, flavour: str | None = None) -> str:
-    """A host folder as the engine's docker CLI names it in a mount: unchanged, except with an engine in WSL, where a
-    drive path becomes /mnt/<drive>/... A folder the engine cannot reach is the machine's problem, said by name."""
-    try:
-        return wb_platform.engine_path(path, flavour)
-    except ValueError:
-        raise EnvironmentProblem(f"{path} is not on a drive, and the engine in WSL reaches only drive paths; set "
-                                 "[modules.ci] sandbox_root to a folder on a drive") from None
+def mount_source(path: Path) -> str:
+    """A host folder as the engine names it in a mount: its absolute path."""
+    return str(Path(path).absolute())
 
 
 def dns_label(job: str) -> str:
@@ -91,21 +84,19 @@ def volume_names(tag: str) -> tuple[str, str]:
     return f"wb-sandbox-tree-{tag}", f"wb-sandbox-home-{tag}"
 
 
-def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str, out: Path,
-                  flavour: str | None = None) -> list[str]:
+def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str, out: Path) -> list[str]:
     """``docker run`` arguments for the step that fills the run's volumes: the clone copied into the tree volume, links
     as links, and both volumes and the (empty) output folder given to nobody. It runs as root only to change owners,
     with no network and no capability but those, and sees the clone read-only. The tree and home are volumes, not
-    folders of this machine, because an engine in WSL cannot change a mode on a drive folder for anyone but the
-    folder's owner, which builds do (Gradle sets 700 on its daemon folder), and a volume on the engine's own disk is
-    faster to build in. The output folder stays this machine's, which reads it; where the drive keeps Linux owners
-    (WSL's metadata option) it must be nobody's for the run to write it, and elsewhere the change is a no-op."""
+    folders of this machine: nobody owns them, so a build can set the modes it sets (Gradle 700 on its daemon folder)
+    without this machine's folders being given away, and a volume on the engine's own disk is faster to build in. The
+    output folder stays this machine's, which reads it, and is given to nobody for the run to write it."""
     return ["run", "--rm", "--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "CHOWN",
             "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--security-opt", "no-new-privileges",
-            "--no-healthcheck", "--mount", f"type=bind,source={mount_source(clone, flavour)},target=/src,readonly",
+            "--no-healthcheck", "--mount", f"type=bind,source={mount_source(clone)},target=/src,readonly",
             "--mount", f"type=volume,source={tree_volume},target=/tree",
             "--mount", f"type=volume,source={home_volume},target=/home",
-            "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
+            "--mount", f"type=bind,source={mount_source(out)},target=/out",
             "--entrypoint", "sh", image, "-c",
             f"cp -a /src/. /tree/ && chown -hR {NOBODY} /tree /home && (chown {NOBODY} /out 2>/dev/null || true)"]
 
@@ -113,13 +104,12 @@ def populate_args(*, image: str, clone: Path, tree_volume: str, home_volume: str
 def container_args(*, name: str, network: str, image: str, release: Path, tree_volume: str, project_dir: str,
                    jobs: Path, out: Path, home_volume: str, proxy: str, jdk: str, memory_gb: int, cpus: int,
                    targets: list[str], requirements: list[str], keep_going: bool,
-                   flavour: str | None = None, set_inputs: "SetInputs | None" = None,
+                   set_inputs: "SetInputs | None" = None,
                    lent: list | None = None) -> list[str]:
     """``docker run`` arguments for the run's container: the five mounts and nothing more (its tree and home volumes,
     the base's jobs file and the release read-only, the output folder), as nobody, with every capability dropped, no
     new privileges, a read-only root and limits, on the run's internal network, reaching out only through ``proxy``.
-    The image's healthcheck asks for the daemon, which is not here: it is switched off. ``flavour`` is the machine's
-    docker flavour (None: this machine's), which decides how the mounts name host folders. ``set_inputs``, for a
+    The image's healthcheck asks for the daemon, which is not here: it is switched off. ``set_inputs``, for a
     check that builds on the set ({gradle}, or a base with [uses]), adds the set's inputs under /set, every one
     read-only, and their environment. ``lent``: (host folder, container path) of the files another project's tree
     lends the checks, beside the tree, read-only."""
@@ -138,16 +128,16 @@ def container_args(*, name: str, network: str, image: str, release: Path, tree_v
             "--pids-limit", "4096", "--memory", f"{memory_gb}g", "--memory-swap", f"{memory_gb}g",
             "--cpus", str(cpus), "--workdir", f"/work/{project_dir}",
             "--mount", f"type=volume,source={tree_volume},target=/work/{project_dir}",
-            "--mount", f"type=bind,source={mount_source(jobs.parent, flavour)},target=/jobs,readonly",
-            "--mount", f"type=bind,source={mount_source(out, flavour)},target=/out",
+            "--mount", f"type=bind,source={mount_source(jobs.parent)},target=/jobs,readonly",
+            "--mount", f"type=bind,source={mount_source(out)},target=/out",
             "--mount", f"type=volume,source={home_volume},target=/sandbox/home",
-            "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly"]
+            "--mount", f"type=bind,source={mount_source(release)},target=/opt/wb/release,readonly"]
     if set_inputs is not None:
         for source, target in set_inputs.mounts:
-            args += ["--mount", f"type=bind,source={mount_source(source, flavour)},target={target},readonly"]
+            args += ["--mount", f"type=bind,source={mount_source(source)},target={target},readonly"]
         env.update(set_inputs.env)
     for source, target in lent or []:
-        args += ["--mount", f"type=bind,source={mount_source(source, flavour)},target={target},readonly"]
+        args += ["--mount", f"type=bind,source={mount_source(source)},target={target},readonly"]
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
     args += ["--entrypoint", "python3", image, INNER, "--root", f"/work/{project_dir}", "--config",
@@ -181,12 +171,12 @@ def network_gateway(ipam_json: str) -> str:
     return ", ".join(str(c.get("Gateway")) for c in configs if isinstance(c, dict) and c.get("Gateway"))
 
 
-def proxy_args(*, name: str, image: str, release: Path, hosts: list[str], flavour: str | None = None) -> list[str]:
+def proxy_args(*, name: str, image: str, release: Path, hosts: list[str]) -> list[str]:
     """``docker run`` arguments for the run's egress proxy: on the default bridge (the internal network is connected
     after), as nobody, with nothing mounted but the release."""
     return ["run", "--detach", "--name", name, "--network", "bridge", "--no-healthcheck", "--user", NOBODY, "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "256", "--memory", "256m",
-            "--mount", f"type=bind,source={mount_source(release, flavour)},target=/opt/wb/release,readonly",
+            "--mount", f"type=bind,source={mount_source(release)},target=/opt/wb/release,readonly",
             "--entrypoint", "python3", image, EGRESS, "--port", str(PROXY_PORT), "--hosts", ",".join(hosts)]
 
 
@@ -432,8 +422,9 @@ def uses_gradle(config, targets: list[str]) -> list[str]:
 # the run
 
 def _docker_command() -> list[str]:
-    """The docker CLI of this machine's engine: docker itself, or docker in the WSL distro through wsl.exe."""
-    return wb_platform.docker_command()
+    """The CLI of this machine's engine (wb.deployment: docker or podman, which take the same arguments here)."""
+    from wb import deployment
+    return deployment.engine_cli()
 
 
 def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedProcess:
@@ -444,7 +435,7 @@ def _run_docker(args: list[str], timeout: float | None) -> subprocess.CompletedP
         # The command is checked here, not as the module's requirement: that one is read in the daemon's container,
         # which never has this machine's docker.
         raise EnvironmentProblem(f"{command[0]} is not on this machine's PATH, and the sandbox runs docker through it "
-                                 f"({' '.join(command)}); install the engine, or set WB_DOCKER_FLAVOUR") from None
+                                 f"({' '.join(command)}); install the engine, or name it with WB_ENGINE") from None
 
 
 def _docker(ctx: Context, args: list[str], timeout: float | None = 120, check: bool = True) -> subprocess.CompletedProcess:
@@ -462,7 +453,8 @@ def _image(ctx: Context) -> str:
     configured = str(ctx.config.get("sandbox_image") or "")
     if configured:
         return configured
-    done = _docker(ctx, ["ps", "--filter", "label=com.docker.compose.project=wb", "--filter",
+    instance = os.environ.get("WB_INSTANCE") or "wb"  # the deployment's: its compose project
+    done = _docker(ctx, ["ps", "--filter", f"label=com.docker.compose.project={instance}", "--filter",
                          "label=com.docker.compose.service=wb", "--format", "{{.Image}}"], check=False)
     image = next((line.strip() for line in (done.stdout or "").splitlines() if line.strip()), "")
     if image:

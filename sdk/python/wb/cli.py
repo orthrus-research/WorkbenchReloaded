@@ -519,7 +519,7 @@ def cmd_schema(args) -> int:
 
 def cmd_up(args) -> int:
     try:
-        health = compose.up(wbconfig.load())
+        health = compose.up(wbconfig.load(), foreground=getattr(args, "foreground", False))
     except (compose.ComposeError, wbconfig.ConfigError) as error:
         print(f"wb: {error}", file=sys.stderr)
         return 3
@@ -659,7 +659,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--schedule", action="store_true",
                    help="print the lines that run --nightly and wb backup each night (wb setup --yes installs them)")
     add("schema", cmd_schema, "print the API schema")
-    add("up", cmd_up, "start the container")
+    p = add("up", cmd_up, "start the container")
+    p.add_argument("--foreground", action="store_true",
+                   help="run the container attached, in place of wb (a server's unit, which supervises it)")
     add("down", cmd_down, "stop the container")
     add("restart", cmd_restart, "restart the container (new token)")
     p = add("status", cmd_status, "health of the daemon")

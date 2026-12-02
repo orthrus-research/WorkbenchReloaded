@@ -22,7 +22,7 @@ for folder in ("modules/tools", "modules/build", "modules/lab", "modules/ci", "h
     sys.path.insert(0, str(REPO / folder))
 
 from wb import config as wbconfig  # noqa: E402
-from wb import platform  # noqa: E402
+from wb import deployment  # noqa: E402
 from wb_ci import commands as ci  # noqa: E402
 from wb_core import settings  # noqa: E402
 
@@ -82,7 +82,7 @@ def _store_gradle() -> Path | None:
 def _container_ready() -> str | None:
     if os.environ.get("WB_STEP_TEST") == "0":
         return "WB_STEP_TEST=0"
-    command = platform.docker_command()
+    command = deployment.engine_cli()
     if shutil.which(command[0]) is None:
         return f"no {command[0]}"
     try:
@@ -110,11 +110,11 @@ class InTheContainer(unittest.TestCase):
         (config / "secrets").mkdir()
         (config / "run" / "token").write_text(markers["config_token"], encoding="ascii")
         (config / "secrets" / "release_mirror_secret").write_text(markers["config_secret"], encoding="ascii")
-        path = platform.engine_path
+        path = str
         gradle = _store_gradle()
         gradle_args = ["-v", f"{path(gradle)}:/gradle:ro", "-e", "PROBE_GRADLE=/gradle/bin/gradle"] if gradle else []
         # --init as the compose file has it (init: true): something reaps what a stopped step leaves
-        args = [*platform.docker_command(), "run", "--rm", "--init", "--name", f"wb-step-user-{secrets.token_hex(4)}",
+        args = [*deployment.engine_cli(), "run", "--rm", "--init", "--name", f"wb-step-user-{secrets.token_hex(4)}",
                 "-e", "WB_CODE_SCRIPT=/probe/code-stub.sh", "-e", f"PROBE_MARKERS={','.join(markers.values())}",
                 "-e", f"PROBE_STATE_MARKER={markers['state']}",
                 "-e", "WB_SECRETS_DIR=/run/wb/secrets", "-e", "WB_CONFIG=/run/wb/config",

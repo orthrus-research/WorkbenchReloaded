@@ -49,7 +49,7 @@ def _duration(text: str) -> float:
 
 
 def _record_file(config) -> Path:
-    folder = Path(config.folder or wbconfig.default_folder()) / "run"
+    folder = wbconfig.run_folder(config)
     folder.mkdir(parents=True, exist_ok=True)
     return folder / "deploys.json"
 
