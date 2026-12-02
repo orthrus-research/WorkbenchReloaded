@@ -200,6 +200,21 @@ def suite_parts(root: Path, sha: str) -> tuple[str, ...] | None:
     return tuple(parts) if isinstance(parts, tuple) and all(isinstance(p, str) for p in parts) and parts else None
 
 
+def suite_environment(environ, root: Path, clone: Path) -> dict:
+    """The environment a clone's suite runs in: the clone's own code first on PYTHONPATH, and nothing of the checkout's.
+    bin/wb puts the checkout's sdk, core and host there, so a suite that inherited it would test the checkout (on
+    whatever branch it stands) against the clone's daemon, and its client would refuse the version it finds."""
+    def inside(entry: str) -> bool:
+        try:
+            Path(entry).resolve().relative_to(root.resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+    kept = [e for e in str(environ.get("PYTHONPATH") or "").split(os.pathsep) if e and not inside(e)]
+    own = [str(clone / "sdk" / "python"), str(clone / "core"), str(clone / "host")]
+    return {**environ, "PYTHONPATH": os.pathsep.join(own + kept)}
+
+
 def host_suite(root: Path, sha: str, head: bool, parts: list[str] | None = None) -> dict:
     """Runs tests/run_all.py on this machine (only ``parts``, when given): in the checkout for its own HEAD, else in
     a shared clone at ``sha`` (its own folder, removed after), so the checkout's branch and files never change."""
@@ -214,7 +229,8 @@ def host_suite(root: Path, sha: str, head: bool, parts: list[str] | None = None)
             subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(root), str(clone)], check=True)
             subprocess.run(["git", "-C", str(clone), "-c", "core.autocrlf=false", "checkout", "-q", "--detach", sha],
                            check=True)
-            done = subprocess.run([sys.executable, "-u", str(clone / "tests" / "run_all.py"), *chosen], cwd=clone)
+            done = subprocess.run([sys.executable, "-u", str(clone / "tests" / "run_all.py"), *chosen], cwd=clone,
+                                  env=suite_environment(os.environ, root, clone))
         finally:
             _remove(scratch)
     return {"passed": done.returncode == 0, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),

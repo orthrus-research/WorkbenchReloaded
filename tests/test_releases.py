@@ -605,6 +605,7 @@ class Deploy(unittest.TestCase):
 
     def test_the_host_suite_of_a_commit_runs_in_a_clone_of_it(self):
         from wb import deploy
+        from unittest import mock
         self.patches[6].stop()  # the real host suite
         try:
             passing = git(self.repo, "rev-parse", "HEAD")
@@ -613,6 +614,15 @@ class Deploy(unittest.TestCase):
             self.assertFalse(deploy.host_suite(self.repo, failing, head=False)["passed"])
             self.assertEqual(git(self.repo, "rev-parse", "HEAD"), failing)
             self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+            # the clone's suite imports the clone's code, though PYTHONPATH names the checkout's (as bin/wb sets it)
+            own = change(self.repo, "tests/run_all.py",
+                         "import importlib.util, os, sys\n"
+                         "spec = importlib.util.find_spec('wb')\n"
+                         "here = os.path.realpath(os.getcwd())\n"
+                         "sys.exit(0 if os.path.realpath(spec.origin).startswith(here + os.sep) else 3)\n")
+            checkout = os.pathsep.join(str(self.repo / p) for p in ("sdk/python", "core", "host"))
+            with mock.patch.dict(os.environ, {"PYTHONPATH": checkout}):
+                self.assertTrue(deploy.host_suite(self.repo, own, head=False)["passed"])
         finally:
             self.patches[6].start()
 
