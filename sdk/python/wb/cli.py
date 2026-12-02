@@ -481,6 +481,9 @@ def cmd_job(args) -> int:
 def cmd_config(args) -> int:
     if args.action == "reload":
         body = _client().reload_config()
+        if not args.json:
+            for warning in body.get("warnings") or []:
+                print(f"wb: config: {warning}", file=sys.stderr)
         print(json.dumps(body, indent=1) if args.json else
               f"config reloaded: {body['active']} of {body['commands']} commands active")
         return 0

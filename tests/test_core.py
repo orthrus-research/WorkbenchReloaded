@@ -205,6 +205,15 @@ class ConfigMerge(unittest.TestCase):
         self.assertIsNone(workspace.folder("records"))
         self.assertEqual(wbconfig.deprecations(config), settings.warnings)
 
+    def test_config_for_a_module_this_release_lacks_is_passed_over_with_a_warning(self):
+        self.write("modules/futuremod.toml", "setting = 1\n")
+        config = wbconfig.load(self.folder)
+        settings = resolve(config, self.FOLDER_SCHEMAS)
+        self.assertNotIn("futuremod", settings.modules)
+        self.assertEqual(len(settings.warnings), 1, settings.warnings)
+        self.assertIn("modules/futuremod.toml:1: [modules.futuremod] configures a module this release does not have",
+                      settings.warnings[0])
+
     def test_the_out_root_named_twice_and_unknown_paths_keys_are_refused(self):
         out = Path(tempfile.mkdtemp(prefix="wb-out-"))
         self.write("paths.toml", f"out = '{out.as_posix()}'\n[roots.out]\nhost = '{out.as_posix()}'\nmode = 'rw'\n")
@@ -613,6 +622,7 @@ class Lifecycle(unittest.TestCase):
             return fresh
         d.workbench.reloader = reloader
         module_file = d.config_dir / "modules" / "selftest.toml"
+        future_file = d.config_dir / "modules" / "futuremod.toml"
         main_file = d.config_dir / "workbench.toml"
         original = main_file.read_text(encoding="utf-8")
         try:
@@ -620,6 +630,11 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue(self.c.reload_config()["reloaded"])
             result = self.c.submit("selftest.echo", {"text": "after a reload"}).result(timeout=60)
             self.assertEqual(result.data.greeting, "reloaded")  # a new job sees the new module config
+            future_file.write_text("setting = 1\n", encoding="utf-8")
+            body = self.c.reload_config()
+            self.assertTrue(body["reloaded"])  # config for a module this release lacks is passed over
+            self.assertTrue(any("[modules.futuremod]" in w for w in body["warnings"]), body["warnings"])
+            future_file.unlink()
             main_file.write_text(original.replace('max_wait = "10s"', 'max_wait = "11s"'), encoding="utf-8")
             with self.assertRaises(WbError) as raised:
                 self.c.reload_config()
@@ -627,6 +642,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(d.workbench.settings.core["api"]["max_wait"], 10)
         finally:
             main_file.write_text(original, encoding="utf-8")
+            future_file.unlink(missing_ok=True)
             module_file.write_text("greeting = 'hi'\n", encoding="utf-8")
             self.c.reload_config()
             d.workbench.reloader = None

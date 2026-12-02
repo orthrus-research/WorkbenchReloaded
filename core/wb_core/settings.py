@@ -172,7 +172,7 @@ class Settings:
     workspace: dict = field(default_factory=dict)
     lab: dict = field(default_factory=dict)
     paths: dict = field(default_factory=dict)
-    warnings: list[str] = field(default_factory=list)  # old keys still read, each with what replaced it
+    warnings: list[str] = field(default_factory=list)  # old keys still read, and config for modules not here
 
     @property
     def state_dir(self) -> Path:
@@ -192,6 +192,13 @@ class Settings:
 
 def _where(config: wbconfig.Config, dotted: str) -> str:
     origin = config.origin(dotted)
+    return f"{origin}: " if origin else ""
+
+
+def _table_where(config: wbconfig.Config, dotted: str) -> str:
+    """Where a table was written: its own origin, else its first key's (origins are kept for keys, not tables)."""
+    origin = config.origin(dotted) or next(
+        (config.origins[k] for k in sorted(config.origins) if k.startswith(dotted + ".")), None)
     return f"{origin}: " if origin else ""
 
 
@@ -285,10 +292,12 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
                  for name, raw in (values.get("schedules") or {}).items()}
     module_values = values.get("modules") or {}
     module_schemas = module_schemas or {}
-    unknown = set(module_values) - set(module_schemas)
-    if unknown and module_schemas:
-        key = sorted(unknown)[0]
-        raise SettingsError(f"{_where(config, 'modules.' + key)}config for unknown module [modules.{key}]")
+    # Config for a module this release does not have is passed over with a warning, not refused: a shared layer can
+    # then configure a module before every machine reading it runs a release that has the module.
+    unknown = sorted(set(module_values) - set(module_schemas)) if module_schemas else []
+    unknown_warnings = [f"{_table_where(config, 'modules.' + key)}[modules.{key}] configures a module this release "
+                        "does not have; it is passed over (a misspelt name, or a module a newer release adds)"
+                        for key in unknown]
     modules = {name: _check(config, f"modules.{name}", schema, module_values.get(name))
                for name, schema in module_schemas.items()}
     runner = _check(config, "runner", HOST_RUNNER, values.get("runner"))
@@ -299,7 +308,7 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
     _out_folders(config, roots, modules)
     return Settings(config=config, core=core, roots=roots, secrets=secrets, schedules=schedules,
                     modules=modules, runner=runner, workspace=workspace, lab=lab, paths=paths,
-                    warnings=wbconfig.deprecations(config))
+                    warnings=wbconfig.deprecations(config) + unknown_warnings)
 
 
 def _out_folders(config: wbconfig.Config, roots: list[Root], modules: dict[str, dict]) -> None:

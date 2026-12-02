@@ -2,6 +2,11 @@
 
 ## 0.1.0 (unreleased)
 
+- Config for a module this release does not have is passed over with a warning that names its file and line,
+  instead of stopping Workbench from starting. A shared config layer can then configure a new module before every
+  machine reading it runs a release that has the module: until then, those machines warn at start and on
+  `wb config reload` (which now returns and prints its warnings), and run as before. A misspelt module name is a
+  warning now, not an error.
 - A team can share files through a space: a bucket of an S3-compatible service such as Cloudflare R2, which each
   developer reaches with an access key of their own, named in their machine's `secrets.toml`, so one key is revoked
   without touching the others and a machine without a key can do nothing with a space. The new `share` module puts,

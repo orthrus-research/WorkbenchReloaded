@@ -237,8 +237,10 @@ class Workbench:
             self._build_registry()
             self.cond.notify_all()
         active = sum(e.activation.active for e in self.registry.values())
+        for warning in fresh.warnings:
+            self.hub.warning(f"config: {warning}")
         self.hub.info(f"config reloaded: {active} of {len(self.registry)} commands active")
-        return {"reloaded": True, "active": active, "commands": len(self.registry)}
+        return {"reloaded": True, "active": active, "commands": len(self.registry), "warnings": list(fresh.warnings)}
 
     def _redact_secrets(self):
         for name in self.settings.secrets:
