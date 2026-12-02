@@ -256,6 +256,30 @@ class GitFailures(unittest.TestCase):
         self.assertFalse(sandbox.ci.silent_start_failure(3221225794, "fatal: something"))
         self.assertFalse(sandbox.ci.silent_start_failure(128, ""))
 
+    def test_a_docker_that_did_not_start_is_tried_once_more_and_a_failure_names_its_exit_code(self):
+        from types import SimpleNamespace
+        from wb_core.module import EnvironmentProblem
+        ctx = SimpleNamespace(log=SimpleNamespace(info=lambda *a, **k: None))
+        answers = [subprocess.CompletedProcess(["docker"], 3221225794, "", ""),
+                   subprocess.CompletedProcess(["docker"], 0, "wb-sandbox-tree-j1", "")]
+        with mock.patch.object(sandbox.time, "sleep"):
+            with mock.patch.object(sandbox, "_run_docker", side_effect=answers) as run:
+                done = sandbox._docker(ctx, ["volume", "create", "wb-sandbox-tree-j1"])
+        self.assertEqual((done.returncode, run.call_count), (0, 2))
+        # what docker itself reported is not tried again, and the message says the exit code and the words
+        said = subprocess.CompletedProcess(["docker"], 1, "", "Error response from daemon: no space left on device")
+        with mock.patch.object(sandbox, "_run_docker", return_value=said) as run:
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._docker(ctx, ["volume", "create", "v"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(str(caught.exception), "docker volume create failed (exit 1): Error response from daemon: "
+                                                "no space left on device")
+        silent = subprocess.CompletedProcess(["docker"], 3221225794, "", "")
+        with mock.patch.object(sandbox.time, "sleep"), mock.patch.object(sandbox, "_run_docker", return_value=silent):
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._docker(ctx, ["volume", "create", "v"])
+        self.assertEqual(str(caught.exception), "docker volume create failed (exit 0xC0000142), with no output")
+
     def fake(self, *answers):
         calls = []
 
