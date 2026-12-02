@@ -79,6 +79,19 @@ class Runner:
         self._ask_gpu()  # at start, so health has the card before the daemon first asks
         self._watching = threading.Event()
 
+    def deployment_env(self) -> dict:
+        """The deployment a routine runs under, as wb.deployment reads it: the instance (the sandbox finds the daemon's
+        image by its compose project) and the engine the config names; nothing for the default deployment."""
+        table = (getattr(self.settings, "core", None) or {}).get("deployment") or {}
+        env = {}
+        instance = os.environ.get("WB_INSTANCE") or table.get("instance") or "wb"
+        if instance != "wb":
+            env["WB_INSTANCE"] = instance
+        engine = os.environ.get("WB_ENGINE") or table.get("engine") or "auto"
+        if engine != "auto":
+            env["WB_ENGINE"] = engine
+        return env
+
     # -- runs ------------------------------------------------------------------------------------
     def start(self, name: str, body: dict) -> str:
         if name not in self.routines:
@@ -184,7 +197,8 @@ class Runner:
                 "secrets": secrets, "jdks": self.jdks, "quote": run.body.get("quote"), "machine": "host",
                 "path_style": "windows", "roots": [], "sys_path": sys_path, "lab": self.lab,
                 "env": {"WB_LAB_HOME": str(self.lab_home), "WB_HOST_RUN": run.id,
-                        "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination)}}
+                        "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination),
+                        **self.deployment_env()}}
         env = dict(os.environ, PYTHONUNBUFFERED="1",
                    PYTHONPATH=os.pathsep.join(sys_path + [os.environ.get("PYTHONPATH", "")]).strip(os.pathsep))
         env.update({f"JAVA_HOME_{key}_X64": home for key, home in self.jdks.items() if key.isdigit()})
@@ -355,4 +369,8 @@ class HostServer(ThreadingHTTPServer):
         self.runner, self.token = runner, token
         super().__init__(("127.0.0.1", port), _Handler)
         port = self.server_address[1]
-        self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"host.docker.internal:{port}"}
+        # The names the core calls this loopback by, per engine (wb.deployment): the host's own network, Docker
+        # Desktop's host name, and rootless Docker's way to the host (RootlessKit forwards it to this loopback).
+        from wb.deployment import ROOTLESS_HOST
+        self.allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"host.docker.internal:{port}",
+                        f"{ROOTLESS_HOST}:{port}"}

@@ -2,6 +2,15 @@
 
 ## 0.1.0 (unreleased)
 
+- A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
+  Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
+  lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
+  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root, Desktop or in
+  WSL, rootless Docker, or Podman, rootless or not). A machine that sets none is generated exactly as before: same
+  project, volume, labels, environment and host-runner places. The host runner's address in the compose file now
+  takes `[runner] port`; wb-host accepts rootless Docker's `10.0.2.2` as a Host name and hands a routine the
+  deployment's instance and engine, so `ci.sandbox-run` finds that instance's image with that engine's CLI. Only
+  Docker as root has run; the rootless engines and Podman follow their documentation.
 - JDKs are provisioned, not pinned by hand. `image/jdks.toml` says which JDKs the image and rentals carry, for which
   platforms (`linux-x64`, `linux-aarch64`) and from which vendor; `python image/pins.py refresh` resolves what
   `image/jdks.lock` lacks through the vendor's own metadata and writes it, one build per key and platform with its

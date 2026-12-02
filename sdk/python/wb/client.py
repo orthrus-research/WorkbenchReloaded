@@ -103,7 +103,11 @@ class Endpoint:
 
 
 def run_folder() -> Path:
-    return wbconfig.default_folder() / "run"
+    from .deployment import DeploymentError
+    try:
+        return wbconfig.run_folder()
+    except (wbconfig.ConfigError, DeploymentError):
+        return wbconfig.default_folder() / "run"
 
 
 def discover() -> Endpoint:
