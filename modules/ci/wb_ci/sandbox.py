@@ -252,12 +252,14 @@ LOG_TOTAL_LIMIT = 256 * 1024 * 1024  # what one run's logs may take in all
 def copy_logs(source: Path, target: Path, file_limit: int = LOG_FILE_LIMIT, total_limit: int = LOG_TOTAL_LIMIT) -> dict:
     """Copies the run's logs out of the container's output folder as untrusted files: regular files only (a link is
     skipped, never followed, so a step cannot have a file of this machine's copied out as its log), each cut to its
-    last ``file_limit`` bytes, and nothing more once ``total_limit`` is reached. Returns what was copied and skipped."""
+    last ``file_limit`` bytes, and nothing more once ``total_limit`` is reached. Returns what was copied and skipped.
+    Folders and files are taken in name order, so which logs the limit keeps does not depend on the filesystem's own
+    listing order (by name on NTFS, by hash on ext4)."""
     copied, skipped, total = 0, [], 0
     for folder, dirs, files in os.walk(source, followlinks=False):
         here = Path(folder)
-        dirs[:] = [d for d in dirs if not (here / d).is_symlink()]
-        for name in files:
+        dirs[:] = sorted(d for d in dirs if not (here / d).is_symlink())
+        for name in sorted(files):
             path = here / name
             relative = path.relative_to(source)
             if path.is_symlink() or not path.is_file():

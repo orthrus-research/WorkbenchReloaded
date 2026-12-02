@@ -803,15 +803,22 @@ class InputDigests(unittest.TestCase):
             self.assertEqual(params[name].get("digest"), "git", name)
 
 
+def _started_worker(daemon, job) -> dict:
+    """The job's worker once it is recorded. A job reads as running before its worker is started and its PID and
+    mark written, so the state alone does not say there is a worker to find yet."""
+    for _ in range(100):
+        row = daemon.workbench.db.one("SELECT worker_pid, worker_mark FROM job WHERE id = ?", (job.id,))
+        if row["worker_mark"]:
+            return row
+        time.sleep(0.1)
+    return row
+
+
 class Restart(unittest.TestCase):
     def test_running_job_is_interrupted_by_restart(self):
         first = Daemon().start()
         job = first.client.submit("selftest.sleep", {"seconds": "60s"})
-        for _ in range(100):
-            if job.refresh().state == "running":
-                break
-            time.sleep(0.1)
-        pid = first.workbench.db.one("SELECT worker_pid FROM job WHERE id = ?", (job.id,))["worker_pid"]
+        pid = _started_worker(first, job)["worker_pid"]
         # Simulate a crash: the dead daemon's threads may no longer write anything.
         first.workbench._finish = lambda *a, **k: None
         first.workbench.add_event = lambda *a, **k: 0
@@ -842,11 +849,7 @@ class Restart(unittest.TestCase):
         import subprocess
         first = Daemon().start()
         job = first.client.submit("selftest.sleep", {"seconds": "60s"})
-        for _ in range(100):
-            if job.refresh().state == "running":
-                break
-            time.sleep(0.1)
-        worker = first.workbench.db.one("SELECT worker_pid, worker_mark FROM job WHERE id = ?", (job.id,))
+        worker = _started_worker(first, job)
         self.assertTrue(worker["worker_mark"])
         first.stop(keep=True)
         bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
