@@ -113,6 +113,39 @@ class TreeMemoryTest(unittest.TestCase):
         self.assertGreater(peak, 190 * MIB)  # the grandchild's 200 MiB, which the step never held
         self.assertLess(peak, 1024 * MIB)
 
+    def test_a_step_that_lives_for_milliseconds_is_measured(self):
+        from orthrus_tools.processes.tree import TreeMemory
+
+        # A full sample takes longer than this step lives; the reads of its own process catch it.
+        for _ in range(20):
+            step = subprocess.Popen([sys.executable, "-c", "pass"])
+            memory = TreeMemory(step)
+            self.assertEqual(step.wait(60), 0)
+            self.assertGreater(memory.stop() or 0, MIB)
+
+    def test_a_process_with_nothing_resident_yet_is_not_a_reading(self):
+        from unittest import mock
+
+        from orthrus_tools.processes import tree
+
+        class Starting:
+            root = 1
+            resident = (0, 0)
+
+            def memory(self, pid):
+                return self.resident
+
+        step = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(step.wait, 60)
+        with mock.patch.object(tree.sys, "platform", "darwin"):
+            memory = tree.TreeMemory(step, interval=0.1)
+        memory._backend = Starting()
+        memory._sample_root()
+        self.assertEqual((memory.samples, memory.peak()), (0, None))
+        memory._backend.resident = (5 * MIB, 6 * MIB)
+        memory._sample_root()
+        self.assertEqual((memory.samples, memory.peak()), (1, 6 * MIB))
+
     def test_no_backend_is_no_peak_rather_than_zero(self):
         from unittest import mock
 
