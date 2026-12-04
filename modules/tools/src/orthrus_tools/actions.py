@@ -1214,9 +1214,10 @@ def keep_step_files(source: Path, target: Path, reserved: Iterable[str] = ()) ->
     (``Config.steps_run_dir``), and says what it left out and why. The run's folder stays this process's alone, so a
     step can neither change its logs and summary nor plant a link there for this process to follow. Nothing is followed
     on the way either: each folder and file is opened inside the folder already open and never through a link
-    (O_NOFOLLOW), only folders and plain files are copied, and nothing already in ``target`` is replaced or added to,
-    nor anything at its top named in ``reserved`` (what the engine writes there later: the jobs' folders, the
-    summary). Linux only: it is used where steps run as a user of their own."""
+    (O_NOFOLLOW), and only folders and plain files are copied. A folder the run's folder already has (a job's, which a
+    step may name after its job) is copied into; a file it already has is never replaced, and nothing is copied to a
+    path named in ``reserved`` (relative, with /: the summary, each job's artifacts). Linux only: it is used where
+    steps run as a user of their own."""
     left: list[str] = []
     reserved = set(reserved)
     no_follow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
@@ -1227,14 +1228,19 @@ def keep_step_files(source: Path, target: Path, reserved: Iterable[str] = ()) ->
         for name in names:
             label, destination = shown + name, into / name
             try:
-                if (not shown and name in reserved) or os.path.lexists(destination):
-                    left.append(f"{label}: the run's folder has its own {name}")
+                if label in reserved:
+                    left.append(f"{label}: the run keeps its own {name} there")
                     continue
                 mode = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+                ours = os.lstat(destination).st_mode if os.path.lexists(destination) else None
+                if ours is not None and not (stat.S_ISDIR(mode) and stat.S_ISDIR(ours)):
+                    left.append(f"{label}: the run's folder has its own {name}")
+                    continue
                 if stat.S_ISDIR(mode):
                     inner = os.open(name, os.O_RDONLY | directory | no_follow, dir_fd=folder)
                     try:
-                        destination.mkdir()
+                        if ours is None:
+                            destination.mkdir()
                         copy(inner, destination, label + "/")
                     finally:
                         os.close(inner)
@@ -1661,7 +1667,8 @@ def _run(config: Config, args: argparse.Namespace, out: Output) -> int:
         for name in order:
             results.setdefault(name, {"status": "skipped", "reason": "interrupted"})
         if config.steps_run_dir is not None:
-            for reason in keep_step_files(config.steps_run_dir, run_dir, [*config.jobs, "summary.json"]):
+            reserved = ["summary.json", *(f"{job}/artifacts" for job in config.jobs)]
+            for reason in keep_step_files(config.steps_run_dir, run_dir, reserved):
                 out.warn(f"left out of the run's folder: {reason}")
         summary = {
             "schema": SUMMARY_SCHEMA,

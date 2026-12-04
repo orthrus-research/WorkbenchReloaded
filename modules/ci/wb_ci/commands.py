@@ -959,6 +959,9 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
         document = _engine(ctx, root, jobs_file, options, step_env, prepared["python"],
                            identity=prepared["identity"], step_user=step_user, steps_run_dir=steps_run)
         _failing_tails(ctx, (document.get("result") or {}).get("jobs") or {})
+        for message in document.get("messages") or []:
+            if message.get("level") == "warn":  # what the engine left out of the records, and the like
+                ctx.log.warning(str(message.get("text")))
         # The tree the run vouches for: the engine's record of it, or, when every check had passed already and the
         # engine ran nothing, the clone's.
         tested = (document.get("result") or {}).get("trees") or {}

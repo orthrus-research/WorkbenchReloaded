@@ -235,10 +235,10 @@ until every job of the workflow has.
 Where the steps run as a user of their own (Workbench's container), the run's folder is the
 engine's alone and `{run_dir}` names a folder of the steps' (`execute(steps_run_dir=...)`; Workbench's
 `ci.run` gives each run one beside its trees). At the end of the run the engine copies what the steps
-left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`. It copies only
-folders and plain files, never through a link, and never over or into anything the run's folder
-already holds or will hold (a job's folder, `summary.json`); what it leaves out it names in a
-warning.
+left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`, and a folder
+named after a job goes into that job's folder. It copies only folders and plain files, never
+through a link, never over a file the run's folder already has, and never to `summary.json` or a
+job's `artifacts`; what it leaves out it names in a warning, which `wb check` shows.
 
 `report` writes `timing.md` beside a run's summary: jobs and steps with their time and peak
 memory, and the timing records.
