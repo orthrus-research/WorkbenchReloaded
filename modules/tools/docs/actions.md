@@ -238,7 +238,10 @@ engine's alone and `{run_dir}` names a folder of the steps' (`execute(steps_run_
 left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`, and a folder
 named after a job goes into that job's folder. It copies only folders and plain files, never
 through a link, never over a file the run's folder already has, and never to `summary.json` or a
-job's `artifacts`; what it leaves out it names in a warning, which `wb check` shows.
+job's `artifacts`; what it leaves out it names in a warning, which `wb check` shows. Steps write with
+umask 002 in their run's group, which Workbench belongs to, so what they make is kept; a folder or
+file a step closed to itself (a temporary folder Java or Python made 700) cannot be read, and is
+left out with a warning.
 
 `report` writes `timing.md` beside a run's summary: jobs and steps with their time and peak
 memory, and the timing records.

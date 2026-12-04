@@ -8,7 +8,8 @@
   now gives each run's steps a folder of their own beside the trees (`.run`, 2770 to the run's group), `{run_dir}`
   names it to them, and the engine copies what they leave there into the records at the end of the run (a folder
   named after a job into that job's folder): folders and plain files only, never through a link, never over a file
-  the records have, and never to the summary or a job's artifacts; what it leaves out `wb check` shows as a warning.
+  the records have, and never to the summary or a job's artifacts; what it leaves out (also a folder a step closed
+  to itself, such as a 700 temporary folder) `wb check` shows as a warning.
   The records stay closed to steps, so no step can change a run's summary or plant a link there for Workbench to
   follow.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
