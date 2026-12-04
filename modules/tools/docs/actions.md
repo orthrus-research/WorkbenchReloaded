@@ -94,7 +94,7 @@ replaced in `run`, `cwd`, `env`, `inputs`, `[placeholders]` and `identity_files`
 | Placeholder | Value |
 | --- | --- |
 | `{python}` | the interpreter running orthrus-tools |
-| `{run_id}`, `{run_dir}` | the run's id and its folder |
+| `{run_id}`, `{run_dir}` | the run's id and its folder (for steps run as a user of their own, a folder of theirs: see Run records) |
 | `{root}` and `{<name>}` | the project root; each repository by name, the project included |
 | `{<interpreter>}` | each `[interpreters]` entry |
 | `{env.NAME}` | the environment variable NAME, or empty |
@@ -231,6 +231,14 @@ copy of the index, so a run before a commit vouches for that commit. A run durin
 changed (`treesChanged`) vouches for nothing. The runs folder never counts as a change.
 `run --if-needed` skips jobs that already passed for the current trees, and `status` exits 1
 until every job of the workflow has.
+
+Where the steps run as a user of their own (Workbench's container), the run's folder is the
+engine's alone and `{run_dir}` names a folder of the steps' (`execute(steps_run_dir=...)`; Workbench's
+`ci.run` gives each run one beside its trees). At the end of the run the engine copies what the steps
+left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`. It copies only
+folders and plain files, never through a link, and never over or into anything the run's folder
+already holds or will hold (a job's folder, `summary.json`); what it leaves out it names in a
+warning.
 
 `report` writes `timing.md` beside a run's summary: jobs and steps with their time and peak
 memory, and the timing records.

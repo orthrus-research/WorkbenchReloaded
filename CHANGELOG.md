@@ -2,6 +2,13 @@
 
 ## 0.1.0 (unreleased)
 
+- A check whose steps write in `{run_dir}` passes in the container on Linux. The run's records folder is Workbench's,
+  and the steps run as a step user that cannot write in it, so such a step failed (Riven's `regional-store` and
+  `regional-bake`: AccessDenied); Docker Desktop's file sharing never enforced the modes, so Windows hid it. `ci.run`
+  now gives each run's steps a folder of their own beside the trees (`.run`, 2770 to the run's group), `{run_dir}`
+  names it to them, and the engine copies what they leave there into the records at the end of the run, folders and
+  plain files only, never through a link and never over the run's own logs, job folders or summary. The records stay
+  closed to steps, so no step can change a run's summary or plant a link there for Workbench to follow.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
