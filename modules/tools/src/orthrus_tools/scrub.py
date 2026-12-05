@@ -11,7 +11,8 @@ author and committer it names. This tool checks that mechanically, as Git hooks 
     orthrus-scrub tree                    # every tracked file, for a first audit of a repository
 
 Findings print as ``where: category: detail`` and the exit status is 1. A line that must keep a
-match (a documented example path) can carry the marker ``scrub: allow``.
+local path or an address (a documented example path) can carry the marker ``scrub: allow``; the
+marker never waives attribution, denied text or a personal term.
 
 A range checks every commit's author, committer and message, merges included, and the diff of
 every commit that is not a merge (what a merge brings in is checked in the commits it merges). A
@@ -23,6 +24,8 @@ addresses and ``.local/``. What else is private is the machine's to say, in a ru
 of every repository: ``~/.config/wb/scrub-rules.toml``, or the file ``ORTHRUS_SCRUB_RULES_FILE``
 names. It takes the same keys as the settings below:
 
+    attribution-given-names = ["jo"]         # names that are also people's: an author is credited
+                                             # only when the whole name or address is one
     attribution-names = ["examplebot"]       # regular expressions: names that no co-author
                                              # trailer, "made with ..." line, author or committer
                                              # may credit
@@ -61,7 +64,8 @@ HOOK_MARKER = "# installed by orthrus-scrub"
 HOOKS = ("commit-msg", "pre-commit", "pre-push")
 ZERO_SHA = re.compile(r"^0+$")
 
-# Trailers a message or a file must never carry, whoever they name.
+# Trailers a commit message must never carry, whoever they name. In a file they are ordinary text (a JAR
+# manifest's ``Created-By:``), so only the names the rules credit are attribution there.
 TRAILERS = [
     re.compile(r"(?im)^\s*(assisted|generated|written|created)-by:"),
     re.compile(r"(?im)^\s*[\w-]*session:\s*https?://"),
@@ -71,9 +75,10 @@ DEFAULT_DENY_PATHS = [".local/**", ".worktrees/**"]
 RULES_FILE = Path.home() / ".config" / "wb" / "scrub-rules.toml"
 
 
-def attribution_patterns(names: list[str]) -> list[re.Pattern[str]]:
-    """The built-in trailers, and the lines that credit one of ``names`` (regular expressions)."""
-    patterns = list(TRAILERS)
+def attribution_patterns(names: list[str], trailers: bool = True) -> list[re.Pattern[str]]:
+    """The built-in trailers (unless ``trailers`` is false), and the lines that credit one of ``names``
+    (regular expressions)."""
+    patterns = list(TRAILERS) if trailers else []
     if names:
         credited = "|".join(f"(?:{name})" for name in names)
         patterns += [
@@ -83,12 +88,21 @@ def attribution_patterns(names: list[str]) -> list[re.Pattern[str]]:
     return patterns
 
 
-def credited_pattern(names: list[str]) -> re.Pattern[str] | None:
-    """One of ``names`` (regular expressions) as a whole word, for a commit's author or committer."""
-    if not names:
-        return None
-    either = "|".join(f"(?:{name})" for name in names)
-    return re.compile(rf"(?i)\b({either})\b")
+def credited_pattern(names: list[str], strict: list[str] | None = None) -> re.Pattern[str] | None:
+    """An author or committer (``name <address>``) credited to a tool: one of ``names`` (regular expressions)
+    as a whole word anywhere in it, or one of ``strict`` (names that are also people's given names) only as the
+    whole name (maybe with a bot suffix) or as the address's user or domain, so a person called that is not."""
+    parts = []
+    if names:
+        parts.append(rf"\b({'|'.join(f'(?:{name})' for name in names)})\b")
+    if strict:
+        given = "|".join(f"(?:{name})" for name in strict)
+        parts += [
+            rf"^\s*({given})(\s*\[bot\]|[- ]?bot|[- ]?agent)?\s*<",  # the whole name
+            rf"<({given})(\[bot\])?@",  # the address's user
+            rf"@([\w-]+\.)*({given})\.[\w.-]+>",  # the address's domain
+        ]
+    return re.compile("(?i)" + "|".join(parts)) if parts else None
 
 
 def private_rules() -> dict[str, Any]:
@@ -104,15 +118,21 @@ def private_rules() -> dict[str, Any]:
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise ToolError(ENVIRONMENT, f"cannot read the scrub rules in {path}: {error}") from None
 LOCAL_PATHS = [
-    re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:(\\\\?|/)(?=[\w .$-])"),  # drive letters; scrub: allow
-    re.compile(r"(?<![\w.])/(home|Users)/(?!\$|<|\{|USER\b|user\b|runner\b)[\w.-]+"),
+    # Drive letters: an upper-case one before any path; a lower-case one only before two folders, so a
+    # regular expression (\d\d:\d\d) or an escape after a word (s:\n) is not a path. scrub: allow
+    re.compile(r"(?<![A-Za-z0-9\\])(?:[A-Z]:(\\\\?|/)(?=[\w .$-])|[a-z]:(\\\\?|/)[\w .$-]+(\\\\?|/))"),
+    re.compile(r"(?<![\w.])/(home|Users)/(?!\$|<|\{|(USER|user|runner|example|username)\b)[\w.-]+"),
     re.compile(r"(?i)\\\\wsl(\$|\.localhost)\\"),
 ]
 # The top-level domain must start with a letter, so a pinned version (pkg@v1.2.0) is no address.
 # The top-level domain has at least two letters, so a version such as name.yml@vX.Y.Z is not one.
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[A-Za-z][A-Za-z0-9-]+\b")
+# What looks like an address and is not one: a file name with a scale (icon@2x.png), or a domain in  # scrub: allow
+# mixed case (a Java member reference such as target@pkg.Class, or a binary file read as text).  # scrub: allow
+NOT_A_DOMAIN = re.compile(r"\.(png|jpe?g|gif|svg|webp|ico|bmp|tiff?|avif|jar|zip|json|txt)$", re.I)
 DEFAULT_ALLOW_EMAILS = [
-    r"noreply",
+    r"(^no-?reply@|@([\w-]+\.)*no-?reply\.)",
+    r"^git@",  # the user of git's SSH remotes (git@host:org/repo)
     r"@example\.(com|org|net)$",
     r"\.invalid$",
     r"\.(test|example|localhost)$",
@@ -159,15 +179,20 @@ class Rules:
                 lines = path.read_text(encoding="utf-8").splitlines()
                 terms += [t.strip() for t in lines if t.strip() and not t.startswith("#")]
         names = both("attribution-names")
-        return Rules(
-            allow_paths=both("allow-paths"),
-            deny_paths=DEFAULT_DENY_PATHS + both("deny-paths"),
-            allow_emails=[re.compile(p, re.I) for p in DEFAULT_ALLOW_EMAILS + both("allow-emails")],
-            terms=[re.compile(rf"(?i)(?<!\w){re.escape(t)}(?!\w)") for t in terms],
-            attribution=attribution_patterns(names),
-            deny_patterns=[re.compile(p) for p in both("deny-patterns")],
-            credited=credited_pattern(names),
-        )
+        strict = both("attribution-given-names")
+        try:
+            return Rules(
+                allow_paths=both("allow-paths"),
+                deny_paths=DEFAULT_DENY_PATHS + both("deny-paths"),
+                allow_emails=[re.compile(p, re.I) for p in DEFAULT_ALLOW_EMAILS + both("allow-emails")],
+                terms=[re.compile(rf"(?i)(?<!\w){re.escape(t)}(?!\w)") for t in terms],
+                attribution=attribution_patterns(names + strict),
+                deny_patterns=[re.compile(p) for p in both("deny-patterns")],
+                credited=credited_pattern(names, strict),
+            )
+        except re.error as error:
+            raise ToolError(ENVIRONMENT, f"a scrub rule is not a regular expression ({error}): "
+                                         f"{error.pattern!r}") from None
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -203,16 +228,29 @@ def check_path(path: str, rules: Rules) -> Iterator[Finding]:
             return
 
 
-def check_text(text: str, where: str, rules: Rules, first_line: int = 1) -> Iterator[Finding]:
+def check_text(text: str, where: str, rules: Rules, first_line: int = 1, message: bool = True) -> Iterator[Finding]:
     for offset, line in enumerate(text.splitlines()):
-        if ALLOW_MARKER in line:
-            continue
         place = f"{where}:{first_line + offset}"
-        yield from check_line(line, place, rules)
+        yield from check_line(line, place, rules, message=message)
 
 
-def check_line(line: str, place: str, rules: Rules) -> Iterator[Finding]:
+def is_address(address: str) -> bool:
+    """Whether a match of EMAIL reads as an address rather than a file name or a member reference (whose last
+    label is in mixed case: pkg.Class)."""
+    domain = address.rsplit("@", 1)[1]
+    if NOT_A_DOMAIN.search(domain):
+        return False
+    last = domain.rsplit(".", 1)[-1]
+    return last == last.lower() or last == last.upper()
+
+
+def check_line(line: str, place: str, rules: Rules, message: bool = True) -> Iterator[Finding]:
+    """A line of a message (``message``: the built-in trailers count) or of a file. The allow marker waives
+    local paths and addresses on its line, never attribution, denied text or a personal term."""
+    allowed = ALLOW_MARKER in line
     for pattern in rules.attribution:
+        if not message and pattern in TRAILERS:
+            continue
         match = pattern.search(line)
         if match:
             yield Finding(place, "attribution", repr(match.group(0).strip()))
@@ -222,15 +260,16 @@ def check_line(line: str, place: str, rules: Rules) -> Iterator[Finding]:
         if match:
             yield Finding(place, "denied-text", repr(match.group(0).strip()))
             break
-    for pattern in LOCAL_PATHS:
-        match = pattern.search(line)
-        if match:
-            yield Finding(place, "local-path", repr(line.strip()[:80]))
-            break
-    for match in EMAIL.finditer(line):
-        address = match.group(0)
-        if not any(allowed.search(address) for allowed in rules.allow_emails):
-            yield Finding(place, "personal-data", f"email address {address!r}")
+    if not allowed:
+        for pattern in LOCAL_PATHS:
+            match = pattern.search(line)
+            if match:
+                yield Finding(place, "local-path", repr(line.strip()[:80]))
+                break
+        for match in EMAIL.finditer(line):
+            address = match.group(0)
+            if is_address(address) and not any(ok.search(address) for ok in rules.allow_emails):
+                yield Finding(place, "personal-data", f"email address {address!r}")
     for index, term in enumerate(rules.terms, start=1):
         if term.search(line):
             yield Finding(place, "personal-data", f"term #{index} from the terms file")
@@ -275,9 +314,7 @@ def check_diff(diff: str, names: Iterable[str], rules: Rules, label: str = "") -
     for name in names:
         findings += check_path(name, rules)
     for path, number, text in added_lines(diff):
-        if ALLOW_MARKER in text:
-            continue
-        findings += check_line(text, f"{label}{path}:{number}", rules)
+        findings += check_line(text, f"{label}{path}:{number}", rules, message=False)
     return findings
 
 
@@ -296,6 +333,20 @@ def check_identity(identity: str, place: str, rules: Rules) -> Iterator[Finding]
     if credited:
         yield Finding(place, "attribution", repr(credited.group(0)))
     yield from check_line(identity, place, rules)
+
+
+def check_identities(root: Path, rules: Rules) -> list[Finding]:
+    """The author and committer the commit being made will name, so a wrong identity stops at the commit and
+    not at the push."""
+    findings: list[Finding] = []
+    for role, variable in (("author", "GIT_AUTHOR_IDENT"), ("committer", "GIT_COMMITTER_IDENT")):
+        try:
+            ident = git(root, "var", variable).strip()
+        except ToolError:
+            continue  # no identity configured: git refuses the commit itself
+        ident = re.sub(r"\s+\d+\s+[+-]\d{4}$", "", ident)  # the time and zone git appends
+        findings += check_identity(ident, f"the commit's {role}", rules)
+    return findings
 
 
 def check_commit(root: Path, sha: str, rules: Rules, merge: bool = False) -> list[Finding]:
@@ -322,6 +373,17 @@ def check_range(root: Path, revisions: list[str], rules: Rules) -> list[Finding]
     return findings
 
 
+def is_binary(data: bytes) -> bool:
+    """A NUL in the first 8 KiB, or a start that is not UTF-8 text (more than 1 in 100 bytes undecodable or
+    control characters): noise data and images read as text would only give false findings."""
+    head = data[:8192]
+    if b"\0" in head:
+        return True
+    text = head.decode("utf-8", errors="replace")
+    odd = sum(1 for c in text if c == "\ufffd" or (ord(c) < 32 and c not in "\t\n\r\f"))
+    return odd * 100 > max(len(text), 1)
+
+
 def check_tree(root: Path, rules: Rules) -> list[Finding]:
     findings: list[Finding] = []
     for name in git(root, "ls-files", "-z").split("\0"):
@@ -333,9 +395,9 @@ def check_tree(root: Path, rules: Rules) -> list[Finding]:
             data = path.read_bytes()
         except OSError:
             continue
-        if b"\0" in data[:8192]:
-            continue  # binary
-        findings += check_text(data.decode("utf-8", errors="replace"), name, rules)
+        if is_binary(data):
+            continue
+        findings += check_text(data.decode("utf-8", errors="replace"), name, rules, message=False)
     return findings
 
 
@@ -399,7 +461,8 @@ def report(findings: list[Finding], context: str, out: Output) -> int:
     if findings:
         out.error(
             f"orthrus-scrub: {len(findings)} finding(s) in {context}. Remove them, or mark a line "
-            f"that must keep its text with '{ALLOW_MARKER}'."
+            f"that must keep a local path or an address with '{ALLOW_MARKER}' (it never waives "
+            f"attribution, denied text or a personal term)."
         )
         return FINDING
     return OK
@@ -454,7 +517,7 @@ def run(args: argparse.Namespace, out: Output) -> int:
             raise ToolError(USAGE, "commit-msg needs the message file")
         return _message(Path(args.hook_args[0]), rules, out)
     if args.name == "pre-commit":
-        return report(check_staged(root, rules), "the staged changes", out)
+        return report(check_staged(root, rules) + check_identities(root, rules), "the staged changes", out)
     return report(pre_push(root, sys.stdin.read(), rules), "the commits being pushed", out)
 
 
