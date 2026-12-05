@@ -2,6 +2,10 @@
 
 ## 0.1.0 (unreleased)
 
+- The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
+  two deliveries at once; each saw no head and posted a check run, the gate completed the first, and GitHub showed
+  the second, queued for good, so a pull request the gate had passed stayed blocked. The head's row is now claimed
+  before the check run is posted, and a delivery that finds it claimed waits for that check run.
 - `ci.store-refill` (`store.refill`) fetches into the Store each third-party Maven file the Set names and the
   Store lacks, by the SHA-256 the Set gives, and leaves the Set alone. A new machine's Store began without them
   (only the landing that added an entry fetched it), so a check that needed one failed there for no reason of its
