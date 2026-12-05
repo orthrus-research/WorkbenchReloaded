@@ -29,6 +29,9 @@
   `APPDATA` and the like (fifteen names for every step, fourteen more for a host check's) passed through whenever
   the worker had them set; a step now starts from the names a Linux process reads, and `TMPDIR` stays. A recorded
   pass changes only for a project that names one of them in `identity_env` or an input pattern.
+- Stopping a profile sampler ends what its tool started. The tool runs in a session of its own and a stop signals
+  the whole group, so a wrapper script on `PATH` no longer leaves the real tool running: only the one process was
+  ended.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

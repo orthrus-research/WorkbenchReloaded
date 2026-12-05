@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import collections
+import os
+import signal
 import subprocess
 import threading
 
@@ -14,16 +16,39 @@ def run(args: list[str], timeout: float = 30) -> tuple[int, str]:
     return done.returncode, done.stdout + done.stderr
 
 
+def _leads(process: subprocess.Popen) -> bool:
+    """Whether the process leads a process group of its own (a sampler's does)."""
+    try:
+        return os.getpgid(process.pid) == process.pid
+    except OSError:
+        return False
+
+
 def end(process: subprocess.Popen):
-    """Ends a process: terminated, then killed when it has not ended within five seconds."""
+    """Ends a process and, when it leads a process group (a sampler's does), everything in that group, so a wrapper
+    script's real tool ends with it: terminated, then what is left killed, after five seconds at most."""
     if process.poll() is not None:
         return
-    process.terminate()
+    group = _leads(process)
+    try:
+        if group:
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except OSError:
+        pass
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
+        pass
+    if group:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # the leader when it has not ended, and whatever it left behind
+        except OSError:
+            pass
+    elif process.poll() is None:
         process.kill()
-        process.wait(timeout=5)
+    process.wait(timeout=5)
 
 
 class Sampler:
@@ -42,8 +67,10 @@ class Sampler:
         self._threads: list[threading.Thread] = []
 
     def start(self) -> "Sampler":
+        """Starts the tool in a session of its own, so that stopping it reaches what it starts."""
         self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+                                        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                        start_new_session=True)
         self._threads = [threading.Thread(target=self._read, name="gpu-sampler", daemon=True),
                          threading.Thread(target=self._drain, name="gpu-sampler-errors", daemon=True)]
         for thread in self._threads:

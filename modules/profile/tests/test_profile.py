@@ -9,6 +9,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ REAL_SMI = shutil.which("nvidia-smi")  # before any test puts the fake first on 
 
 from wb_core.module import Context, EnvironmentProblem, ParamError  # noqa: E402
 from wb_profile import commands as profile_commands  # noqa: E402
-from wb_profile import gpu, jfc, memory, nvidia, telemetry  # noqa: E402
+from wb_profile import gpu, jfc, memory, nvidia, sampler, telemetry  # noqa: E402
 from wb_profile.analysis import Profile, notes  # noqa: E402
 from wb_profile.attribution import Attribution, cores_of  # noqa: E402
 from wb_profile.owners import (  # noqa: E402
@@ -1058,6 +1059,47 @@ def gpu_context(test: unittest.TestCase) -> Context:
 
 def lines_of(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def runs(pid: int) -> bool:
+    """Whether a process still runs: one that ended and waits to be reaped does not."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class SamplerStop(unittest.TestCase):
+    """Stopping a sampler ends the tool and what the tool started."""
+
+    def test_a_wrapper_scripts_tool_ends_with_it(self):
+        def kill(pid: int):
+            if runs(pid):
+                os.kill(pid, signal.SIGKILL)
+        tap = sampler.Sampler(["sh", "-c", "sleep 300 & echo $!; wait"],
+                              lambda line: (time.time_ns(), {"pid": int(line)}))
+        tap.start()
+        self.addCleanup(sampler.end, tap.process)
+        deadline = time.monotonic() + 10
+        while not tap.count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(tap.count, 1, list(tap.errors))
+        child = tap.samples[0][1]["pid"]
+        self.addCleanup(kill, child)
+        self.assertTrue(runs(child))
+        self.assertIsNone(tap.stop())  # stopped here: it had not exited by itself
+        deadline = time.monotonic() + 5
+        while runs(child) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(runs(child), "the wrapper's child outlived the sampler")
+
+    def test_a_process_in_this_group_is_ended_alone(self):
+        process = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL)
+        self.addCleanup(process.kill)
+        self.assertEqual(os.getpgid(process.pid), os.getpgid(0))
+        sampler.end(process)
+        self.assertEqual(process.returncode, -signal.SIGTERM)
 
 
 class GpuSample(unittest.TestCase):
