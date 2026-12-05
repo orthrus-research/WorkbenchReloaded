@@ -21,17 +21,21 @@ What happens, in order:
 5. set.land takes lock set, checks every pass again at the head, applies the Set gate (no private URL, no launch with
    two builds of one mod id), composes set.json and its commit body, scrubs them with every ref name, and writes the
    landing record.
-6. Here, with the caller's own git: each commit is pushed to refs/landed/<id> on its remote; the Set commit is made
-   with plumbing in the Set's bare home and becomes the head (pushed fast-forward to the Set's remote when it has
-   one; this is the commit point); each set-named branch is fast-forwarded and tagged when --tag names a tag; the
-   landing refs are deleted.
+6. Here, with the caller's own git: each commit is pushed to refs/landed/<id> on its remote, and the push of each
+   set-named branch is rehearsed (git push --dry-run: the pre-push hook judges the commits the branch would gain,
+   and the remote says whether it is a fast-forward), so a push that would be refused ends the landing here, with
+   nothing moved; the Set commit is made with plumbing in the Set's bare home and becomes the head (pushed
+   fast-forward to the Set's remote when it has one; this is the commit point); each set-named branch is
+   fast-forwarded and tagged when --tag names a tag; the landing refs are deleted.
 7. When [modules.release.landing] names a store channel, release.land-copy copies the artifacts it lists of each
    moved line into it, from the Store by the SHA-256 the new set names, so a plain clone pinned to that revision
    finds them in the mirror. A copy that fails leaves the landing as it is: it is recorded, and the next wb land runs
    it again.
 
 A failure before the Set moves leaves every branch as it was. A failure after it leaves 'landed, branch behind',
-which the next wb land (or wb work sync) finishes from the record."""
+which the next wb land (or wb work sync) finishes from the record: it pushes the branch again, and takes a branch
+that already holds its line (a pull request merged it) as moved. While the push is still refused, each wb land says
+why, and the landing's job gives lock set back at once."""
 
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ from .workspace import GIT_ENV, Workspace, WorkspaceError, git
 
 
 SET = "set"  # the Set's own repository, as a ci project
+REFUSAL = 1500  # how much of a refused push's words are shown: a hook's findings come before git's own last line
 LAND_COPY = "release.land-copy"  # the store copy a landing makes once its Set moved
 
 
@@ -126,8 +131,9 @@ class Lander:
                 continue
             if record["state"] == "set-pushed":
                 self.say(f"finishing landing {record['id']}: its Set commit exists, so its branches move now")
-                self.finish(record)
-                done.append(f"{record['id']} finished")
+                finished = self.finish(record)
+                done.append(f"{record['id']} finished" if finished["state"] == "landed" else
+                            f"{record['id']} still behind")
             else:
                 self.say(f"cleaning up landing {record['id']}: it stopped before the Set moved")
                 self._drop_refs(record)
@@ -406,6 +412,11 @@ class Lander:
         record = landings.move(self.store, landing, "refs-pushed")
         if stop_after == "refs":
             return {"state": "refs-pushed", "landing": landing}
+        refused = self._rehearse(record)
+        if refused:
+            self._abandon(record, "the push of " + ", ".join(sorted(refused)) + " would be refused")
+            raise WorkspaceError("the push of a set-named branch would be refused, so nothing was landed (the Set "
+                                 "and every branch are as they were): " + "; ".join(refused.values()))
         new = self._commit(record)
         if self._remote():
             pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{new}:refs/heads/main"], cwd=self.home,
@@ -521,33 +532,67 @@ class Lander:
                                  "user.email in the landed repository)")
         return made.stdout.strip()
 
+    def _rehearse(self, record: dict) -> dict[str, str]:
+        """Each member whose set-named branch would not take its commit, with what git said: the push finish() makes,
+        sent with --dry-run. The landing ref's push cannot stand in for it: a hook reads a new ref as the commits no
+        remote branch holds, and a branch as the commits that branch gains, which may be more. The pre-push hook runs
+        as it would, the remote answers whether the update is a fast-forward, and nothing is sent. The tag is not
+        rehearsed: the gate takes one only on a commit the Set already names."""
+        refused = {}
+        for name, member in record["projects"].items():
+            tried = subprocess.run(["git", "push", "--dry-run", "--quiet", "origin",
+                                    f"{member['commit']}:refs/heads/{member['branch']}"],
+                                   cwd=self._repo(name), capture_output=True, text=True,
+                                   env={**os.environ, **GIT_ENV})
+            if tried.returncode != 0:
+                refused[name] = f"{name} {member['branch']}: {(tried.stderr or tried.stdout).strip()[-REFUSAL:]}"
+        return refused
+
+    def _holds(self, repo: Path, branch: str, commit: str) -> bool:
+        """Whether the remote's branch holds the commit already: it moved there by another route (a pull request
+        merged the landed commit), so the line is on the branch and there is nothing left to push."""
+        fetched = subprocess.run(["git", "fetch", "--quiet", "--no-write-fetch-head", "origin",
+                                  f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=repo,
+                                 capture_output=True, env={**os.environ, **GIT_ENV})
+        return fetched.returncode == 0 and subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, f"refs/remotes/origin/{branch}"], cwd=repo,
+            capture_output=True, env={**os.environ, **GIT_ENV}).returncode == 0
+
     def finish(self, record: dict) -> dict:
         """Fast-forwards each set-named branch to its line, puts the landing's tag (when it has one) on each landed
-        commit, and deletes the landing refs."""
+        commit, and deletes the landing refs. A branch that holds its line already counts as moved. Branches that
+        still cannot move are written to the record by name (never with what the push said: a hook may quote what
+        it caught), which lets the landing's job end and give lock set back."""
         from wb_core import landing as landings
         landing = record["id"]
         tag = record.get("tag")
-        behind = []
+        behind, names = [], []
         for name, member in record["projects"].items():
             repo = self._repo(name)
             pushed = subprocess.run(["git", "push", "--quiet", "origin",
                                      f"{member['commit']}:refs/heads/{member['branch']}"],
                                     cwd=repo, capture_output=True, text=True, env={**os.environ, **GIT_ENV})
-            if pushed.returncode != 0:
-                behind.append(f"{name} {member['branch']}: {(pushed.stderr or pushed.stdout).strip()[-300:]}")
+            if pushed.returncode != 0 and not self._holds(repo, member["branch"], member["commit"]):
+                behind.append(f"{name} {member['branch']}: {(pushed.stderr or pushed.stdout).strip()[-REFUSAL:]}")
+                names.append(f"{name} {member['branch']}")
                 continue
             if tag:  # a tag already there on this commit is fine; on another commit the push is refused
                 pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{member['commit']}:refs/tags/{tag}"],
                                         cwd=repo, capture_output=True, text=True, env={**os.environ, **GIT_ENV})
                 if pushed.returncode != 0:
-                    behind.append(f"{name} tag {tag}: {(pushed.stderr or pushed.stdout).strip()[-300:]}")
+                    behind.append(f"{name} tag {tag}: {(pushed.stderr or pushed.stdout).strip()[-REFUSAL:]}")
+                    names.append(f"{name} tag {tag}")
                     continue
             subprocess.run(["git", "push", "--quiet", "origin", f":refs/landed/{landing}"], cwd=repo,
                            capture_output=True, env={**os.environ, **GIT_ENV})
         if behind:
-            self.say("landed, branch behind (the next wb land finishes it): " + "; ".join(behind))
+            landings.move(self.store, landing, "set-pushed", behind=names)
+            self.say(f"landing {landing} landed, branch behind: the Set names the commit and the branch did not take "
+                     "it. Each wb land (and wb work sync) pushes it again, and a branch that comes to hold the commit "
+                     "by another route counts as moved; until then nothing built on that line can reach the branch "
+                     "either. What the push said: " + "; ".join(behind))
             return {"state": "set-pushed", "landing": landing, "revision": record.get("revision"), "behind": behind}
-        landings.move(self.store, landing, "landed")
+        landings.move(self.store, landing, "landed", behind=[])
         for name, member in record["projects"].items():
             self.say(f"{name}: {member['branch']} at {member['commit'][:12]}")
         return {"state": "landed", "landing": landing, "revision": record.get("revision")}

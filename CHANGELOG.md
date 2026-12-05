@@ -13,6 +13,19 @@
   names the config folder's parent. The container always carries `WB_INSTANCE` and the label
   `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
   `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- A landing rehearses each branch push before the Set moves. The publish pushed each commit to a landing ref
+  first, which a pre-push hook reads as the commits no remote branch holds yet; the push of the set-named branch
+  itself adds every commit that branch lacks, which may be more (a commit that reached the remote on a work branch
+  long ago). A hook could so take the landing ref and refuse the branch after the Set had moved, which left the
+  line ahead of its branch and every later landing of the project refused the same way. `wb land` now sends the
+  branch push with `git push --dry-run` before the Set commit is made: the hook judges the same commits, the
+  remote says whether the update is a fast-forward, and a refusal ends the landing with the Set and every branch
+  as they were and with what the push said.
+- A landing whose branch stays behind says so and no longer waits. Its job gave lock `set` back only at its
+  deadline; it now ends as soon as its publisher has tried every branch, and the record names the branches that
+  did not move (never what a hook said about them). The next `wb land` reported such a landing as finished when
+  its push was refused again; it now says "still behind" with the push's words. A branch that already holds its
+  line by another route (a pull request merged the landed commit) counts as moved, so the landing is finished.
 - Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
   `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
   every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own
