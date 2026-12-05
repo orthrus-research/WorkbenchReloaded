@@ -16,31 +16,42 @@ from pathlib import Path
 from .manifest import VOLATILE, Command, Module
 from .settings import Settings
 
-_JDK_NAME = re.compile(r"^(?:jdk-?|temurin-?|corretto-?|zulu-?)?(\d+)(?:[.\-+_][\w.+\-]*)?$", re.I)
-# When two folders give one key (temurin-26... and corretto-26...), the first in this order takes it: Temurin, which
-# a project pinning its toolchain vendor (JvmVendorSpec.ADOPTIUM) needs, then a bare jdk-, then the rest.
-_VENDOR_ORDER = ("temurin", "jdk")
+# A JDK folder's major: temurin-26.0.2.1+1, jdk-25, a distribution's java-26-temurin or java-21-openjdk-amd64, and
+# Java 8 spelt 1.8.0 (jdk1.8.0_202, java-1.8.0-openjdk-...).
+_JDK_NAME = re.compile(r"^(?:java-?|jdk-?|temurin-?|corretto-?|zulu-?)?(?:1\.)?(\d+)(?:[.\-+_][\w.+\-]*)?$", re.I)
+# Where a Linux distribution's packages install JDKs, searched after the machine's own folders. Its aliases (default,
+# default-java) are links to the folders beside them, and a package that holds only the runtime has no javac.
+SYSTEM_JDKS = Path("/usr/lib/jvm")
 
 
 def _preferred(home: Path) -> tuple:
+    """When two folders give one key (temurin-26... and corretto-26..., java-26-temurin and java-26-openjdk), the
+    first in this order takes it: Temurin, which a project pinning its toolchain vendor (JvmVendorSpec.ADOPTIUM)
+    needs, then a bare jdk-, then the rest."""
     name = home.name.lower()
-    rank = next((i for i, prefix in enumerate(_VENDOR_ORDER) if name.startswith(prefix)), len(_VENDOR_ORDER))
-    return rank, name
+    return (0 if "temurin" in name else 1 if name.startswith("jdk") else 2), name
+
+
+def _in_container() -> bool:
+    return Path("/.dockerenv").exists()
 
 
 def find_jdks(settings: Settings) -> dict[str, str]:
     """JDKs by key: "26", "25", "8", "27-ea", plus exact folder names. Looks in [core.jdks].root, in
-    ``WB_JDKS`` (a JSON object of key -> home) and, outside a container, in ``~/.jdks``."""
+    ``WB_JDKS`` (a JSON object of key -> home) and, outside a container, in ``~/.jdks`` and then the
+    distribution's JDKs (SYSTEM_JDKS), so a JDK of the machine's own takes a key first."""
     found: dict[str, str] = {}
-    roots = [Path(settings.core["jdks"]["root"])]
-    if not Path("/.dockerenv").exists():
-        roots.append(Path.home() / ".jdks")
-    for root in roots:
+    roots = [(Path(settings.core["jdks"]["root"]), False)]
+    if not _in_container():
+        roots += [(Path.home() / ".jdks", False), (SYSTEM_JDKS, True)]
+    for root, system in roots:
         if not root.is_dir():
             continue
         for home in sorted(root.iterdir(), key=_preferred):
             java = home / "bin" / ("java.exe" if os.name == "nt" else "java")
             if not java.exists():
+                continue
+            if system and (home.is_symlink() or not (home / "bin" / "javac").exists()):
                 continue
             name = home.name
             found.setdefault(name, str(home))

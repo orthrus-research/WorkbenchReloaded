@@ -2,6 +2,11 @@
 
 ## 0.1.0 (unreleased)
 
+- Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
+  `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
+  every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own
+  folders; its aliases (`default`) and runtime-only packages are left out, its folders are read by their major
+  (`java-21-openjdk-amd64`, Java 8's `java-1.8.0-openjdk-...`), and Temurin still takes a major first.
 - `profile.jfr` splits a recording's ticks into stages in time near their number. Each tick read every stage span
   of its thread, so the split grew with the square of the ticks: a 1.5 s recording of 62,000 traced ticks took
   three minutes, and an hour of a game's ticks would have taken far longer. Each thread's spans are now indexed by
