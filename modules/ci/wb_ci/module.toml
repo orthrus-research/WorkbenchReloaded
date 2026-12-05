@@ -196,6 +196,17 @@ params.again = { type = "bool", default = false, summary = "rebuild trees alread
 result.verified = { type = "list" }
 
 [[command]]
+name = "store-refill"
+summary = "Fetch into the Store each third-party Maven file the Set names and the Store lacks, checked against the SHA-256 the Set gives; the Set is not moved. A file with no coordinate that is absent is a finding that names its source."
+handler = "wb_ci.land:store_refill"
+aliases = ["store.refill"]
+resources = { cpu = 1, mem_gb = 0.5, locks = ["store"] }
+timeout = "1h"
+params.set = { type = "string", default = "", summary = "the set revision to read; empty: the head the Store holds" }
+result.fetched = { type = "list" }
+result.absent = { type = "list" }
+
+[[command]]
 name = "store-export"
 summary = "Copy what the Store keeps (one project's, or its build of one commit) and every seeded file into a folder laid out as a Store, each file re-hashed on the way."
 handler = "wb_ci.commands:store_export"
