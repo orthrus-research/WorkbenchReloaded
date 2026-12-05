@@ -211,7 +211,7 @@ def config_names() -> tuple[str, str]:
 
 def on_host(job: dict) -> bool:
     """Whether a check runs on the host: ``on = "host"``, or ``gpu = true`` (only the host has the GPU). Such a check
-    never runs in a container and cannot be in the gate."""
+    never runs in a container. A host check may be in the gate; one that needs the GPU may not."""
     return job.get("on") == "host" or bool(job.get("gpu"))
 
 
@@ -285,8 +285,8 @@ def from_project(data: dict, name: str) -> dict:
     if not isinstance(gate, list) or not all(g in jobs for g in gate):
         refuse("gate lists checks by name")
     for check in gate:
-        if on_host(jobs[check]):
-            refuse(f"gate: {check} runs on the host or the GPU, so a push cannot wait for it")
+        if jobs[check].get("gpu"):
+            refuse(f"gate: {check} needs the GPU, so a push cannot wait for it")
     settings = {"name": project["name"], "workflow": "gate",
                 "identity_files": ["{env.JAVA_HOME}/release"], **(data.get("settings") or {})}
     return {"settings": settings, "workflows": {"gate": list(gate), "all": list(jobs)}, "jobs": jobs,

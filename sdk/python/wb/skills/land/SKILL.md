@@ -54,9 +54,11 @@ Landing publishes: it pushes to remotes and moves set-named branches. Land only 
    "<project>=<ref>", ...]` for named refs. Give `cli` a long `timeout`: gate checks run first, and a pass
    already recorded stands.
 
-A landing says which host checks of its commit have no pass (`note: ... has no pass for ...`): the gate never
-runs a host check, so the landing does not wait for one. Run what it names when the change could touch it. A
-host check with `inputs` is not named, since its pass may stand from an earlier tree.
+A landing runs the host checks its project's gate lists, on this machine, with the rest of the gate; a project
+the machine does not trust is refused there with the reason. It also says which host checks outside the gate
+have no pass for its commit (`note: ... has no pass for ...`) and does not wait for them. Run what it names when
+the change could touch it. A host check with `inputs` is not named, since its pass may stand from an earlier
+tree.
 
 A commit that does not descend from its project's line is refused with the git command that fixes it. A failure
 before the Set moves leaves every branch as it was: a branch push the scrub would refuse ends the landing before

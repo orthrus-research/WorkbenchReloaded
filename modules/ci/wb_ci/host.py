@@ -1,8 +1,9 @@
 """ci.host-run: a project's host checks, run natively on the host from a clean clone, for a trusted project only.
 
 A host check is one its project.toml marks ``on = "host"`` (or ``gpu = true``: only the host has the GPU). It never
-runs in the container and is never in the gate, so it runs only when named (``wb check <name>``, or a workflow such
-as ``all`` that takes it in). The route is ci.run's on the host side:
+runs in the container. One the gate lists is run with the gate (``wb check`` with no names, a landing); any other
+runs only when named (``wb check <name>``, or a workflow such as ``all`` that takes it in). The route is ci.run's on
+the host side:
 
 - the project is refused before anything runs unless the machine's ``[lab] trusted`` names it: a manifest cannot
   widen what the host runs;
@@ -14,7 +15,9 @@ as ``all`` that takes it in). The route is ci.run's on the host side:
   ``WB_TURN_LANE``, ``WB_LEASE_FILE``, ``WB_COORDINATION_DIR`` and the names ``[lab] env`` and ``[runner] token_env``
   add), so a launcher under them joins the held turn instead of waiting on it;
 - the run records go into the project's records folder, where ci.run keeps its own, so a pass is recorded the same
-  way (by tree) and ``--if-needed`` skips a check that already passed for it. Nothing is kept in the Store.
+  way (by tree) and ``--if-needed`` skips a check that already passed for it. The Store keeps each check's pass
+  record under its key, as it does a container check's, and the tree's gate record once every gate check has one;
+  no file a host check makes is kept there.
 """
 
 from __future__ import annotations
@@ -146,15 +149,21 @@ def host_run(ctx: Context, project: str, checks: list, commit: str = "HEAD", if_
                       if j.get("status") == "failed"]
             if (failed or document.get("status") in ("usage", "environment")) and not keep_going:
                 break
+        # The tree the run vouches for, as ci.run reads it: the engine's record of it, or, when every check had
+        # passed already and the engine ran nothing, the clone's.
+        tested = next((t for t in ((d.get("result") or {}).get("trees") for d in documents) if t), None)
+        own_tree = tested.get(config.tested[0].name) if tested else (
+            None if stand_ins or dry_run else ci.engine.working_tree(root, records, {**os.environ, **ci.GIT_SAFE}))
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
     jobs_done: dict = {}
-    runs, trees, leased = [], {}, []
+    runs, trees, leased, changed = [], {}, [], False
     for document in documents:
         result = document.get("result") or {}
         jobs_done.update(result.get("jobs") or {})
         trees = trees or result.get("trees") or {}
+        changed = changed or bool(result.get("treesChanged"))
         if result.get("runId"):
             runs.append(result["runId"])
             if (records / result["runId"]).is_dir():
@@ -173,6 +182,22 @@ def host_run(ctx: Context, project: str, checks: list, commit: str = "HEAD", if_
                  passed)
     if ctx.outcome == "ok":
         ctx.summary(f"{ctx.summary_text} on the host" + (f", {', '.join(leased)} under the GPU lease" if leased else ""))
+    # What the run vouches for goes into the Store as ci.run's does: against stand-ins, or on a tree that changed
+    # under it, a run vouches for nothing.
+    unwritten = []
+    if own_tree and not (stand_ins or dry_run or changed):
+        for document in documents:  # each under its own run: the gpu checks' is not the others'
+            result = document.get("result") or {}
+            recorded = ci._record_passes(ctx, project, sha, own_tree, config, prepared["identity"].get("set") or "",
+                                         prepared["set"], result.get("jobs") or {},
+                                         list(result.get("alreadyPassed") or []), result.get("runId"), host=True)
+            unwritten += recorded.get("unwritten") or []
+    if unwritten:
+        # The run passed and nothing that reads the Store can tell: a landing would refuse the tree with no reason
+        # the person could act on, so it is said here.
+        raise EnvironmentProblem(f"{', '.join(unwritten)} passed, but no pass record could be written to the Store "
+                                 f"({ci._store_root(ctx)}), so a landing and a sandboxed run would not see the pass; "
+                                 "make the Store writable by the host runner, then run the check again")
     return {"project": project, "commit": sha, "worktree": tree["worktree"], "runs": runs, "trees": trees,
             "passed": passed, "failed": failed, "leased": leased, "set": prepared["set"], "tools": prepared["tools"],
             "stand_ins": dict(stand_ins or {}), "engine": [d.get("result") or {} for d in documents]}

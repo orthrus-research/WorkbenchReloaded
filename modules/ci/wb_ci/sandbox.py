@@ -22,7 +22,12 @@ command keeps every trusted step for itself and gives the commit's code only a c
 - The verdict is the engine's document, read strictly (size, shape, only the base's checks) and held against the
   container's exit code. It is kept in the controller's own folder by tree and base, never in the Store or CI's
   records, so a landing and the push gate never count it.
-- Host checks never run here. A check that builds with ``{gradle}`` gets the set's inputs, read-only under /set:
+- Host checks never run here. One the base's gate lists is answered from the Store instead: the pass record a host
+  run (ci.host-run, on a machine that trusts the project) wrote for this very tree, under any set identity, as a push
+  is judged. Without one the check is not passed, and the verdict says where to run it. That pass is the one
+  judgement here not made by the base's jobs file: the host run read the check's steps from the commit's own
+  project.toml, so it says the check of that name passed as the commit defines it. Somebody with this machine chose
+  to run that commit natively, and a review reads what it changes, as below. A check that builds with ``{gradle}`` gets the set's inputs, read-only under /set:
   this machine's set revision (the head it last exported, never one the commit names), its Gradle and platform
   JDKs and the set's plugins from the Store, and a Store of the run's own holding only the files the base's
   [uses] reads, each checked against its SHA-256. Nothing is fetched into or written to the Store; the rescue
@@ -220,6 +225,26 @@ def judge(document: dict, exit_code: int | None, timed_out: bool) -> tuple[bool,
     failed = [name for name, status in document["checks"].items() if status != "passed"]
     passed = not timed_out and exit_code == 0 and document["status"] == "ok" and not failed
     return passed, failed
+
+
+def host_pass(store: Path, project: str, tree: str, check: str) -> str | None:
+    """The job that recorded a host check's pass on ``tree``, from the Store's pass records (ci.host-run writes them),
+    under any set identity, as a push is judged; a landing asks again under the set's own. None when no host run
+    recorded one. A sandbox never runs a check natively, so this is how a gate's host check is answered for a commit:
+    by what a machine that trusts the project ran on the very same tree."""
+    from wb_core import passes
+    folder = store / passes.PASSES / project / tree
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        key = path.name[len(check) + 1:-len(".json")]
+        if not (path.name.startswith(f"{check}.") and path.name.endswith(".json") and key and "." not in key):
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("runner") == "host":
+            return str(record.get("job") or path.stem)
+    return None
 
 
 def refused_hosts(log: str) -> list[str]:
@@ -640,11 +665,17 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
         # in GB, as ci.run schedules it, and 2 more for the engine and its interpreter); a check killed for memory would
         # read as the commit's failure. The engine inside is given the same as its budget (container_args), so checks
         # whose memory adds up to more run one after another, never side by side past the limit.
+        host = [t for t in targets if ci.engine.on_host(config.jobs[t])]
+        if host and checks:
+            raise ParamError(f"{', '.join(host)} run(s) on the host, which a sandboxed run never does")
+        # The gate's host checks are not run here either: each is answered below by the pass a host run recorded for
+        # this tree, and one without a pass is not passed.
+        targets = [t for t in targets if t not in host]
+        if not targets:
+            raise ParamError(f"the gate of base {base_sha[:12]} lists only host checks ({', '.join(host)}), which a "
+                             "sandboxed run never runs, so there is nothing for it to run")
         declared = max((float((config.jobs[t] or {}).get("memory") or 0) for t in targets), default=0.0)
         memory_gb = max(int(memory_gb), math.ceil(declared) + 2 if declared else 0)
-        host = [t for t in targets if ci.engine.on_host(config.jobs[t])]
-        if host:
-            raise ParamError(f"{', '.join(host)} run(s) on the host, which a sandboxed run never does")
         set_inputs = None
         # As ci.run gives every check the set (its launcher's GRADLE_OPTS name the Store, which a step's own tools read
         # too): a base that builds with {gradle} or names what it uses from the set.
@@ -721,13 +752,20 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
             for ref in (head_ref, base_ref):
                 _git(ctx, ["--git-dir", str(mirror), "update-ref", "-d", ref], check=False)
     passed, failed = judge(document, exit_code, timed_out)
+    vouched = {name: host_pass(ci._store_root(ctx), project, tree, name) for name in host}
+    for name, job in vouched.items():
+        document["checks"][name] = "passed" if job else "missing"
+        ctx.log.info(f"{name} runs on the host: " + (f"passed on tree {tree[:12]} in {job}" if job else
+                                                      f"no host run has passed it on tree {tree[:12]}"))
+    lacking = [name for name, job in vouched.items() if not job]
+    passed, failed = passed and not lacking, failed + lacking
     refused = refused_hosts(proxy_log)
     required = config.required()
     # A run narrowed to some checks says so: its pass is not the gate list's, and the GitHub side must not read it as one.
-    covers_gate = all(name in targets for name in required)  # (``set`` is the parameter here, not the type)
+    covers_gate = all(name in targets or name in vouched for name in required)  # (``set`` is the parameter here)
     verdict = {"project": project, "commit": commit, "tree": tree, "base": base_sha, "base_ref": base,
                "jobs_file": jobs_name, "checks": document["checks"], "passed": passed,
-               "required": required, "covers_gate": covers_gate,
+               "required": required, "covers_gate": covers_gate, "host": vouched,
                "document": document["status"], "exit_code": exit_code, "timed_out": timed_out,
                "refused_hosts": refused, "image": image, "job": ctx.job, "started": round(started),
                "set": set_inputs.revision if set_inputs else "",
@@ -753,10 +791,16 @@ def sandbox_run(ctx: Context, project: str, commit: str, base: str, fetch: str =
     if timed_out:
         ctx.finding(f"{project} {commit[:12]}: the sandbox ran out of its {minutes} minutes")
     elif not passed:
-        ctx.finding(f"{project} {commit[:12]} by base {base_sha[:12]}: "
-                    f"{', '.join(failed) or document['summary'] or 'the run'} did not pass in the sandbox")
+        ran = [name for name in failed if name not in lacking]
+        said = ([f"{', '.join(ran) or document['summary'] or 'the run'} did not pass in the sandbox"]
+                if ran or not lacking or document["status"] != "ok" or exit_code != 0 else [])
+        if lacking:
+            said.append(f"{', '.join(lacking)} run(s) on the host and no host run has passed on tree {tree[:12]}: "
+                        f"wb check in a worktree at {commit[:12]}, on this machine, where {project} is trusted")
+        ctx.finding(f"{project} {commit[:12]} by base {base_sha[:12]}: " + "; ".join(said))
     else:
         ctx.summary(f"{project} {commit[:12]} by base {base_sha[:12]}: {', '.join(targets)} passed in the sandbox"
+                    + (f", {', '.join(vouched)} on the host (a recorded pass of the same tree)" if vouched else "")
                     + ("" if covers_gate else f" (not the whole gate list: {', '.join(required)})"))
     return {"project": project, "commit": commit, "tree": tree, "base": base_sha, "checks": document["checks"],
             "passed": [n for n, s in document["checks"].items() if s == "passed"], "failed": failed,

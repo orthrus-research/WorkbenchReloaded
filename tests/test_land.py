@@ -961,8 +961,8 @@ class Reach(unittest.TestCase):
         lander = self.lander()
         self.assertEqual(lander.land({"lib": "HEAD"})["state"], "landed", self.said)  # said, and nothing is refused
         note = [s for s in self.said if s.startswith("note: ")]
-        self.assertEqual(note, [f"note: lib {commit[:12]} has no pass for slow: a host check is never in the gate, so "
-                                "this landing does not wait for it (wb check slow)"])
+        self.assertEqual(note, [f"note: lib {commit[:12]} has no pass for slow: a host check outside the gate "
+                                "list is not waited for (wb check slow)"])
         # keyed is not named: its pass may stand from another tree, which the records by tree do not say. app has none.
 
         class Passed:  # the same commit once its host check has a pass: nothing is said
@@ -1009,6 +1009,183 @@ class Reach(unittest.TestCase):
         self.assertIn("two builds of one mod id: twin from app:mod@both, lib:mod@both", str(raised.exception))
         self.assertEqual(git(self.home, "rev-parse", "main"), before)
 
+
+
+NATIVE = ('\n[checks.native]\non = "host"\nsteps = [["{python}", "-c", "import pathlib, sys; '
+          "sys.exit(1 if pathlib.Path('src.txt').read_text().startswith('broken') else 0)\"]]\n")
+
+
+class HostGate(unittest.TestCase):
+    """A gate that lists a host check, with a host runner beside the daemon: a landing runs the host half on the host
+    and needs it as it needs the container half, before the lock and again under it; the push gate, ci.gate and
+    ci.status need it too; and a project the machine does not trust is refused with that reason."""
+
+    @classmethod
+    def setUpClass(cls):
+        from wb_core.hostclient import HostClient
+        from wb_host.runner import HostServer, Runner
+        root = Path(tempfile.mkdtemp(prefix="wb-host-gate-"))
+        cls.root = root
+        cls.lib, cls.lib_remote = project(root, "lib")
+        cls.app, cls.app_remote = project(root, "app")
+        for repo, name in ((cls.lib, "lib"), (cls.app, "app")):
+            manifest = MANIFEST.format(name=name).replace('gate = ["build"]', 'gate = ["build", "native"]')
+            (repo / "project.toml").write_text(manifest + NATIVE, encoding="utf-8")
+            git(repo, "commit", "-q", "-am", "a host check in the gate")
+        cls.home = root / "set.git"
+        git(root, "init", "-q", "--bare", "-b", "main", str(cls.home))
+        seed = root / "seed"
+        seed.mkdir()
+        git(seed, "init", "-q", "-b", "main")
+        (seed / "set.json").write_text(json.dumps(EMPTY_SET, indent=1) + "\n", encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "-q", "-m", "seed")
+        git(seed, "push", "-q", str(cls.home), "main")
+        out = root / "out"
+        cls.store = out / "store"
+        config = f"""
+            [workspace]
+            set = '{cls.home}'
+
+            [lab]
+            trusted = ['lib']
+
+            [runner]
+            lab_home = '{root / "lab"}'
+            lease_file = '{root / "lab" / "lease" / "gpu.lock"}'
+            coordination_dir = '{root / "lab" / "coordination"}'
+
+            [modules.ci]
+            store = '{cls.store.as_posix()}'
+            records = '{(out / "records").as_posix()}'
+
+            [modules.ci.projects.lib]
+            repo = '{cls.lib}'
+            jdk = ""
+
+            [modules.ci.projects.app]
+            repo = '{cls.app}'
+            jdk = ""
+            """
+        probe = Daemon(config, root=root / "probe")  # only to resolve the runner's settings as the daemon does
+        cls.runner = Runner(probe.settings, probe.modules)
+        probe.hub.close()
+        cls.server = HostServer(cls.runner, "host-token-for-tests", 0)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.d = Daemon(config, files={"core/host.toml": "enabled = true\n"}, root=root,
+                       host_client=HostClient(url, "host-token-for-tests")).start()
+        cls.c = cls.d.client
+        cls.said = []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.stop()
+        cls.server.shutdown()
+
+    def lander(self):
+        self.said.clear()
+        return Lander(Workspace(self.d.config), self.c, say=self.said.append)
+
+    def set_json(self):
+        return json.loads(git(self.home, "show", "main:set.json"))
+
+    def line(self, commit):
+        return f"refs/heads/feat/x {commit} refs/heads/feat/x {'0' * 40}"
+
+    def unpassed(self, commit):
+        """What set.land asks under the lock: the gate checks of lib's commit with no pass record under the key the
+        head set gives them."""
+        from wb_ci import land
+        from wb_core.module import Context
+        config = {"projects": {"lib": {"repo": str(self.lib), "jdk": ""}}, "store": str(self.store),
+                  "records": str(self.root / "out" / "records")}
+        ctx = Context({"job": "asked", "command": "set.land", "module": "ci", "machine": "container",
+                       "work": str(self.root / "asked" / "work"), "out": str(self.root / "asked" / "out"),
+                       "module_config": config}, lambda *a, **k: None)
+        return land._unpassed(ctx, "lib", commit, self.set_json())[1]
+
+    def test_1_a_landing_runs_the_host_half_of_the_gate_and_both_passes_are_in_the_store(self):
+        from wb_core import passes
+        commit = git(self.lib, "rev-parse", "HEAD")
+        tree = git(self.lib, "rev-parse", "HEAD^{tree}")
+        self.assertEqual(self.lander().land({"lib": "HEAD"})["state"], "landed", self.said)
+        self.assertEqual(self.set_json()["projects"]["lib"]["commit"], commit)
+        self.assertEqual([s for s in self.said if s.startswith("note: ")], [])  # nothing was landed without
+        records = {p.name.split(".")[0]: json.loads(p.read_text(encoding="utf-8"))
+                   for p in (self.store / "passes" / "lib" / tree).glob("*.json")}
+        self.assertEqual(sorted(records), ["build", "native"])
+        self.assertEqual(records["native"]["runner"], "host")
+        self.assertEqual(records["native"]["key"], passes.key("native", tree, records["native"]["identity"]))
+        self.assertEqual(sorted(passes.read_gate(self.store, "lib", tree)["checks"]), ["build", "native"])
+        workspace = Workspace(self.d.config)
+        verdict = workspace.gate(workspace.projects()["lib"], [self.line(commit)])
+        self.assertEqual((verdict["refused"], verdict["notes"]), ([], []))
+
+    def test_2_a_failing_host_check_lands_nothing(self):
+        before = self.set_json()
+        advance(self.lib, "broken v2")
+        with self.assertRaisesRegex(WorkspaceError, "did not pass its gate checks"):
+            self.lander().land({"lib": "HEAD"})
+        self.assertEqual(self.set_json(), before)
+        git(self.lib, "reset", "-q", "--hard", "HEAD~1")
+
+    def test_3_the_container_half_alone_is_refused_by_everything_that_reads_the_gate(self):
+        before = self.set_json()
+        commit = advance(self.lib, "v3")
+        lander = self.lander()
+        # A client that runs only the container half, as one from before a gate could list a host check would.
+        lander._submit_gate = lambda name, at, candidate: [self.c.submit("ci.run", {
+            "project": name, "commit": at, **({"set": candidate} if candidate else {})})]
+        with self.assertRaisesRegex(WorkspaceError, "lib .* has not passed native: wb check in lib at that commit"):
+            lander.land({"lib": "HEAD"})                               # set.land, composing the landing
+        self.assertEqual(self.set_json(), before)
+        self.assertEqual(self.unpassed(commit), ["native"])            # ... and what it asks again under the lock
+        status = self.c.submit("ci.status", {"project": "lib", "commit": commit}).wait(None)
+        self.assertEqual((status["outcome"], status["data"]["passed"], status["data"]["missing"]),
+                         ("finding", ["build"], ["native"]))
+        gated = self.c.submit("ci.gate", {"project": "lib", "refs": [self.line(commit)]}).wait(None)
+        self.assertEqual(gated["outcome"], "finding", gated)
+        workspace = Workspace(self.d.config)
+        verdict = workspace.gate(workspace.projects()["lib"], [self.line(commit)])  # the push hook
+        self.assertEqual(len(verdict["refused"]), 1, verdict)
+        self.assertIn("native", verdict["refused"][0]["reason"])
+        # The whole landing then runs what is missing, and the same commit lands.
+        self.assertEqual(self.lander().land({"lib": "HEAD"})["state"], "landed", self.said)
+        verdict = workspace.gate(workspace.projects()["lib"], [self.line(commit)])
+        self.assertEqual(verdict["refused"], [])
+        self.assertEqual(self.unpassed(commit), [])
+
+    def test_4_a_project_the_machine_does_not_trust_is_refused_with_that_reason(self):
+        before = self.set_json()
+        with self.assertRaisesRegex(WorkspaceError, r"app is not in \[lab\] trusted"):
+            self.lander().land({"app": "HEAD"})
+        self.assertEqual(self.set_json(), before)
+
+    def test_5_a_reached_consumers_host_check_is_run_with_its_gate(self):
+        lander = self.lander()
+        submitted = []
+
+        class Job:
+            id = "j_fake"
+
+            def __init__(self, command):
+                self.command = command
+
+            def wait(self, _):
+                return {"outcome": "ok" if self.command == "ci.run" else "finding", "summary": "native failed"}
+
+        class Client:
+            def submit(self, command, params):
+                submitted.append((command, params))
+                return Job(command)
+        lander.client = Client()
+        commit = git(self.lib, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(WorkspaceError, "would break what it reaches.*native failed"):
+            lander._check_reached({"lib": {"commit": commit, "why": ["uses"]}}, "c1")
+        self.assertEqual(submitted, [("ci.run", {"project": "lib", "commit": commit, "set": "c1"}),
+                                     ("ci.host-run", {"project": "lib", "commit": commit, "checks": ["native"],
+                                                      "set": "c1"})])
 
 
 class StoreCopy(unittest.TestCase):

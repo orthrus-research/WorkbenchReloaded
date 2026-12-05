@@ -68,7 +68,7 @@ result.failed = { type = "list" }
 
 [[command]]
 name = "host-run"
-summary = "Run a project's host checks (on = \"host\", gpu = true) natively from a clean clone of its commit, only for a project in [lab] trusted: the gpu checks under one turn of the GPU lease, which their steps join; the records go where ci.run keeps them."
+summary = "Run a project's host checks (on = \"host\", gpu = true) natively from a clean clone of its commit, only for a project in [lab] trusted: the gpu checks under one turn of the GPU lease, which their steps join; the records go where ci.run keeps them, and each pass into the Store under its key."
 handler = "wb_ci.host:host_run"
 runs_on = ["host"]
 requires = { binary = ["git"] }

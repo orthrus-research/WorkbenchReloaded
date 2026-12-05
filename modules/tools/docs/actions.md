@@ -107,8 +107,8 @@ Write a literal brace as `{{` or `}}`.
 A repository may carry `project.toml` (schema 1) instead; it is read before `actions.toml`. Each `[checks.<name>]`
 is a job (steps are argument lists, or `{ name, run, cwd }` tables), `gate = [...]` is the default workflow, and
 each `[artifacts.<name>]` puts its `file` glob on the `check` that makes it. `gate` is a top-level key, so it goes
-above the first table. Unknown keys are refused, naming the file and the key; a check that runs on the host or the
-GPU cannot be in the gate. A check that reads another project's files declares them, `tools = ['<project>:<glob>']`:
+above the first table. Unknown keys are refused, naming the file and the key; a check that needs the GPU cannot be
+in the gate. A check that reads another project's files declares them, `tools = ['<project>:<glob>']`:
 Workbench's `ci.run` exports the files that match at the commit the run's set names for that project (for a project
 with no line, its branch in its home repository, which the run prints), into the
 folder beside the clone where that project's checkout would be.
@@ -124,10 +124,15 @@ judges a commit by its tree, whatever set it passed on.
 ### Host checks
 
 A check with `on = "host"` runs natively on the host, never in the container; `gpu = true` means the same and also
-that it needs the GPU. A host check is never in the gate, so it runs only when named: `wb check gl`, or a workflow
-that takes it in (`wb check all`). `wb check` splits what it is asked for: the container checks go to `ci.run`, the
-host checks to `ci.host-run`, and it prints which ran where; with no names it runs the gate, as before. `ci.run`
-itself leaves host checks out of the workflows it is given.
+that it needs the GPU. A host check outside the gate runs only when named: `wb check gl`, or a workflow that takes it in (`wb check all`).
+`wb check` splits what it is asked for: the container checks go to `ci.run`, the host checks to `ci.host-run`, and
+it prints which ran where. `ci.run` itself leaves host checks out of the workflows it is given.
+
+The gate may list a host check (`on = "host"`; not one with `gpu = true`, since a push cannot wait for the GPU).
+Then a push, a landing and a deploy need its pass as they need a container check's. `wb check` with no names runs
+both halves of the gate, and a landing runs the host checks its gate lists. A sandboxed run of a commit from
+outside never runs a check natively: it answers a gate's host check from the pass a host run recorded for the same
+tree, and without one the check is not passed.
 
 `ci.host-run` runs only for a project the machine's `[lab] trusted` lists, and refuses any other before it clones
 anything: a manifest cannot widen what the host runs. It clones the commit (or, with `commit=worktree`, the

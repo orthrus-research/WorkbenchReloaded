@@ -19,8 +19,9 @@ This runs the gate list on the tree git would commit from that folder, uncommitt
 has to be committed first. It prints the job id at once, then the result.
 
 - Named checks: `["check", "<name>", ...]`. `all` names every check the project declares.
-- A host check (`on = "host"`, or `gpu = true`) runs only when named, and only for a project the machine
-  trusts. `check` sends those to the host and the rest to the container, and says which ran where.
+- A host check (`on = "host"`, or `gpu = true`) runs only for a project the machine trusts, and only when
+  named unless the gate lists it. `check` sends those to the host and the rest to the container, and says
+  which ran where. With no names it runs both halves of the gate.
 - `--with <project>=<ref or folder>` builds against another project's files at a ref or worktree. Its checks
   run first; the run with a stand-in records no pass.
 - Checks can take many minutes. Give `cli` a `timeout` that fits (seconds), and `--timeout 30m` to the verb.

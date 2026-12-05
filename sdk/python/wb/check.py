@@ -1,9 +1,10 @@
 """What ``wb check`` runs where: the container checks it was asked for go to ci.run, the host checks to ci.host-run.
 
-A host check (``on = "host"``, or ``gpu = true``) never runs in the container and is never in the gate, so ``wb check``
-with no names runs the gate as it always has. Named checks and workflows (``all`` names every check) are expanded
-by the commit's own project.toml, with what they need, and split: the host checks among them run on the host, the
-rest in the container. When none of them is a host check, the names go to ci.run as given.
+A host check (``on = "host"``, or ``gpu = true``) never runs in the container. Named checks and workflows (``all``
+names every check) are expanded by the commit's own project.toml, with what they need, and split: the host checks
+among them run on the host, the rest in the container. When none of them is a host check, the names go to ci.run as
+given. With no names ``wb check`` runs the gate: ci.run as it always has, and ci.host-run for the host checks the gate
+lists.
 
 A commit that predates its project's conversion (it carries actions.toml and no project.toml, while the project's
 set-named branch carries project.toml) is answered before it runs: it predates the set, and this is its own setup
@@ -20,12 +21,30 @@ import tempfile
 from pathlib import Path
 
 
+def gate(workspace, project, commit: str) -> dict[str, list[str]]:
+    """The gate list of ``commit`` by where each check runs: ``{"container": [...], "host": [...]}``. Both empty when
+    there is no jobs file to read (ci.run then says what is wrong)."""
+    actions = workspace.engine()
+    with tempfile.TemporaryDirectory(prefix="wb-check-") as scratch:
+        try:
+            config = workspace.config_at(project, commit, Path(scratch))
+            if config is None:
+                return {"container": [], "host": []}
+            required = list(config.required())
+        except actions.ToolError:
+            return {"container": [], "host": []}
+        host = [name for name in required if actions.on_host(config.jobs.get(name) or {})]
+    return {"container": [name for name in required if name not in host], "host": host}
+
+
 def split(workspace, project, commit: str, names: list[str]) -> dict[str, list[str]]:
     """``{"container": [...], "host": [...]}`` for ``names`` at ``commit``. Without a jobs file to read, or with a
-    name it does not know, everything goes to ci.run, which says what is wrong."""
+    name it does not know, everything goes to ci.run, which says what is wrong. No names is the gate: nothing named
+    when it lists no host check (ci.run runs the gate when it is given no name), else both halves by name."""
     names = [str(name) for name in names]
     if not names:
-        return {"container": [], "host": []}
+        listed = gate(workspace, project, commit)
+        return listed if listed["host"] else {"container": [], "host": []}
     actions = workspace.engine()
     with tempfile.TemporaryDirectory(prefix="wb-check-") as scratch:
         try:

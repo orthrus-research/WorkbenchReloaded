@@ -15,8 +15,9 @@ What happens, in order:
    that fixes it. Where pushes are scrubbed (wb setup's hook), the commits each set-named branch would gain are
    scrubbed here, so a push the scrub would refuse ends the landing before a check runs, a dry landing too. The
    head of the Set is exported for the job.
-3. Each commit's gate checks run with ci.run (a pass already recorded stands), outside the lock, producers first: a
-   project that uses another one landing with it runs against the would-be set holding that one's new line.
+3. Each commit's gate checks run (ci.run, and ci.host-run for the host checks its gate lists; a pass already
+   recorded stands), outside the lock, producers first: a project that uses another one landing with it runs
+   against the would-be set holding that one's new line.
 4. set.reach composes the would-be set and names every consumer the landing reaches (its [uses] names a project
    whose files changed, its tools read a moved project's tree, it uses a moved third entry, or it builds with
    {gradle} and the platform moved); each one with no pass under its new key runs its gate checks against that set.
@@ -298,24 +299,43 @@ class Lander:
         return {name: {**item, **({"stands": asked[name]["stands"]} if name in asked else {})}
                 for name, item in (record.get("reached") or {}).items()}
 
+    def _submit_gate(self, name: str, commit: str, candidate: str) -> list:
+        """Submits the gate checks of ``name`` at ``commit``, against the would-be set ``candidate`` when there is one:
+        ci.run for the container's, and ci.host-run for the host checks the gate lists. A recorded pass stands in
+        both. Answers the jobs. A commit whose jobs file is missing or does not load goes to ci.run alone, which says
+        what is wrong; a host check left out that way has no pass record, so set.land refuses the landing."""
+        from . import check
+        project = self.workspace.projects().get(name)
+        listed = check.gate(self.workspace, project, commit) if project else {"container": [], "host": []}
+        against = {"set": candidate} if candidate else {}
+        jobs = []
+        if listed["container"] or not listed["host"]:
+            jobs.append(self.client.submit("ci.run", {"project": name, "commit": commit, **against}))
+        if listed["host"]:
+            jobs.append(self.client.submit("ci.host-run", {"project": name, "commit": commit,
+                                                           "checks": listed["host"], **against}))
+        return jobs
+
     def _check(self, name: str, commit: str, candidate: str, what: str):
         self.say(f"checking {name} at {commit[:12]} ({what}; a recorded pass stands)")
-        envelope = self.client.submit("ci.run", {"project": name, "commit": commit,
-                                                 **({"set": candidate} if candidate else {})}).wait(None)
-        if envelope.get("outcome") != "ok":
-            raise WorkspaceError(f"{name} {commit[:12]} did not pass its gate checks "
-                                 f"({envelope.get('summary')}); nothing was landed: wb show {envelope.get('job')}")
+        # All of them are waited for, so none is left running behind a refusal.
+        for envelope in [job.wait(None) for job in self._submit_gate(name, commit, candidate)]:
+            if envelope.get("outcome") != "ok":
+                raise WorkspaceError(f"{name} {commit[:12]} did not pass its gate checks "
+                                     f"({envelope.get('summary')}); nothing was landed: wb show {envelope.get('job')}")
         self._unrun(name, commit)
 
     def _unrun(self, name: str, commit: str):
-        """Says which host checks of a landing commit have no pass. A host check is never in the gate, so a landing
-        does not wait for one; what it lands without is said, with the command that runs it, and nothing is refused.
-        Asked of the host checks whose pass is for a whole tree; one keyed by its input files may stand on a pass
-        another tree earned, and is not named."""
+        """Says which host checks outside the gate a landing commit has no pass for. The landing ran the host checks
+        its gate lists; it does not wait for the others, so what it lands without is said, with the command that runs
+        it, and nothing is refused. Asked of the host checks whose pass is for a whole tree; one keyed by its input
+        files may stand on a pass another tree earned, and is not named."""
         from . import check
         try:
             project = self.workspace.projects().get(name)
             declared = check.host_by_tree(self.workspace, project, commit) if project else []
+            gated = check.gate(self.workspace, project, commit)["host"] if declared else []
+            declared = [one for one in declared if one not in gated]
             if not declared:
                 return
             envelope = self.client.submit("ci.status", {"project": name, "commit": commit}).wait(None)
@@ -325,8 +345,8 @@ class Lander:
             self.say(f"note: {name}'s host checks could not be asked after ({error}); the landing goes on")
             return
         if unrun:
-            self.say(f"note: {name} {commit[:12]} has no pass for {', '.join(unrun)}: a host check is never in the "
-                     f"gate, so this landing does not wait for it (wb check {' '.join(unrun)})")
+            self.say(f"note: {name} {commit[:12]} has no pass for {', '.join(unrun)}: a host check outside the gate "
+                     f"list is not waited for (wb check {' '.join(unrun)})")
 
     def _reach(self, projects: dict, values: dict) -> dict:
         """set.reach for these projects and values: the would-be set's candidate name and what it reaches."""
@@ -348,13 +368,15 @@ class Lander:
                 self.say(f"reached {name} at {item['commit'][:12]} ({why}): its pass stands")
                 continue
             self.say(f"reached {name} at {item['commit'][:12]} ({why}): checking it against the would-be set")
-            jobs[name] = self.client.submit("ci.run", {"project": name, "commit": item["commit"], "set": candidate})
+            jobs[name] = self._submit_gate(name, item["commit"], candidate)
         failed = []
-        for name, job in jobs.items():
-            envelope = job.wait(None)
-            if envelope.get("outcome") != "ok":
-                failed.append(f"{name} {reached[name]['commit'][:12]} ({', '.join(reached[name].get('why') or [])}): "
-                              f"{envelope.get('summary')} (wb show {job.id})")
+        for name, submitted in jobs.items():
+            for job in submitted:
+                envelope = job.wait(None)
+                if envelope.get("outcome") != "ok":
+                    failed.append(f"{name} {reached[name]['commit'][:12]} "
+                                  f"({', '.join(reached[name].get('why') or [])}): {envelope.get('summary')} "
+                                  f"(wb show {job.id})")
         if failed:
             raise WorkspaceError("the landing would break what it reaches, so nothing was landed: " + "; ".join(failed))
 

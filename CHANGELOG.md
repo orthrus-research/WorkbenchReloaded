@@ -23,6 +23,18 @@
   whose client showed no window there is a finding, as is a desktop that had an input device. The output is the
   size of the session's window. A machine without sway is refused with what to install, and `wb play` refuses
   before anything is built or the GPU is taken. It was a Windows desktop object, refused everywhere else.
+- A gate may list a host check. `gate = [...]` in project.toml takes an `on = "host"` check (one with `gpu = true` is
+  still refused: a push cannot wait for the GPU). Its pass is needed wherever a container check's is: the push hook,
+  `ci.gate` and `ci.status`, a landing (before the lock and again under it) and a deploy. `ci.host-run` now writes
+  each host check's pass record into the Store under its key, as `ci.run` does for a container check, and the tree's
+  gate record once every gate check has one, so a gate that lists both kinds needs both runs. `wb check` with no
+  names runs both halves (`ci.run` and `ci.host-run`) and says which ran where; `wb land` runs the host checks of a
+  landing commit's gate, and of each consumer it reaches, on this machine, and refuses with the trust reason for a
+  project `[lab] trusted` does not list. A sandboxed run (`ci.sandbox-run`, the `/wb check` comment) still runs
+  nothing natively: it answers a gate's host check from the pass a host run recorded for the very same tree, and
+  reports it as not passed, with where to run it, when there is none. A host run whose pass the Store could not take
+  ends as an environment problem naming the Store, where it was a reason on an `ok` run. A release from before this
+  change refuses a project.toml whose gate lists a host check.
 - `wb check` advises a command this machine can run for a project whose setup is a PowerShell script:
   `pwsh ./<name> setup`. It advised `.\<name> setup`, a Windows prompt's form.
 - A step's environment no longer starts from Windows variable names. `TEMP`, `TMP`, `SYSTEMROOT`, `USERPROFILE`,

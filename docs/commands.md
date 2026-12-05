@@ -33,7 +33,7 @@ Run a project's checks, gate pushes on them, and keep commits clean. (modules/ci
 | Command | Runs on | Summary |
 |---|---|---|
 | `ci.run` | container | Run a project's checks from a clean clone (pinned repositories at their pins), keeping the records in Workbench; their Gradle builds get toolchain's rescue repository. |
-| `ci.host-run` | host | Run a project's host checks (on = "host", gpu = true) natively from a clean clone of its commit, only for a project in [lab] trusted: the gpu checks under one turn of the GPU lease, which their steps join; the records go where ci.run keeps them. |
+| `ci.host-run` | host | Run a project's host checks (on = "host", gpu = true) natively from a clean clone of its commit, only for a project in [lab] trusted: the gpu checks under one turn of the GPU lease, which their steps join; the records go where ci.run keeps them, and each pass into the Store under its key. |
 | `ci.sandbox-run` | host | Check a commit from a source Workbench does not trust (a pull request) by a base commit's checks, in a throwaway container that reaches nothing of Workbench's (no state, config, secrets or records; of the Store only, read-only, the set's Gradle, JDKs and plugins and the files its base uses, for a {gradle} check) and only sandbox_hosts on the network; the verdict is kept by tree and base, never as a pass. |
 | `ci.gate` | container | The push gate: refuse pushed commits whose trees have not passed every check their gate needs in Workbench's records. |
 | `ci.status` | container | What a project's commit has passed, and what it still needs before the gate lets it through. |

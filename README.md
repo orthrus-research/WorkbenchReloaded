@@ -126,10 +126,12 @@ A run's summary keeps each check's and step's time and peak memory (`peakRssByte
 step's process tree held at once, sampled every half second while it ran; a Gradle daemon counts, the step's own or
 one it reuses), and `wb show` prints them under the job.
 
-Host checks (`on = "host"`, `gpu = true` in project.toml) run only when named and only for a project in the machine's
-`[lab] trusted`: `wb check gl` sends them to `ci.host-run`, which runs them natively from a clean clone on the host,
-the GPU ones under a turn of the GPU lease that their steps join, and records their passes beside `ci.run`'s. The
-container checks among the names still go to `ci.run`; `wb check` prints which ran where
+Host checks (`on = "host"`, `gpu = true` in project.toml) run only for a project in the machine's `[lab] trusted`,
+and only when named, unless the gate lists them: `wb check gl` sends them to `ci.host-run`, which runs them natively
+from a clean clone on the host, the GPU ones under a turn of the GPU lease that their steps join, and records their
+passes beside `ci.run`'s. The container checks among the names still go to `ci.run`; `wb check` prints which ran
+where. A gate may list an `on = "host"` check: `wb check` with no names and a landing then run it with the rest of
+the gate, and a push, a landing and a deploy need its pass
 (see [modules/tools/docs/actions.md](modules/tools/docs/actions.md#host-checks)).
 
 A commit from before its project's conversion (it carries `actions.toml` and no `project.toml`, while the project's

@@ -408,7 +408,8 @@ def _stand_ins(workspace, given: list, args) -> dict:
 def cmd_check(args) -> int:
     """ci.run for the worktree you stand in: its project from the repository, the commit from HEAD, or the tree
     the host's git would commit when the worktree has changes. No commit= or checkout= to type. The host checks among
-    the names (``on = "host"``, ``gpu = true``) go to ci.host-run instead, which runs them natively."""
+    the names (``on = "host"``, ``gpu = true``), or among the gate's when no name is given, go to ci.host-run
+    instead, which runs them natively."""
     from . import check
     from .workspace import Workspace, WorkspaceError
     try:
@@ -454,7 +455,7 @@ def cmd_check(args) -> int:
             return 2
         jobs.append((place, names, job))
         if not args.quiet:
-            listed = f" {place}: {', '.join(names)}" if where["host"] else ""
+            listed = f" {place}: {', '.join(names) or 'the gate'}" if where["host"] else ""
             print(f"wb: {job.id}  check {project.name}: {what}{listed}  (wb show {job.id})", file=sys.stderr)
             _follow(client, job.id)
     envelopes = [(place, names, job.wait(_duration(args.timeout))) for place, names, job in jobs]
@@ -464,7 +465,8 @@ def cmd_check(args) -> int:
         for _, _, env in envelopes:
             print_envelope(env, args.json)
     if len(envelopes) > 1 or where["host"]:
-        print("wb: ran " + "; ".join(f"{place}: {', '.join(names)} ({env.get('outcome') or env.get('state')})"
+        print("wb: ran " + "; ".join(f"{place}: {', '.join(names) or 'the gate'} "
+                                     f"({env.get('outcome') or env.get('state')})"
                                      for place, names, env in envelopes), file=sys.stderr)
     return next((env.exit_code for _, _, env in envelopes if env.exit_code), 0)
 

@@ -403,6 +403,32 @@ class ContainerPass(unittest.TestCase):
         self.assertEqual((answer["passed"], answer["project"], answer["required"], answer["runs"]),
                          (True, "workbench", ["check"], ["run-1"]))
 
+    def test_a_gate_that_lists_a_host_check_needs_its_pass_as_well(self):
+        from wb import deploy
+        (self.repo / "project.toml").write_text(
+            'schema = 1\ngate = ["generated", "core"]\n[project]\nname = "workbench"\n'
+            '[checks.generated]\nsteps = [["{python}", "-c", "pass"]]\n'
+            '[checks.core]\non = "host"\nsteps = [["{python}", "-c", "pass"]]\n', encoding="utf-8", newline="\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a host check in the gate")
+        sha, tree = git(self.repo, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "HEAD^{tree}")
+
+        def ran(name, jobs):
+            folder = self.records / "workbench" / name
+            folder.mkdir(parents=True)
+            (folder / "summary.json").write_text(json.dumps({
+                "trees": {"workbench": tree}, "treesChanged": False,
+                "jobs": {check: {"status": "passed"} for check in jobs}}), encoding="utf-8")
+
+        ran("run-1", ["generated"])
+        answer = deploy.container_pass(self.config, self.repo, sha)
+        self.assertEqual((answer["passed"], answer["host"]), (False, ["core"]))  # the container half is not the gate
+        self.assertIn("has not passed core", answer["reason"])
+        ran("run-2", ["core"])                                         # ci.host-run's summary, beside ci.run's
+        answer = deploy.container_pass(self.config, self.repo, sha)
+        self.assertEqual((answer["passed"], answer["required"], answer["host"], answer["runs"]),
+                         (True, ["generated", "core"], ["core"], ["run-1"]))
+
     def test_the_host_suite_runs_only_the_parts_no_host_run_passed_on_the_tree(self):
         """A host check (on = "host") that ci.host-run passed on this very tree, from a clean clone on this host, is
         not run again by a deploy; a failed one, or one of another tree, still is."""

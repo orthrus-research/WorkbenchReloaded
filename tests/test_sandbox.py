@@ -905,6 +905,56 @@ class SandboxRun(unittest.TestCase):
         self.assertEqual((verdict["required"], verdict["covers_gate"]), (["strict", "lf"], False))
         self.assertTrue(self.run_sandbox(self.honest_head, "refs/heads/honest", job="n2")[1]["covers_gate"])
 
+    def test_a_gate_host_check_is_answered_by_the_host_pass_of_the_same_tree_and_never_run(self):
+        from wb_core import passes
+        from wb_core.module import ParamError
+        git(self.remote, "checkout", "-q", "-b", "hostbase", "main")
+        self.addCleanup(git, self.remote, "checkout", "-q", "main")
+        # native would fail if anything ran it: a sandbox never runs a check natively
+        (self.remote / "project.toml").write_text(
+            'schema = 1\ngate = ["strict", "native"]\n\n[project]\nname = "demo"\n\n'
+            '[checks.strict]\nsteps = [["{python}", "-c", "pass"]]\n\n'
+            '[checks.native]\non = "host"\nsteps = [["{python}", "-c", "import sys; sys.exit(9)"]]\n',
+            encoding="utf-8")
+        git(self.remote, "add", "-A")
+        git(self.remote, "commit", "-q", "-m", "a gate with a host check")
+        git(self.remote, "checkout", "-q", "-b", "hostpr")
+        (self.remote / "README.md").write_bytes(b"demo, from outside\n")
+        git(self.remote, "commit", "-q", "-am", "a pull request")
+        head = git(self.remote, "rev-parse", "HEAD")
+
+        def run(job, **params):
+            ctx = self.context(job)
+            return ctx, sandbox.sandbox_run(ctx, "demo", head, "hostbase", fetch="refs/heads/hostpr",
+                                            url=str(self.remote), **params)
+
+        ctx, result = run("h1")
+        self.assertEqual(ctx.outcome, "finding")                       # the container half passing is not the gate
+        self.assertEqual(result["checks"], {"strict": "passed", "native": "missing"})
+        self.assertEqual((result["failed"], result["passed"], result["covers_gate"]), (["native"], ["strict"], True))
+        self.assertIn("native run(s) on the host and no host run has passed on tree", ctx.summary_text)
+        self.assertNotIn("strict did not pass", ctx.summary_text)
+        box = next(c for c in self.calls if c[0] == "run" and sandbox.INNER in c)
+        self.assertNotIn("native", box[box.index(sandbox.INNER):])     # not a target of the run inside
+        verdict = json.loads(Path(result["verdict"]).read_text(encoding="utf-8"))
+        self.assertEqual((verdict["passed"], verdict["host"]), (False, {"native": None}))
+        # A host run (ci.host-run, on a machine that trusts the project) passed it on this very tree.
+        store, tree = self.base_folder / "out" / "store", result["tree"]
+        passes.write(store, "demo", "0" * 40, "native", passes.key("native", "0" * 40, "set-1"),
+                     {"job": "j_other", "runner": "host"})
+        self.assertEqual(run("h2")[0].outcome, "finding")              # another tree's pass is not this tree's
+        passes.write(store, "demo", tree, "native", passes.key("native", tree, "set-1"),
+                     {"job": "j_host", "runner": "host"})
+        ctx, result = run("h3")
+        self.assertEqual(ctx.outcome, "ok", ctx.summary_text)
+        self.assertEqual(result["checks"], {"strict": "passed", "native": "passed"})
+        self.assertEqual((result["failed"], result["covers_gate"]), ([], True))
+        self.assertIn("native on the host (a recorded pass of the same tree)", ctx.summary_text)
+        verdict = json.loads(Path(result["verdict"]).read_text(encoding="utf-8"))
+        self.assertEqual((verdict["passed"], verdict["host"]), (True, {"native": "j_host"}))
+        with self.assertRaisesRegex(ParamError, "native run.* on the host"):  # asked for by name: still never run
+            run("h4", checks=["native"])
+
     def test_a_ref_that_moved_on_from_the_commit_asked_for_is_refused(self):
         from wb_core.module import ParamError
         with self.assertRaisesRegex(ParamError, "moved on"):

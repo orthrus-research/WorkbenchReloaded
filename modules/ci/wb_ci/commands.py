@@ -775,12 +775,12 @@ def _set_identity(ctx: Context, config, revision: str, tools: dict[str, str] | N
 
 def pass_keys(ctx: Context, config, tree: str, doc: dict, revision: str = "") -> tuple[str, dict[str, str]]:
     """The set identity of a project.toml config under the set ``doc``, and the key ({check: key}) each of its
-    container checks has on ``tree`` there: what a run against that set files its pass records under."""
+    checks has on ``tree`` there: what a run against that set (ci.run for a container check, ci.host-run for a host
+    check) files its pass records under."""
     from wb_core import passes
     tools = _tools_commits(ctx, _tools_wanted(config), doc.get("projects") or {}, revision)
     identity = _identity_of(config, doc, tools)["WB_SET_IDENTITY"]
-    return identity, {check: passes.key(check, tree, identity) for check, job in config.jobs.items()
-                      if not engine.on_host(job)}
+    return identity, {check: passes.key(check, tree, identity) for check in config.jobs}
 
 
 def _gradle_launcher(ctx: Context, work: Path, revision: str, extra: list | None = None) -> tuple[Path, str]:
@@ -1042,11 +1042,12 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
 
 
 def _record_passes(ctx: Context, project: str, sha: str, tree: str, config, identity: str, revision: str,
-                   jobs_done: dict, already: list, run_id: str | None) -> dict:
+                   jobs_done: dict, already: list, run_id: str | None, host: bool = False) -> dict:
     """Writes the Store's pass record of each check that passed (or had passed for these trees already, which the
     engine read from CI's run summaries) under its key, and the tree's gate record once every gate check has one
-    under this set identity. Only for a project.toml project: a commit on actions.toml is judged by its run
-    summaries."""
+    under this set identity. A run records the checks that are its own to run: ci.run the container checks, ci.host-run
+    (``host``) the host checks, so a gate that lists both has its record only when both runs have passed. Only for a
+    project.toml project: a commit on actions.toml is judged by its run summaries."""
     from wb_core import passes, setfile
     if config.path.name != engine.PROJECT_FILE:
         return {}
@@ -1056,22 +1057,23 @@ def _record_passes(ctx: Context, project: str, sha: str, tree: str, config, iden
     except setfile.SetError:
         platform = {}
     jdks = {str(major): str((jdk or {}).get("build") or "") for major, jdk in (platform.get("jdk") or {}).items()}
-    written = {}
+    written, unwritten = {}, []
     for name in [*[n for n, j in jobs_done.items() if j.get("status") == "passed"], *already]:
-        if name in written or engine.on_host(config.jobs.get(name) or {}):
+        if name in written or name not in config.jobs or engine.on_host(config.jobs[name]) != host:
             continue
         job = jobs_done.get(name) or {}
         digest = passes.key(name, tree, identity)
         record = {"commit": sha, "set": revision, "identity": identity, "job": ctx.job,
                   "run": job.get("cached") or (run_id if name in jobs_done else None),
                   "artifacts": {f: {"sha256": item["sha256"], "file": f} for f, item in (job.get("artifacts") or {}).items()},
-                  "jdks": jdks, "runner": os.environ.get("WB_IMAGE_DIGEST") or ""}
+                  "jdks": jdks, "runner": "host" if host else os.environ.get("WB_IMAGE_DIGEST") or ""}
         if name not in jobs_done:
             record["vouched_by"] = "an earlier run's summary in CI's records"
         try:
             passes.write(root, project, tree, name, digest, record)
         except (OSError, passes.PassError) as error:
             ctx.reason("store", name, f"no pass record written: {error}", None)
+            unwritten.append(name)
             continue
         written[name] = digest
     required = config.required()
@@ -1083,7 +1085,7 @@ def _record_passes(ctx: Context, project: str, sha: str, tree: str, config, iden
         gate = str(tree)
         ctx.log.info(f"{project} tree {tree[:12]}: every gate check has passed under set {revision[:12] or '(none)'}"
                      "; the gate record is in the Store")
-    return {"passes": written, "gate": gate}
+    return {"passes": written, "gate": gate, "unwritten": unwritten}
 
 
 def _conclude(ctx: Context, project: str, sha: str, document: dict, jobs_done: dict, passed: list):

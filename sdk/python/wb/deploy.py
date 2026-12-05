@@ -93,9 +93,10 @@ def target(root: Path, commit: str | None) -> dict:
 # -- the gate -------------------------------------------------------------------------------------------------------
 def container_pass(config, root: Path, sha: str) -> dict:
     """What CI's records say about ``sha``'s tree, read on the host with no daemon: {passed, project, required,
-    runs, reason}. ``runs`` names the recorded runs of that tree that passed every required check."""
+    host, runs, reason}. ``passed`` is the whole gate list's, the host checks it lists included (``host`` names
+    them); ``runs`` names the recorded runs of that tree that passed every required container check."""
     from .workspace import Workspace, WorkspaceError
-    answer = {"passed": False, "project": None, "required": [], "runs": [], "reason": None}
+    answer = {"passed": False, "project": None, "required": [], "host": [], "runs": [], "reason": None}
     try:
         workspace = Workspace(config)
         project = workspace.find(root)
@@ -111,6 +112,7 @@ def container_pass(config, root: Path, sha: str) -> dict:
                 answer["reason"] = f"{sha[:12]} has no {workspace.jobs_name(project)}, so it names no checks"
                 return answer
             answer["required"] = list(jobs.required())
+            answer["host"] = [name for name in answer["required"] if actions.on_host(jobs.jobs.get(name) or {})]
             refused = actions.gate_check(jobs, jobs.names[0], [f"refs/heads/deploy {sha} refs/heads/deploy {'0' * 40}"])
             runs, names = jobs.runs, tuple(jobs.names)
     except (WorkspaceError, OSError, subprocess.SubprocessError) as error:
@@ -125,7 +127,7 @@ def container_pass(config, root: Path, sha: str) -> dict:
     answer["passed"] = True
     tree = _git(root, "rev-parse", f"{sha}^{{tree}}")
     answer["runs"] = [run for run, passed in _passing_runs(Path(runs), tree, names)
-                      if set(answer["required"]) <= passed]
+                      if set(answer["required"]) - set(answer["host"]) <= passed]
     return answer
 
 
@@ -244,11 +246,15 @@ def gate(config, root: Path, deployed: dict, records: dict, override: str | None
         _say(f"the gate is skipped: {override}")
         return True, {"ci": ci, "tests": records["tested"].get(tree)}
     if not ci["passed"]:
-        _say(f"the container pass is missing for tree {tree[:12]}: {ci['reason']}; run `wb check` in a worktree at "
+        lacking = "the gate list has no pass" if ci.get("host") else "the container pass is missing"
+        _say(f"{lacking} for tree {tree[:12]}: {ci['reason']}; run `wb check` in a worktree at "
              f"{deployed['sha'][:12]}, then deploy again (or deploy with --override)")
         return False, {"ci": ci, "tests": records["tested"].get(tree)}
-    _say(f"tree {tree[:12]} passed {', '.join(ci['required']) or 'its checks'} in the container"
-         + (f" (run {ci['runs'][-1]})" if ci["runs"] else ""))
+    on_host = ci.get("host") or []
+    contained = [name for name in ci["required"] if name not in on_host]
+    _say(f"tree {tree[:12]} passed {', '.join(contained) or 'its checks'} in the container"
+         + (f" (run {ci['runs'][-1]})" if ci["runs"] else "")
+         + (f", and {', '.join(on_host)} of its gate list on this host" if on_host else ""))
     tested = records["tested"].get(tree)
     if tested and tested.get("passed"):
         _say(f"tree {tree[:12]} passed the host suite at {tested['at']}")

@@ -1046,6 +1046,88 @@ class HostChecks(unittest.TestCase):
         again = self.host_run(["native", "glcheck"], job="h3")[1]
         self.assertEqual(again["passed"], [])                          # recorded by tree: both already passed
 
+    def gated(self, job, step="0", **params):
+        """A host run of ``native`` in a project whose gate lists it beside the container's ``plain``."""
+        repo = self.base / "Gated"
+        if not repo.is_dir():
+            (repo / "src").mkdir(parents=True)
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "src" / "a.txt").write_text("hello", encoding="utf-8")
+            git(repo, "add", "-A")
+        text = HOST_PROJECT.replace('gate = ["plain"]', 'gate = ["plain", "native"]')
+        (repo / "project.toml").write_text(text.replace("sys.exit(3 if os.environ.get('WB_TURN_TOKEN') else 0)",
+                                                        f"sys.exit({step})"), encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--allow-empty", "-m", f"gated, native exits {step}")
+        head, tree = git(repo, "rev-parse", "HEAD"), git(repo, "rev-parse", "HEAD^{tree}")
+        ctx = self.context(job)
+        ctx.config["projects"]["demo"]["repo"] = str(repo)
+        return ctx, self.host.host_run(ctx, "demo", ["native"], commit=head, **params), head, tree
+
+    def test_a_gate_host_checks_pass_is_in_the_store_and_the_gate_record_needs_both_halves(self):
+        from wb_ci import sandbox
+        from wb_core import passes
+        store = self.base / "out" / "store"
+        ctx, result, head, tree = self.gated("g0", dry_run=True)
+        self.assertFalse((store / "passes").exists())                   # a dry run vouches for nothing
+        ctx, result, head, tree = self.gated("g1")
+        self.assertEqual((ctx.outcome, result["passed"]), ("ok", ["native"]), (ctx.findings, ctx.reasons))
+        found = list((store / "passes" / "demo" / tree).glob("*.json"))
+        self.assertEqual([p.name.split(".")[0] for p in found], ["native"], found)
+        record = json.loads(found[0].read_text(encoding="utf-8"))
+        self.assertEqual((record["runner"], record["job"], record["commit"]), ("host", "g1", head))
+        self.assertEqual(record["key"], passes.key("native", tree, record["identity"]))  # the container rule's key
+        self.assertIsNone(passes.read_gate(store, "demo", tree))        # the container half has not passed
+        self.assertEqual(sandbox.host_pass(store, "demo", tree, "native"), "g1")
+        self.assertIsNone(sandbox.host_pass(store, "demo", "0" * 40, "native"))  # another tree's pass is not this one's
+        # The container half passes (ci.run's record), and the host run is asked again. Nothing runs: the records
+        # by tree vouch for the pass, as they do for a tree passed before the Store kept host passes. The gate
+        # record is written by whichever half comes last.
+        passes.write(store, "demo", tree, "plain", passes.key("plain", tree, record["identity"]),
+                     {"commit": head, "identity": record["identity"], "runner": "sha256:image"})
+        self.assertIsNone(sandbox.host_pass(store, "demo", tree, "plain"))  # no host run wrote that one
+        found[0].unlink()
+        ctx, result, _, _ = self.gated("g2")
+        self.assertEqual((ctx.outcome, result["passed"]), ("ok", []))
+        again = json.loads(found[0].read_text(encoding="utf-8"))
+        self.assertEqual((again["job"], again["runner"]), ("g2", "host"))
+        self.assertIn("earlier run", again["vouched_by"])
+        gate = passes.read_gate(store, "demo", tree)
+        self.assertEqual(sorted(gate["checks"]), ["native", "plain"])
+        self.assertEqual(gate["checks"]["native"], record["key"])
+
+    def test_a_gate_host_check_that_fails_has_no_pass_and_the_push_gate_refuses_its_tree(self):
+        from orthrus_tools import actions
+        from wb_ci import sandbox
+        store = self.base / "out" / "store"
+        ctx, result, head, tree = self.gated("f1", step="5")
+        self.assertEqual((ctx.outcome, result["failed"]), ("finding", ["native"]))
+        self.assertEqual(list((store / "passes").glob("demo/*/*.json")), [])
+        self.assertIsNone(sandbox.host_pass(store, "demo", tree, "native"))
+        ctx = self.context("f2")
+        ctx.config["projects"]["demo"]["repo"] = str(self.base / "Gated")
+        config = actions.load(self.base / "Gated")
+        config.runs = self.commands._records(ctx, "demo")
+        refused = actions.gate_check(config, "demo", [f"refs/heads/x {head} refs/heads/x {'0' * 40}"])
+        self.assertEqual(len(refused), 1, refused)
+        self.assertIn("native", refused[0]["reason"])
+
+    def test_the_pass_keys_of_a_gate_cover_its_host_checks(self):
+        from orthrus_tools import actions
+        from wb_core import passes
+        ctx, result, head, tree = self.gated("k1")
+        identity, keys = self.commands.pass_keys(self.context("k2"), actions.load(self.base / "Gated"), tree, {})
+        self.assertEqual(sorted(keys), ["glcheck", "native", "plain"])
+        self.assertEqual(keys["native"], passes.key("native", tree, identity))
+
+    def test_a_pass_the_store_cannot_take_is_said_and_not_left_as_ok(self):
+        from unittest import mock
+        from wb_core import passes
+        from wb_core.module import EnvironmentProblem
+        with mock.patch.object(passes, "write", side_effect=OSError("read-only file system")):
+            with self.assertRaisesRegex(EnvironmentProblem, "native passed, but no pass record could be written"):
+                self.gated("w1")
+
     def test_a_container_check_is_left_to_ci_run(self):
         from wb_core.module import ParamError
         with self.assertRaisesRegex(ParamError, "plain run.* in the container"):
@@ -1102,6 +1184,21 @@ class CheckSplit(unittest.TestCase):
     def split(self, *names):
         return self.check.split(self.space, self.project, self.head, list(names))
 
+    def gated(self):
+        """A commit of the project whose gate lists the host check ``native`` beside ``plain``."""
+        (self.repo / "project.toml").write_text(
+            HOST_PROJECT.replace('gate = ["plain"]', 'gate = ["plain", "native"]'), encoding="utf-8")
+        git(self.repo, "commit", "-q", "--allow-empty", "-am", "gated")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_no_names_is_both_halves_of_a_gate_that_lists_a_host_check(self):
+        gated = self.gated()
+        both = {"container": ["plain"], "host": ["native"]}
+        self.assertEqual(self.check.gate(self.space, self.project, gated), both)
+        self.assertEqual(self.check.split(self.space, self.project, gated, []), both)
+        self.assertEqual(self.check.split(self.space, self.project, gated, ["gate"]), both)
+        self.assertEqual(self.check.gate(self.space, self.project, self.head), {"container": ["plain"], "host": []})
+
     def test_names_split_by_where_their_checks_run(self):
         self.assertEqual(self.split("all"), {"container": ["plain"], "host": ["native", "glcheck"]})
         self.assertEqual(self.split("plain", "glcheck"), {"container": ["plain"], "host": ["glcheck"]})
@@ -1117,7 +1214,7 @@ class CheckSplit(unittest.TestCase):
         from unittest import mock
         from wb import cli
         from wb.client import Envelope
-        submitted = []
+        submitted, outcomes = [], {}
 
         class Job:
             def __init__(self, command, params):
@@ -1125,7 +1222,9 @@ class CheckSplit(unittest.TestCase):
                 self.command = command
 
             def wait(self, timeout=None):
-                return Envelope(state="settled", outcome="ok", code=0, command=self.command, job=self.id)
+                outcome = outcomes.get(self.command, "ok")
+                return Envelope(state="settled", outcome=outcome, code=0 if outcome == "ok" else 1,
+                                command=self.command, job=self.id)
 
         class Client:
             def submit(self, command, params):
@@ -1157,6 +1256,18 @@ class CheckSplit(unittest.TestCase):
         code, runs, said = check("native")
         self.assertEqual([c for c, _ in runs], ["ci.host-run"])
         self.assertIn("on the host: native", said)
+        # A gate that lists a host check: no names runs both halves, and either one failing fails the check.
+        gated = self.gated()
+        space.would_be = lambda top: {"commit": gated, "tree": "t" * 40, "dirty": False, "head": gated}
+        code, runs, said = check()
+        self.assertEqual(code, 0)
+        self.assertEqual([(c, p.get("workflow"), p.get("jobs"), p.get("checks")) for c, p in runs],
+                         [("ci.run", "plain", [], None), ("ci.host-run", None, None, ["native"])])
+        self.assertIn("in the container: plain (ok); on the host: native (ok)", said)
+        outcomes["ci.host-run"] = "finding"
+        code, runs, said = check()
+        self.assertEqual(code, 1)                                      # the container half passing is not the gate
+        self.assertIn("on the host: native (finding)", said)
 
 
 if __name__ == "__main__":

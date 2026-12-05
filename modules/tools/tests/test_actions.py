@@ -504,6 +504,23 @@ class ProjectManifestTest(Project):
         self.assertEqual(sorted(build["artifacts"]), ["demo.jar"])
         self.assertTrue((self.root / "records" / document["result"]["runId"] / "summary.json").is_file())
 
+    def test_a_host_check_in_the_gate_is_needed_as_any_other(self):
+        """A gate may list an ``on = "host"`` check; a push is then refused until that check has passed for the
+        tree too, whoever ran it."""
+        self.write_manifest(MANIFEST.replace('gate = ["build"]', 'gate = ["build", "docs"]', 1)
+                            .replace('[checks.docs]\ninputs = ["docs/*.md"]', '[checks.docs]\non = "host"'))
+        (self.root / ".gitignore").write_text("out/\n.local/\n", encoding="utf-8")
+        commit = commit_all(self.root)
+        self.assertEqual(self.load().required(), ["build", "docs"])
+        line = f"refs/heads/main {commit} refs/heads/main {'0' * 40}"
+        self.assertEqual(self.actions("run", "build")[0], cli.OK)
+        refused = actions.gate_check(self.load(), "demo", [line])
+        self.assertEqual(len(refused), 1, refused)
+        self.assertIn("docs", refused[0]["reason"])        # the container half alone is not the gate
+        self.assertNotIn("build", refused[0]["reason"])
+        self.assertEqual(self.actions("run", "docs")[0], cli.OK)
+        self.assertEqual(actions.gate_check(self.load(), "demo", [line]), [])
+
     def test_unknown_keys_and_gpu_gates_are_refused(self):
         self.write_manifest(MANIFEST.replace('[checks.docs]', '[checks.docs]\nsurprise = 1'))
         with self.assertRaises(actions.ToolError) as raised:
@@ -514,6 +531,10 @@ class ProjectManifestTest(Project):
         with self.assertRaises(actions.ToolError) as raised:
             self.load()
         self.assertIn("GPU", str(raised.exception))
+        self.write_manifest(MANIFEST.replace('gate = ["build"]', 'gate = ["build", "docs"]', 1)
+                            .replace('[checks.docs]', '[checks.docs]\non = "host"\ngpu = true'))
+        with self.assertRaises(actions.ToolError):  # a host check that needs the GPU as well: still refused
+            self.load()
         self.write_manifest(MANIFEST.replace('gate = ["build"]\n', '', 1) + 'gate = ["build"]\n')
         with self.assertRaises(actions.ToolError) as raised:
             self.load()
