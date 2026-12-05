@@ -112,6 +112,29 @@ describe("authorising", () => {
 		expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM runs").first<any>()).n).toBe(1);
 	});
 
+	it("posts one check run when a push and its authorising comment arrive at once", async () => {
+		// Both deliveries see no head. Before the row was claimed first, each posted a check run and the second stayed queued.
+		const said = await Promise.all([
+			gate.onPullRequest(deps(), repo, 7),
+			gate.onComment(deps(), repo, 7, { id: 40, user: "res", userType: "User", body: `/wb check ${HEAD}` }),
+		]);
+		expect(said[1]).toMatch(/^queued run /);
+		expect(new Set(github.checks.map((c) => c.id)).size).toBe(1);
+		const head = await env.DB.prepare("SELECT check_run, phase FROM heads").first<any>();
+		expect([head.check_run, head.phase]).toEqual([github.checks[0].id, "queued"]);
+		expect(github.last().output.title).toBe("Waiting for a runner");
+	});
+
+	it("posts the waiting check itself when the delivery that claimed the head never did", async () => {
+		await env.DB.prepare(
+			"INSERT INTO heads (repo, pull, base_ref, head, author, check_run, phase, after_comment, seen) VALUES (?, 7, 'main', ?, 'someone', NULL, 'waiting', 0, 0)",
+		).bind(REPO, HEAD).run();
+		await gate.onPullRequest({ ...deps(), pause: async () => {} }, repo, 7);
+		expect(github.checks).toHaveLength(1);
+		const head = await env.DB.prepare("SELECT check_run FROM heads").first<any>();
+		expect(head.check_run).toBe(github.checks[0].id);
+	});
+
 	it("never queues for a pull request into another branch", async () => {
 		github.pulls.get(7)!.base_ref = "feature";
 		expect(await authorised()).toMatch(/not open into the judged branch/);

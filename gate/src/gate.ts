@@ -12,6 +12,8 @@ export interface Deps {
 	github: GitHub;
 	now: () => number;
 	log?: (event: string, fields: Record<string, unknown>) => void;
+	/** Waits between looks at a head another delivery is still posting the check of (tests make it instant). */
+	pause?: (ms: number) => Promise<void>;
 }
 
 export interface Repo {
@@ -55,9 +57,9 @@ async function headOf(db: D1Database, repo: string, pull: number, base: string, 
 async function ensureHead(deps: Deps, repo: Repo, pull: Pull): Promise<Head> {
 	const found = await headOf(deps.db, repo.name, pull.number, repo.base, pull.head);
 	const text = waitingText(pull.head, repo.base, repo.teams);
-	if (found && found.phase !== "superseded") return found;
-	const check = await deps.github.checkRun(repo.name, pull.head, { status: "queued", ...text });
+	if (found && found.phase !== "superseded") return posted(deps, repo, pull, found);
 	if (found) {
+		const check = await deps.github.checkRun(repo.name, pull.head, { status: "queued", ...text });
 		// A head that comes back (retargeted away and back) waits again, with a check of its own. The comment that
 		// authorised it before stays spent: only a newer one runs it.
 		await deps.db
@@ -66,15 +68,44 @@ async function ensureHead(deps: Deps, repo: Repo, pull: Pull): Promise<Head> {
 			.run();
 		return (await headOf(deps.db, repo.name, pull.number, repo.base, pull.head))!;
 	}
-	await deps.db
+	// The row is claimed before the check run is posted. A push and the comment that authorises it arrive as two
+	// deliveries at once: each saw no head and posted a check run of its own, the row kept the first, and GitHub
+	// showed the second, which nothing ever completed. Now only the delivery whose insert took posts one.
+	const claimed = await deps.db
 		.prepare(
 			"INSERT OR IGNORE INTO heads (repo, pull, base_ref, head, author, check_run, phase, after_comment, seen) " +
-				"VALUES (?, ?, ?, ?, ?, ?, 'waiting', 0, ?)",
+				"VALUES (?, ?, ?, ?, ?, NULL, 'waiting', 0, ?)",
 		)
-		.bind(repo.name, pull.number, repo.base, pull.head, pull.author, check, deps.now())
+		.bind(repo.name, pull.number, repo.base, pull.head, pull.author, deps.now())
 		.run();
+	if (!claimed.meta.changes) return posted(deps, repo, pull, (await headOf(deps.db, repo.name, pull.number, repo.base, pull.head))!);
+	await postWaiting(deps, repo, pull);
 	deps.log?.("waiting", { repo: repo.name, pull: pull.number, head: pull.head });
 	return (await headOf(deps.db, repo.name, pull.number, repo.base, pull.head))!;
+}
+
+/** Posts the waiting check of a head that has none, and records it unless another delivery's is there by then. */
+async function postWaiting(deps: Deps, repo: Repo, pull: Pull) {
+	const check = await deps.github.checkRun(repo.name, pull.head, { status: "queued", ...waitingText(pull.head, repo.base, repo.teams) });
+	await deps.db
+		.prepare("UPDATE heads SET check_run = ? WHERE repo = ? AND pull = ? AND base_ref = ? AND head = ? AND check_run IS NULL")
+		.bind(check, repo.name, pull.number, repo.base, pull.head)
+		.run();
+}
+
+/** A head another delivery claimed, once its check run is recorded: waited for briefly, and posted here if the
+ * delivery that claimed it never did (it failed between the claim and the post). */
+async function posted(deps: Deps, repo: Repo, pull: Pull, head: Head): Promise<Head> {
+	const pause = deps.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+	for (let tries = 0; head.check_run == null && head.phase === "waiting" && tries < 20; tries++) {
+		await pause(150);
+		head = (await headOf(deps.db, repo.name, pull.number, repo.base, pull.head))!;
+	}
+	if (head.check_run == null && head.phase === "waiting") {
+		await postWaiting(deps, repo, pull);
+		head = (await headOf(deps.db, repo.name, pull.number, repo.base, pull.head))!;
+	}
+	return head;
 }
 
 /** Every head of ``pull`` but ``keep`` (all of them when null) stops: its run is cancelled and its check completed. */
