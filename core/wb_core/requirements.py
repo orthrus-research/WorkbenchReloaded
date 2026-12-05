@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .manifest import VOLATILE, Command, Module
 from .settings import Settings
+from .settings import in_container as _in_container  # the engine's marker file or the image's WB_IN_CONTAINER
 
 # A JDK folder's major: temurin-26.0.2.1+1, jdk-25, a distribution's java-26-temurin or java-21-openjdk-amd64, and
 # Java 8 spelt 1.8.0 (jdk1.8.0_202, java-1.8.0-openjdk-...).
@@ -30,10 +31,6 @@ def _preferred(home: Path) -> tuple:
     needs, then a bare jdk-, then the rest."""
     name = home.name.lower()
     return (0 if "temurin" in name else 1 if name.startswith("jdk") else 2), name
-
-
-def _in_container() -> bool:
-    return Path("/.dockerenv").exists()
 
 
 def jdk_fix(key: str) -> str:

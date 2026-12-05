@@ -615,6 +615,26 @@ class Land(unittest.TestCase):
         closed.unlink()
         self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
 
+    def test_9l2_a_branch_the_remote_would_not_fast_forward_ends_the_landing_before_the_set_moves(self):
+        other = self.root / "two-elsewhere"  # another clone moves the remote's main where this one has not been
+        git(self.root, "clone", "-q", str(self.two_remote), str(other))
+        (other / "elsewhere.txt").write_text("elsewhere", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "elsewhere")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        before = git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")
+        local = advance(self.two, "v9l2")  # it descends from the line, and not from what the remote's main holds now
+        with self.assertRaises(WorkspaceError) as raised:
+            self.lander().land({"two": "HEAD"})
+        self.assertIn("nothing was landed", str(raised.exception))
+        self.assertIn("two main", str(raised.exception))
+        self.assertEqual((git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")), before)
+        self.assertFalse([r for r in self.remote_refs(self.two_remote) if "refs/landed/" in r])
+        git(self.two, "fetch", "-q", "origin")
+        git(self.two, "merge", "-q", "--no-edit", "origin/main")  # both histories: the push is a fast-forward now
+        self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
+        git(self.two_remote, "merge-base", "--is-ancestor", local, "main")  # raises unless main holds it
+
     def test_9m_a_branch_refused_after_the_set_moved_is_said_so_and_is_finished_once_it_holds_its_line(self):
         closed = self.close_main(self.two)
         commit = advance(self.two, "v9m")
