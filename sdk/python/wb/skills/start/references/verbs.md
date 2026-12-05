@@ -11,7 +11,7 @@ printed. Most verbs take `--json`. Give `cwd` whenever the verb reads the folder
 | `work` | this folder: its project, branch, changes, and whether its tree passed. `--all`: every project's worktrees |
 | `work start <branch> <project> ...` | a Work: one worktree per project on one branch, cut from each remote's default branch (from its set line while that branch is behind it) |
 | `work add <project>`, `work adopt <path>`, `work sync`, `work finish` | another member; take in a worktree made by hand; move the folder's `.set` to the head; remove members that hold nothing unsaved (`--remote`: and each merged branch on its remote) |
-| `work sweep` | every Work under the work root, one line each: finished (every member merged, nothing unsaved) or what keeps it; removes nothing. `--yes` finishes the finished ones, which is the person's to ask for |
+| `work sweep` | every Work under the work root, one line each: finished (every member merged, nothing unsaved) or what keeps it; removes nothing. `--yes` finishes the finished ones and removes the folders finished Works left empty, which is the person's to ask for |
 | `land [project=<ref> ...]` | lands HEAD of the worktree in `cwd` (or the named refs) in the Set. `--dry` validates and publishes nothing |
 | `store [project] [ref]` | what the Store holds for a project at a commit. `store path <project> <ref> <artifact>` gives a kept file's path |
 | `play [project][@ref][:launch]` | resolves a launch, builds its instance and plays a session (see the `play` skill) |

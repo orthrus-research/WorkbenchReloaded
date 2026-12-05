@@ -37,8 +37,11 @@
   its remote, and `finish` still said "deleted here". A branch that stays is reported as kept, in git's words.
 - `wb work sweep` lists every Work under the work root, one line each: finished (every member merged, nothing
   unsaved) or what keeps it. `wb work sweep --yes` finishes the finished ones as `wb work finish` would in each.
+  A folder a finished Work left empty (nothing in it, or only its `.set`) is counted and goes with `--yes` too.
   It removes nothing without `--yes`, never deletes a remote branch, passes over the Work you stand in, fetches
-  each repository once, and counts what is not a Work without touching it.
+  each repository once, and counts whatever else is there (a file, a folder of notes) without touching it. A
+  member's unsaved file is named whole: the first one lost its first letter when its status began with a space,
+  and such a file under a build folder counted as unsaved work.
 - A check's step can keep a pin it fetched. Steps run as a user of their own, the pin cache was closed to them, and
   `pins fetch` failed with a permission error on the first pin the cache lacked: a project built in the container
   only where a host run had cached the file first. A run's steps now get a view of the cache, a folder of the run's

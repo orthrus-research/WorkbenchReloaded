@@ -267,7 +267,11 @@ class Work(unittest.TestCase):
         git(merged, "push", "-q", "origin", "fix/merged:main")  # merged on the remote; the checkout's main is behind
         (unsaved / "notes.txt").write_text("unsaved", encoding="utf-8")
         (works / "stray.txt").write_text("not a Work", encoding="utf-8")
-        (works / "empty").mkdir()
+        (works / "empty").mkdir()  # what a finished Work left: nothing, or nothing but its .set
+        (works / "old").mkdir()
+        (works / "old" / ".set").write_text("{}", encoding="utf-8")
+        (works / "notes").mkdir()
+        (works / "notes" / "keep.txt").write_text("someone's notes", encoding="utf-8")
 
         def branches():
             return git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/fix").split()
@@ -278,14 +282,17 @@ class Work(unittest.TestCase):
             "fix-unmerged: kept: demo's branch fix/unmerged has commits no remote branch holds",
             "fix-unsaved: kept: demo holds 1 unsaved file(s), for example notes.txt",
             f"2 other entries under {works}: not a Work, left as found",
-            "1 of 3 Work(s) finished: wb work sweep --yes removes those"])
+            "1 of 3 Work(s) finished, and 2 folder(s) a finished Work left empty: wb work sweep --yes removes those"])
+        self.assertTrue((works / "empty").is_dir() and (works / "old" / ".set").is_file())  # listed, not removed
         self.assertEqual(fetched, [self.repo])  # one fetch for the three Works of one repository
         self.assertTrue(merged.is_dir() and unsaved.is_dir() and unmerged.is_dir())
         self.assertEqual(branches(), ["fix/merged", "fix/unmerged", "fix/unsaved"])
         code, said, _ = self.sweep(yes=True, where=merged)  # never the Work the shell stands in
         self.assertEqual(code, 0, said)
-        self.assertEqual((said[0], said[-1]), ("fix-merged: skipped, you stand in it", "removed 0 of 3 Work(s)"))
+        self.assertEqual((said[0], said[-1]), ("fix-merged: skipped, you stand in it",
+                                               "removed 0 of 3 Work(s) and 2 of 2 folder(s) a finished Work left empty"))
         self.assertTrue(merged.is_dir())
+        self.assertFalse((works / "empty").exists() or (works / "old").exists())
         code, said, fetched = self.sweep(yes=True)
         self.assertEqual(code, 0, said)
         self.assertEqual(said[-1], "removed 1 of 3 Work(s)")
@@ -295,7 +302,7 @@ class Work(unittest.TestCase):
         self.assertTrue(unsaved.is_dir() and unmerged.is_dir())
         self.assertEqual(branches(), ["fix/unmerged", "fix/unsaved"])
         self.assertEqual((works / "stray.txt").read_text(encoding="utf-8"), "not a Work")
-        self.assertTrue((works / "empty").is_dir())
+        self.assertEqual((works / "notes" / "keep.txt").read_text(encoding="utf-8"), "someone's notes")
         self.assertEqual(git(self.root / "remote.git", "for-each-ref", "--format=%(refname)", "refs/heads"),
                          "refs/heads/main")  # and nothing was deleted on the remote
 

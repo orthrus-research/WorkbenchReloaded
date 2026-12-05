@@ -8,7 +8,8 @@
     wb work finish                          remove the Work's members that hold nothing unsaved
     wb work finish --remote                 and delete each merged branch on its remote too
     wb work sweep                           every Work under the work root: finished, or what keeps it
-    wb work sweep --yes                     and finish each one whose members are all merged and hold nothing unsaved
+    wb work sweep --yes                     and finish each one whose members are all merged and hold nothing unsaved,
+                                            and remove the folders finished Works left empty
 
 A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
 line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
@@ -254,8 +255,14 @@ def _unsaved(member: Path) -> list[str]:
                 check=False).splitlines()
     scratch = {s.strip("/") for s in SCRATCH}
     return [line for line in lines
-            if not any(part in scratch for part in line[3:].strip('"').rstrip("/").split("/"))
-            and not (line[:2] in ("!!", "??") and _in_a_cache(member, line[3:].strip('"').rstrip("/")))]
+            if not any(part in scratch for part in _path(line).split("/"))
+            and not (line[:2] in ("!!", "??") and _in_a_cache(member, _path(line)))]
+
+
+def _path(line: str) -> str:
+    """The path of a ``git status --porcelain`` line. The first line of the output may have lost the space its
+    status begins with (" M path" read as "M path"), so the path starts after the status wherever that ends."""
+    return (line[3:] if line[2:3] == " " else line[2:]).strip('"').rstrip("/")
 
 
 def _holders(repo: Path, branch: str, fetched: set[Path] | None = None) -> list[str]:
@@ -289,7 +296,7 @@ def _finish(workspace: Workspace, folder: Path, branch: str, remote: bool = Fals
         unsaved = _unsaved(member)
         if unsaved:
             kept += 1
-            _say(f"{member.name}: kept, it holds {len(unsaved)} unsaved file(s), for example {unsaved[0][3:]}; "
+            _say(f"{member.name}: kept, it holds {len(unsaved)} unsaved file(s), for example {_path(unsaved[0])}; "
                  "commit or stash them, or remove them, then run wb work finish again")
             continue
         repo = project.repo if project else member
@@ -344,7 +351,7 @@ def _keeps(workspace: Workspace, members: list[Path], branch: str, fetched: set[
         unsaved = _unsaved(member)
         on = git(member, "rev-parse", "--abbrev-ref", "HEAD", check=False)
         if unsaved:
-            keeps.append(f"{member.name} holds {len(unsaved)} unsaved file(s), for example {unsaved[0][3:]}")
+            keeps.append(f"{member.name} holds {len(unsaved)} unsaved file(s), for example {_path(unsaved[0])}")
         elif on == "HEAD":
             keeps.append(f"{member.name} is on no branch")
         elif on != branch:
@@ -357,18 +364,30 @@ def _keeps(workspace: Workspace, members: list[Path], branch: str, fetched: set[
 def sweep(workspace: Workspace, yes: bool = False) -> int:
     """Every Work under the work root, one line each: finished (every member is merged and holds nothing unsaved), or
     what keeps it. Nothing is removed unless ``yes``, which finishes the finished ones as ``wb work finish`` would,
-    without touching a remote's branches and passing over the Work you stand in. Each repository is fetched once, and
-    what is not a Work is only counted."""
+    without touching a remote's branches and passing over the Work you stand in. A folder that holds nothing, or
+    nothing but its ``.set``, is what a finished Work left: counted, and removed with ``yes``. Each repository is
+    fetched once, and whatever else is not a Work (a file, a folder of notes) is only counted."""
     root, here = work_root(workspace).resolve(), Path.cwd().resolve()
     fetched: set[Path] = set()
-    works = finished = removed = others = failed = 0
+    works = finished = removed = left = gone = others = failed = 0
     for folder in sorted(root.iterdir()) if root.is_dir() else []:
         members = _members(folder) if folder.is_dir() and not folder.is_symlink() else []
+        stood_in = here == folder or folder in here.parents
         if not members:
-            others += 1
+            if not _left_empty(folder):
+                others += 1
+                continue
+            left += 1
+            if yes and not stood_in:
+                try:
+                    (folder / ".set").unlink(missing_ok=True)
+                    folder.rmdir()
+                    gone += 1
+                except OSError as error:
+                    _say(f"{folder.name}: kept: {error}")
             continue
         works += 1
-        if yes and (here == folder or folder in here.parents):
+        if yes and stood_in:
             _say(f"{folder.name}: skipped, you stand in it")
             continue
         try:
@@ -390,10 +409,20 @@ def sweep(workspace: Workspace, yes: bool = False) -> int:
     if others:
         _say(f"{others} other {'entry' if others == 1 else 'entries'} under {root}: not a Work, left as found")
     if yes:
-        _say(f"removed {removed} of {works} Work(s)")
+        _say(f"removed {removed} of {works} Work(s)"
+             + (f" and {gone} of {left} folder(s) a finished Work left empty" if left else ""))
     else:
-        _say(f"{finished} of {works} Work(s) finished" + (": wb work sweep --yes removes those" if finished else ""))
+        _say(f"{finished} of {works} Work(s) finished"
+             + (f", and {left} folder(s) a finished Work left empty" if left else "")
+             + (": wb work sweep --yes removes those" if finished or left else ""))
     return 1 if failed else 0
+
+
+def _left_empty(folder: Path) -> bool:
+    """Whether a folder under the work root is what a finished Work left: nothing, or nothing but its ``.set``."""
+    if not folder.is_dir() or folder.is_symlink():
+        return False
+    return all(entry.name == ".set" and entry.is_file() and not entry.is_symlink() for entry in folder.iterdir())
 
 
 def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[str]) -> str:
