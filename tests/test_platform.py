@@ -412,10 +412,10 @@ class ToolPaths(unittest.TestCase):
 
         class Ctx:
             spec = {"roots": [{"name": "work", "host": "/srv/work", "container": "/mnt/work", "mode": "ro"},
-                              {"name": "data", "host": "/data", "container": "/mnt/data", "mode": "ro"}]}
+                              {"name": "data", "host": "/data", "container": "/mnt/inputs", "mode": "ro"}]}
         argv = ["compare", "/srv/work/ref", "--profile=/srv/work/p.json", "/data/cand", "/opt/jdk/26", "x"]
         self.assertEqual(adapter._translate(Ctx(), argv),
-                         ["compare", "/mnt/work/ref", "--profile=/mnt/work/p.json", "/mnt/data/cand", "/opt/jdk/26", "x"])
+                         ["compare", "/mnt/work/ref", "--profile=/mnt/work/p.json", "/mnt/inputs/cand", "/opt/jdk/26", "x"])
         # Host and container paths look alike on Linux: a path under no root is refused unless it is the image's own.
         for outside in ("/var/lib/wb/db/wb.sqlite", "/run/wb/secrets/wb_token", "--key=/etc/shadow", "/opt/../etc/x"):
             with self.assertRaises(ParamError, msg=outside):
