@@ -94,7 +94,7 @@ replaced in `run`, `cwd`, `env`, `inputs`, `[placeholders]` and `identity_files`
 | Placeholder | Value |
 | --- | --- |
 | `{python}` | the interpreter running orthrus-tools |
-| `{run_id}`, `{run_dir}` | the run's id and its folder |
+| `{run_id}`, `{run_dir}` | the run's id and its folder (for steps run as a user of their own, a folder of theirs: see Run records) |
 | `{root}` and `{<name>}` | the project root; each repository by name, the project included |
 | `{<interpreter>}` | each `[interpreters]` entry |
 | `{env.NAME}` | the environment variable NAME, or empty |
@@ -214,10 +214,13 @@ raises `Stopped` after the run's summary is written.
 A step's `peakRssBytes` is the most resident memory its process tree held at once: the step's
 process, what it started and, on Linux, the rest of the session it leads (so a Gradle daemon
 counts), summed every half second while it ran, and never less than the largest high-water mark
-any one of them reported. On Windows the step is put in a Job Object (no limits, no kill on
-close) whose members are the tree. A JVM the step did not start but is connected to over TCP on
-this machine (a Gradle daemon an earlier step started and this one reuses) counts with its
-descendants while the connection lasts. Where it cannot be read the key is absent.
+any one of them reported. For its first half second only the step's own process is read, every
+2 ms, since a full sample reads every process on the machine and can take longer than a quick
+step lives; a step that ends within milliseconds is measured by its own process. On Windows the
+step is put in a Job Object (no limits, no kill on close) whose members are the tree. A JVM the
+step did not start but is connected to over TCP on this machine (a Gradle daemon an earlier
+step started and this one reuses) counts with its descendants while the connection lasts. Where
+it cannot be read the key is absent.
 
 A job's `artifacts` are glob patterns (relative to the root, or absolute; `**` crosses folders)
 for the files it builds. Once its steps pass, each match is copied to
@@ -231,6 +234,17 @@ copy of the index, so a run before a commit vouches for that commit. A run durin
 changed (`treesChanged`) vouches for nothing. The runs folder never counts as a change.
 `run --if-needed` skips jobs that already passed for the current trees, and `status` exits 1
 until every job of the workflow has.
+
+Where the steps run as a user of their own (Workbench's container), the run's folder is the
+engine's alone and `{run_dir}` names a folder of the steps' (`execute(steps_run_dir=...)`; Workbench's
+`ci.run` gives each run one beside its trees). At the end of the run the engine copies what the steps
+left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`, and a folder
+named after a job goes into that job's folder. It copies only folders and plain files, never
+through a link, never over a file the run's folder already has, and never to `summary.json` or a
+job's `artifacts`; what it leaves out it names in a warning, which `wb check` shows. Steps write with
+umask 002 in their run's group, which Workbench belongs to, so what they make is kept; a folder or
+file a step closed to itself (a temporary folder Java or Python made 700) cannot be read, and is
+left out with a warning.
 
 `report` writes `timing.md` beside a run's summary: jobs and steps with their time and peak
 memory, and the timing records.

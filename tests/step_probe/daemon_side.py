@@ -181,6 +181,45 @@ report["env_writable_by_step"] = actions.run_step(
     tree, env, base={}, stop=threading.Event(), user=engine_user)[0] == 0
 report["env_ready"] = (folder / "ready").exists()
 
+# {run_dir} in a run by the engine as ci.run starts it: the records folder is Workbench's alone, so the steps write in
+# the run's own folder of the steps' area (ci._steps_run_folder), and the engine copies what they left into the records
+# at the run's end; the step cannot write in the records itself (before, {run_dir} was the records folder, and a step
+# that wrote in it failed)
+records = Path("/tmp/probe-records")
+records.mkdir(mode=0o755)
+writer = Path("/tmp/probe-run-step.py")
+writer.write_text("""import pathlib, sys
+folder, records = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+(folder / "bake").mkdir()
+(folder / "bake" / "tile.txt").write_text("baked")
+def tries(write):
+    try:
+        write()
+        return True
+    except OSError:
+        return False
+print("RECORDS", tries(lambda: (records / "forged.txt").write_text("x")), tries(lambda: (records / "summary.json").write_text("x")))
+""")
+run_config = work / "probe-actions.toml"
+run_config.write_text("""[workflows]
+ci = ["write"]
+
+[jobs.write]
+steps = [{ name = "write", run = ["python3", "/tmp/probe-run-step.py", "{run_dir}", "/tmp/probe-records/probe-run"] }]
+""")
+steps_run = ci._steps_run_folder(work, user)
+run_document = actions.execute(tree, ["ci"], config=run_config, runs=records, run_id="probe-run",
+                               environ={"PATH": os.environ["PATH"], "HOME": str(home)}, python="python3",
+                               step_user=engine_user, steps_run_dir=steps_run)
+report["run_dir_status"] = run_document.get("status")
+report["run_dir_folder_mode"] = oct(steps_run.stat().st_mode & 0o7777)
+kept = records / "probe-run" / "bake" / "tile.txt"
+report["run_dir_kept"] = kept.read_text() if kept.exists() else None
+step_log = records / "probe-run" / "write" / "01-write.log"
+said = [l for l in (step_log.read_text().splitlines() if step_log.exists() else []) if l.startswith("RECORDS")]
+report["run_dir_writes_records"] = [part == "True" for part in said[0].split()[1:]] if said else None
+report["run_dir_summary_ours"] = json.loads((records / "probe-run" / "summary.json").read_text()).get("runId")
+
 # probe and the world sampler, run for real by Workbench's code with a job's folders under the state's closed jobs/:
 # the step user must get what it reads (classes, run folders, the windows file) in the steps' area, or it cannot run
 # at all, as it could not live before this was so
