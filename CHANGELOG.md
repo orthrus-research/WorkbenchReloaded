@@ -12,6 +12,12 @@
   to itself, such as a 700 temporary folder) `wb check` shows as a warning.
   The records stay closed to steps, so no step can change a run's summary or plant a link there for Workbench to
   follow.
+- A step that ends within milliseconds has a peak memory again. The sampler's first full sample reads every process
+  on the machine and took longer than such a step lives (8 ms against 6 ms for a `python -c`, on a Linux host with 600
+  processes), so on Linux the step had exited, and its memory gone, before anything was read: 97 quick steps in 100
+  had no `peakRssBytes`, and `test_ci` failed on the missing key about one run in four. For its first half second the
+  sampler now reads only the step's own process, every 2 ms, and then samples the whole tree as before; the empty
+  resident set a process has the instant it starts is not taken as a reading.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
