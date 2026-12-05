@@ -503,12 +503,17 @@ class ContainerShape(unittest.TestCase):
     def test_the_engines_cli_is_dockers_or_podmans(self):
         from wb import deployment
         found = {"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"}
-        with mock.patch.dict(os.environ, {}, clear=True),                 mock.patch.object(deployment.shutil, "which", side_effect=found.get):
+        folder = Path(tempfile.mkdtemp(prefix="wb-engine-"))  # a config of the test's own: the CLI follows the config
+        self.addCleanup(shutil.rmtree, folder, True)
+        with mock.patch.dict(os.environ, {"WB_CONFIG": str(folder)}, clear=True), \
+                mock.patch.object(deployment.shutil, "which", side_effect=found.get):
             self.assertEqual(sandbox._docker_command(), ["docker"])
             found.pop("docker")
             self.assertEqual(sandbox._docker_command(), ["podman"])
-        with mock.patch.dict(os.environ, {"WB_ENGINE": "podman"}):
-            self.assertEqual(sandbox._docker_command(), ["podman"])
+            (folder / "workbench.toml").write_text("[core.deployment]\nengine = 'docker-rootless'\n", encoding="utf-8")
+            self.assertEqual(sandbox._docker_command(), ["docker"])  # the engine the config names
+            with mock.patch.dict(os.environ, {"WB_ENGINE": "podman"}):
+                self.assertEqual(sandbox._docker_command(), ["podman"])  # the environment wins
 
 
 class SetInputsForGradle(unittest.TestCase):
