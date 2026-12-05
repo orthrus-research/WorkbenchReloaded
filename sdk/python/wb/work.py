@@ -250,7 +250,7 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
                  "commit or stash them, or remove them, then run wb work finish again")
             continue
         repo = project.repo if project else member
-        base = _default_branch(project) if project else "main"
+        base = default = _default_branch(project) if project else "main"
         # Judged against the remote as it is now, and against every branch there: a pull request may have merged
         # since the last fetch, and into a branch other than the default (a set line).
         git(repo, "fetch", "--quiet", "--prune", "origin", check=False)
@@ -267,10 +267,8 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
             pushed = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False)
             there = ""
             if pushed and remote:
-                gone = subprocess.run(["git", "push", "--quiet", "origin", "--delete", branch], cwd=repo,
-                                      capture_output=True, text=True)
-                there = " and on the remote" if gone.returncode == 0 else \
-                    f"; the remote kept it: {(gone.stderr or gone.stdout).strip()[-300:]}"
+                line = (workspace.set_line(project.name) or {}) if project else {}
+                there = _delete_there(repo, branch, pushed, f"origin/{base}", {default, str(line.get("branch") or "")})
             elif pushed:
                 there = f"; on the remote: wb work finish --remote does it next time, or now: " \
                         f"git -C {repo} push origin --delete {branch}"
@@ -285,6 +283,22 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
         except OSError:
             _say(f"{folder} is empty; remove it once no shell stands in it")
     return 1 if kept else 0
+
+
+def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[str]) -> str:
+    """Deletes a merged branch on the remote and answers the words for it. The remote's copy, as just fetched, may
+    hold commits the local branch never had, so it goes only when ``holder`` holds that copy too, and only while the
+    remote's branch is still at it. A default branch or a set-named one (``lines``) stays."""
+    if branch in lines:
+        return f"; the remote keeps {branch}, which other work is cut from"
+    held = subprocess.run(["git", "merge-base", "--is-ancestor", copy, holder], cwd=repo, capture_output=True)
+    if held.returncode != 0:
+        return (f"; the remote keeps it: its {branch} has commits {holder} lacks "
+                f"(git -C {repo} log {holder}..{copy[:12]})")
+    gone = subprocess.run(["git", "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{copy}", "origin",
+                           f":refs/heads/{branch}"], cwd=repo, capture_output=True, text=True)
+    return " and on the remote" if gone.returncode == 0 else \
+        f"; the remote kept it: {(gone.stderr or gone.stdout).strip()[-300:]}"
 
 
 def main(args) -> int:

@@ -544,6 +544,8 @@ class Lander:
         refused = []
         for name, item in wanted.items():
             repo = self._repo(name)
+            if "origin" not in git(repo, "remote").split():
+                continue  # nothing was fetched, so what the branch would gain is not known here
             there = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{item['branch']}^{{commit}}",
                         check=False)
             found = hooks.push_would_find(repo, item["commit"], f"refs/heads/{item['branch']}", there or None)
@@ -552,7 +554,9 @@ class Lander:
         if refused:
             raise WorkspaceError("the scrub would refuse the push of a set-named branch, so nothing was checked or "
                                  "landed: " + " | ".join(refused) + ". The scrub reads every commit the branch "
-                                 "would gain, so a later commit that removes a line does not clear an earlier one")
+                                 "would gain, so a later commit that removes a line does not clear an earlier one: "
+                                 "rewrite the commits the remote does not have yet (git rebase) so that none "
+                                 "carries it")
 
     def _rehearse(self, record: dict) -> dict[str, str]:
         """Each member whose set-named branch would not take its commit, with what git said: the push finish() makes,

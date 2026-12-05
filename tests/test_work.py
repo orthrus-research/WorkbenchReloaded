@@ -173,6 +173,32 @@ class Work(unittest.TestCase):
                 self.assertIn("wb work finish --remote", out + err)  # said, and left where it is
                 self.assertEqual(there, f"refs/heads/{branch}")
 
+    def test_finish_keeps_a_remote_branch_that_holds_more_than_was_merged(self):
+        remote, seed = self.root / "remote.git", self.root / "seed"
+        self.wb("start", "fix/more", "demo")
+        topic = self.root / "work" / "fix-more"
+        member = topic / "demo"
+        (member / "a.txt").write_text("merged", encoding="utf-8")
+        git(member, "commit", "-q", "-am", "merged")
+        git(member, "push", "-q", "origin", "fix/more")
+        git(member, "push", "-q", "origin", "fix/more:main")
+        git(seed, "fetch", "-q", "origin")  # somebody else pushes one more commit to the branch
+        git(seed, "checkout", "-q", "-b", "fix/more", "origin/fix/more")
+        (seed / "b.txt").write_text("not merged", encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "-q", "-m", "more")
+        git(seed, "push", "-q", "origin", "fix/more")
+        ahead = git(seed, "rev-parse", "HEAD")
+        code, out, err = self.wb("finish", where=topic, remote=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the remote keeps it", out + err)
+        self.assertIn("has commits origin/main lacks", out + err)
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/fix/more"), ahead)
+        # A branch other work is cut from is never deleted, whatever holds it.
+        said = work._delete_there(self.repo, "main", ahead, "origin/main", {"main", ""})
+        self.assertIn("the remote keeps main", said)
+        self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/main"), "refs/heads/main")
+
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"
         git(self.repo, "worktree", "add", "-q", "-b", "topic/x", str(hand), "origin/main")
