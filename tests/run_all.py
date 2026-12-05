@@ -17,6 +17,7 @@ SUITES = [
     ["schema/generate.py", "--check"],
     ["tests/test_command_tables.py"],
     ["tests/test_vocabulary.py"],
+    ["tests/test_shipped_defaults.py"],
     ["tests/test_core.py"],
     ["tests/test_scheduler.py"],
     ["tests/test_process.py"],

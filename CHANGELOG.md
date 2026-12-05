@@ -2,6 +2,8 @@
 
 ## 0.1.0 (unreleased)
 
+- A test holds what Workbench ships to deciding nothing for the person who runs it: the example config and the
+  code's defaults accept no EULA, trust no project, name no share key and run no schedule.
 - The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
   two deliveries at once; each saw no head and posted a check run, the gate completed the first, and GitHub showed
   the second, queued for good, so a pull request the gate had passed stayed blocked. The head's row is now claimed
