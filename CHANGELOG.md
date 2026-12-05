@@ -56,6 +56,9 @@
   origin/HEAD" and a `git remote set-head` command that cannot work without a remote. Such a project is worked in
   its own repository: a member is cut from the branch its checkout is on, and `finish` deletes the member's branch
   once another branch there holds it. A checkout on no branch is refused, with that as the reason.
+- `wb land` says which host checks of a landing commit have no pass. A host check is never in the gate, so a
+  landing does not wait for one, and a commit whose host suites were never run landed with nothing said about it.
+  The note names the checks and the command that runs them; it refuses nothing.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

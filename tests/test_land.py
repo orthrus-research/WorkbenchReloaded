@@ -928,6 +928,30 @@ class Reach(unittest.TestCase):
         self.assertIn("not encrypted", str(raised.exception))
         self.assertEqual(git(self.home, "rev-parse", "main"), before)
 
+    def test_7_a_landing_says_which_host_checks_its_commit_never_passed(self):
+        git(self.lib, "reset", "-q", "--hard", "HEAD~1")  # back to its line: the commit test 5 could not land
+        manifest = (self.lib / "project.toml").read_text(encoding="utf-8")
+        (self.lib / "project.toml").write_text(manifest + '\n[checks.slow]\non = "host"\nsteps = [["{python}", "-c", '
+                                               '"pass"]]\n', encoding="utf-8")
+        commit = advance(self.lib, "v7 EMISSIVE_PARTICLES")
+        lander = self.lander()
+        self.assertEqual(lander.land({"lib": "HEAD"})["state"], "landed", self.said)  # said, and nothing is refused
+        note = [s for s in self.said if s.startswith("note: ")]
+        self.assertEqual(note, [f"note: lib {commit[:12]} has no pass for slow: a host check is never in the gate, so "
+                                "this landing does not wait for it (wb check slow)"])
+        self.assertFalse([s for s in self.said if "app" in s and s.startswith("note: ")])  # app declares none
+
+        class Passed:  # the same commit once its host check has a pass: nothing is said
+            def submit(self, command, params):
+                return self
+
+            def wait(self, _):
+                return {"data": {"passed": ["build", "slow"]}}
+        self.said.clear()
+        lander.client = Passed()
+        lander._unrun("lib", commit)
+        self.assertEqual(self.said, [])
+
 
 
 class StoreCopy(unittest.TestCase):

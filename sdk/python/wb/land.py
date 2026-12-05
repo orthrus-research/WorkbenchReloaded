@@ -305,6 +305,22 @@ class Lander:
         if envelope.get("outcome") != "ok":
             raise WorkspaceError(f"{name} {commit[:12]} did not pass its gate checks "
                                  f"({envelope.get('summary')}); nothing was landed: wb show {envelope.get('job')}")
+        self._unrun(name, commit)
+
+    def _unrun(self, name: str, commit: str):
+        """Says which host checks of a landing commit have no pass. A host check is never in the gate, so a landing
+        does not wait for one; what it lands without is said, with the command that runs it, and nothing is refused."""
+        from . import check
+        project = self.workspace.projects().get(name)
+        declared = check.split(self.workspace, project, commit, ["all"])["host"] if project else []
+        if not declared:
+            return
+        envelope = self.client.submit("ci.status", {"project": name, "commit": commit}).wait(None)
+        passed = (envelope.get("data") or {}).get("passed")
+        unrun = [one for one in declared if one not in passed] if isinstance(passed, list) else []
+        if unrun:
+            self.say(f"note: {name} {commit[:12]} has no pass for {', '.join(unrun)}: a host check is never in the "
+                     f"gate, so this landing does not wait for it (wb check {' '.join(unrun)})")
 
     def _reach(self, projects: dict, values: dict) -> dict:
         """set.reach for these projects and values: the would-be set's candidate name and what it reaches."""
