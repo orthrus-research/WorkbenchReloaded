@@ -55,7 +55,8 @@ Landing publishes: it pushes to remotes and moves set-named branches. Land only 
    already recorded stands.
 
 A landing says which host checks of its commit have no pass (`note: ... has no pass for ...`): the gate never
-runs a host check, so the landing does not wait for one. Run what it names when the change could touch it.
+runs a host check, so the landing does not wait for one. Run what it names when the change could touch it. A
+host check with `inputs` is not named, since its pass may stand from an earlier tree.
 
 A commit that does not descend from its project's line is refused with the git command that fixes it. A failure
 before the Set moves leaves every branch as it was: a branch push the scrub would refuse ends the landing before

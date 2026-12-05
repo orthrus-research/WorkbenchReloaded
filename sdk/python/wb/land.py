@@ -309,15 +309,21 @@ class Lander:
 
     def _unrun(self, name: str, commit: str):
         """Says which host checks of a landing commit have no pass. A host check is never in the gate, so a landing
-        does not wait for one; what it lands without is said, with the command that runs it, and nothing is refused."""
+        does not wait for one; what it lands without is said, with the command that runs it, and nothing is refused.
+        Asked of the host checks whose pass is for a whole tree; one keyed by its input files may stand on a pass
+        another tree earned, and is not named."""
         from . import check
-        project = self.workspace.projects().get(name)
-        declared = check.split(self.workspace, project, commit, ["all"])["host"] if project else []
-        if not declared:
+        try:
+            project = self.workspace.projects().get(name)
+            declared = check.host_by_tree(self.workspace, project, commit) if project else []
+            if not declared:
+                return
+            envelope = self.client.submit("ci.status", {"project": name, "commit": commit}).wait(None)
+            passed = (envelope.get("data") or {}).get("passed")
+            unrun = [one for one in declared if one not in passed] if isinstance(passed, list) else []
+        except Exception as error:  # the gate passed, and this is only a note: whatever goes wrong here stops nothing
+            self.say(f"note: {name}'s host checks could not be asked after ({error}); the landing goes on")
             return
-        envelope = self.client.submit("ci.status", {"project": name, "commit": commit}).wait(None)
-        passed = (envelope.get("data") or {}).get("passed")
-        unrun = [one for one in declared if one not in passed] if isinstance(passed, list) else []
         if unrun:
             self.say(f"note: {name} {commit[:12]} has no pass for {', '.join(unrun)}: a host check is never in the "
                      f"gate, so this landing does not wait for it (wb check {' '.join(unrun)})")

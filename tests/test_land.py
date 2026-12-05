@@ -9,9 +9,11 @@ again by the next landing."""
 
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -62,6 +64,27 @@ def project(base: Path, name: str) -> tuple[Path, Path]:
     git(repo, "push", "-q", "origin", "main")
     git(repo, "remote", "set-head", "origin", "main")
     return repo, remote
+
+
+def mod_class(mod_id: str) -> bytes:
+    """A class file that holds nothing but ``@Mod(modid = mod_id)``, as Forge's annotation is written."""
+    pool: list[bytes] = []
+
+    def utf8(text: str) -> int:
+        raw = text.encode()
+        pool.append(b"\x01" + struct.pack(">H", len(raw)) + raw)
+        return len(pool)
+
+    def named(name: str) -> int:
+        pool.append(b"\x07" + struct.pack(">H", utf8(name)))
+        return len(pool)
+
+    this, parent = named("m/Main"), named("java/lang/Object")
+    body = struct.pack(">HHH", 1, utf8("Lnet/minecraftforge/fml/common/Mod;"), 1)
+    body += struct.pack(">H", utf8("modid")) + b"s" + struct.pack(">H", utf8(mod_id))
+    attribute = struct.pack(">HI", utf8("RuntimeVisibleAnnotations"), len(body)) + body
+    head = b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 52, len(pool) + 1) + b"".join(pool)
+    return head + struct.pack(">HHHHHHH", 0x21, this, parent, 0, 0, 0, 1) + attribute
 
 
 def advance(repo: Path, text: str) -> str:
@@ -931,15 +954,16 @@ class Reach(unittest.TestCase):
     def test_7_a_landing_says_which_host_checks_its_commit_never_passed(self):
         git(self.lib, "reset", "-q", "--hard", "HEAD~1")  # back to its line: the commit test 5 could not land
         manifest = (self.lib / "project.toml").read_text(encoding="utf-8")
-        (self.lib / "project.toml").write_text(manifest + '\n[checks.slow]\non = "host"\nsteps = [["{python}", "-c", '
-                                               '"pass"]]\n', encoding="utf-8")
+        step = 'steps = [["{python}", "-c", "pass"]]\n'  # slow is for the whole tree; keyed is for one file of it
+        (self.lib / "project.toml").write_text(manifest + f'\n[checks.slow]\non = "host"\n{step}\n[checks.keyed]\n'
+                                               f'on = "host"\n{step}inputs = ["README.md"]\n', encoding="utf-8")
         commit = advance(self.lib, "v7 EMISSIVE_PARTICLES")
         lander = self.lander()
         self.assertEqual(lander.land({"lib": "HEAD"})["state"], "landed", self.said)  # said, and nothing is refused
         note = [s for s in self.said if s.startswith("note: ")]
         self.assertEqual(note, [f"note: lib {commit[:12]} has no pass for slow: a host check is never in the gate, so "
                                 "this landing does not wait for it (wb check slow)"])
-        self.assertFalse([s for s in self.said if "app" in s and s.startswith("note: ")])  # app declares none
+        # keyed is not named: its pass may stand from another tree, which the records by tree do not say. app has none.
 
         class Passed:  # the same commit once its host check has a pass: nothing is said
             def submit(self, command, params):
@@ -951,6 +975,39 @@ class Reach(unittest.TestCase):
         lander.client = Passed()
         lander._unrun("lib", commit)
         self.assertEqual(self.said, [])
+
+        class Broken:  # the note is only a note: a status that cannot be asked stops no landing
+            def submit(self, command, params):
+                raise OSError("the daemon went away")
+        lander.client = Broken()
+        lander._unrun("lib", commit)
+        self.assertEqual(self.said, ["note: lib's host checks could not be asked after (the daemon went away); the "
+                                     "landing goes on"])
+
+    def test_8_the_set_gate_knows_a_member_with_no_metadata_file_by_its_mod_class(self):
+        launch = '\n[launch.default]\nmembers = ["app:mod@both", "lib:mod@both"]\n'
+        (self.app / "project.toml").write_text(CONSUMER.format(mod_id="", launch=launch), encoding="utf-8")
+        # app's build is a real JAR now: one class annotated @Mod(modid = "twin"), no mcmod.info, no declared mod_id.
+        (self.app / "check.py").write_text(CONSUMER_CHECK + textwrap.dedent(f"""
+            import zipfile
+            with zipfile.ZipFile(out / "app-1.jar", "w") as archive:
+                archive.writestr("m/Main.class", bytes.fromhex("{mod_class("twin").hex()}"))
+            """), encoding="utf-8")
+        git(self.app, "add", "-A")
+        git(self.app, "commit", "-q", "-m", "a JAR that says what it is in its classes")
+        self.assertEqual(self.lander().land({"app": "HEAD"})["state"], "landed", self.said)
+        warned = [s for s in self.said if "declares no mod id" in s]
+        self.assertTrue(warned and all("member lib:mod@both" in s for s in warned), self.said)  # never app:mod
+        before = git(self.home, "rev-parse", "main")
+        manifest = (self.lib / "project.toml").read_text(encoding="utf-8")
+        (self.lib / "project.toml").write_text(manifest.replace('file = "out/lib-*.jar"',
+                                                                'file = "out/lib-*.jar"\nmod_id = "twin"'),
+                                               encoding="utf-8")
+        advance(self.lib, "v8 EMISSIVE_PARTICLES")
+        with self.assertRaises(WorkspaceError) as raised:  # so a second build of that id is seen
+            self.lander().land({"lib": "HEAD"})
+        self.assertIn("two builds of one mod id: twin from app:mod@both, lib:mod@both", str(raised.exception))
+        self.assertEqual(git(self.home, "rev-parse", "main"), before)
 
 
 

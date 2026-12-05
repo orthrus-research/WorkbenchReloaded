@@ -45,6 +45,21 @@ def split(workspace, project, commit: str, names: list[str]) -> dict[str, list[s
     return {"container": [name for name in ordered if name not in host], "host": host}
 
 
+def host_by_tree(workspace, project, commit: str) -> list[str]:
+    """The host checks ``commit`` declares whose pass is for a whole tree (they name no ``inputs``). Only a pass
+    recorded for the commit's own tree stands for one of these, so ci.status answers whether it ran. A host check keyed
+    by its input files may stand on a pass another tree earned, which ci.status does not say, and is left out."""
+    actions = workspace.engine()
+    with tempfile.TemporaryDirectory(prefix="wb-check-") as scratch:
+        try:
+            config = workspace.config_at(project, commit, Path(scratch))
+        except actions.ToolError:
+            return []
+        if config is None:
+            return []
+        return [name for name, job in config.jobs.items() if actions.on_host(job) and not job.get("inputs")]
+
+
 def _env() -> dict:
     return {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 

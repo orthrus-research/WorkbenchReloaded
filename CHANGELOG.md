@@ -58,7 +58,8 @@
   once another branch there holds it. A checkout on no branch is refused, with that as the reason.
 - `wb land` says which host checks of a landing commit have no pass. A host check is never in the gate, so a
   landing does not wait for one, and a commit whose host suites were never run landed with nothing said about it.
-  The note names the checks and the command that runs them; it refuses nothing.
+  The note names the checks and the command that runs them; it refuses nothing. A host check with `inputs` is
+  not named: its pass may stand from an earlier tree.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build
