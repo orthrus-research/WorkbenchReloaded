@@ -3,6 +3,7 @@ user, and, in a throwaway container of Workbench's image with this checkout's en
 or token, cannot write Workbench's state, the tree's .git or what Gradle runs, can write its tree and home, and is
 still stopped when Workbench stops it."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -153,6 +154,15 @@ class InTheContainer(unittest.TestCase):
         for denied in ("lists_state", "lists_jobs", "lists_logs", "reads_db", "reads_job_output", "reads_install_id"):
             self.assertFalse(step[denied], f"{denied}: {context}")
         self.assertTrue(step["imports_release_tools"], context)
+        # the pin cache stays Workbench's: a step adds to its view of it, and only a file whose bytes are its name's
+        # is taken into the cache, as Workbench's own; a forged name, a link and a swapped held pin are not
+        held, fetched = (hashlib.sha256(data).hexdigest() for data in (b"held", b"fetched"))
+        self.assertFalse(step["writes_pin_cache"], context)
+        for allowed in ("reads_held_pin", "adds_pin", "adds_forged_pin", "swaps_held_pin"):
+            self.assertTrue(step[allowed], f"{allowed}: {context}")
+        self.assertEqual(report["pin_view_mode"], "0o2770", context)
+        self.assertEqual(report["pins_kept"], [fetched], context)
+        self.assertEqual(report["pins_held"], {held: ["held", 1000], fetched: ["fetched", 1000]}, context)
         # Workbench still reads the tree with git afterwards (its .git untouched), and stops a step that runs on
         self.assertIn("README.md", report["git_status_after"], context)
         self.assertLess(report["stop_seconds"], 10, context)

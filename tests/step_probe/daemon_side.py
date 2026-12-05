@@ -108,14 +108,28 @@ tools.mkdir(parents=True)
 (tools / "probe_tool.py").write_text("VALUE = 42" + chr(10))
 report["state_mode"] = oct(state.stat().st_mode & 0o777)
 
+# The pin cache is Workbench's and closed to steps: the run's steps get a view of it that they may add to
+# (ci._pin_view), and what they added is taken into the cache once its bytes are its name's (ci._keep_pins)
+import hashlib  # noqa: E402
+
+pins = Path("/tmp/probe-pins")
+pins.mkdir(mode=0o755)
+held_pin = hashlib.sha256(b"held").hexdigest()
+(pins / held_pin).write_bytes(b"held")
+pin_view = ci._pin_view(pins, home.with_name(home.name + ".pins"), user)
+report["pin_view_mode"] = oct(pin_view.stat().st_mode & 0o7777)
+
 log = Path("/tmp/probe-step.log")
 env = {"HOME": str(home), "PATH": os.environ["PATH"], "PROBE_MARKERS": os.environ["PROBE_MARKERS"],
-       "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools), "PROBE_GRADLE_HOME": str(gradle_home)}
+       "PROBE_TREE": str(tree), "PROBE_HOME": str(home), "PYTHONPATH": str(tools), "PROBE_GRADLE_HOME": str(gradle_home),
+       "PROBE_PINS": str(pins), "WB_PIN_CACHE": str(pin_view), "PROBE_PIN_HELD": held_pin}
 code = actions.run_step(["python3", "/probe/step.py"], log, tree, env, base={}, stop=threading.Event(),
                         user=engine_user)[0]
 lines = log.read_text().splitlines()
 report["step_exit"] = code
 report["step"] = json.loads(next((l for l in reversed(lines) if l.startswith("{")), "{}"))
+report["pins_kept"] = ci._keep_pins(pin_view, pins)
+report["pins_held"] = {entry.name: [entry.read_bytes().decode(), entry.stat().st_uid] for entry in sorted(pins.iterdir())}
 
 # Workbench, as its own uid, still reads git in the tree the step wrote, and the step could not change .git
 report["git_status_after"] = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True).stdout

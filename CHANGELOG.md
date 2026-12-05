@@ -39,6 +39,12 @@
   unsaved) or what keeps it. `wb work sweep --yes` finishes the finished ones as `wb work finish` would in each.
   It removes nothing without `--yes`, never deletes a remote branch, passes over the Work you stand in, fetches
   each repository once, and counts what is not a Work without touching it.
+- A check's step can keep a pin it fetched. Steps run as a user of their own, the pin cache was closed to them, and
+  `pins fetch` failed with a permission error on the first pin the cache lacked: a project built in the container
+  only where a host run had cached the file first. A run's steps now get a view of the cache, a folder of the run's
+  with a link to each cached file, where a tool adds what it fetched. At the run's end Workbench takes in each added
+  file whose bytes are its name's SHA-256 and passes over the rest (a forged name, a link, a pipe). The cache itself
+  stays Workbench's.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

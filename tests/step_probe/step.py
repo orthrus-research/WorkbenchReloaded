@@ -1,6 +1,7 @@
 """A check's step that tries what a hostile build would: find any secret or token it can read, write Workbench's state,
 the tree's .git and the private folder, and do what a build must: write its tree and its home. Prints one JSON line."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,29 @@ def reads(path: str) -> bool:
         return False
 
 
+def named(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def pins() -> dict:
+    """The pin cache as a tool that fetches a pin meets it, and as a hostile step would use it: the cache itself is
+    not the step's to write; its view of it takes a fetched pin, a name with other bytes, a link to a true file
+    and other bytes in place of a held pin."""
+    cache, view, held = os.environ["PROBE_PINS"], os.environ["WB_PIN_CACHE"], os.environ["PROBE_PIN_HELD"]
+    out = {"writes_pin_cache": tries(f"{cache}/{named(b'fetched')}", b"fetched"),
+           "reads_held_pin": reads(f"{view}/{held}") and Path(view, held).read_bytes() == b"held",
+           "adds_pin": tries(f"{view}/{named(b'fetched')}", b"fetched"),
+           "adds_forged_pin": tries(f"{view}/{named(b'forged')}", b"other bytes")}
+    Path(os.environ["PROBE_HOME"], "linked").write_bytes(b"linked")
+    try:
+        os.symlink(os.environ["PROBE_HOME"] + "/linked", f"{view}/{named(b'linked')}")
+        os.remove(f"{view}/{held}")
+        out["swaps_held_pin"] = tries(f"{view}/{held}", b"swapped")
+    except OSError:
+        out["swaps_held_pin"] = False
+    return out
+
+
 status = {line.split(":")[0]: line.split(":", 1)[1].strip() for line in Path("/proc/self/status").read_text().splitlines()}
 print(json.dumps({
     "uid": os.getuid(), "gid": os.getgid(), "groups": os.getgroups(), "cap_eff": status.get("CapEff"),
@@ -104,4 +128,5 @@ print(json.dumps({
     "lists_state": lists("/var/lib/wb"), "lists_jobs": lists("/var/lib/wb/jobs"), "lists_logs": lists("/var/lib/wb/logs"),
     "reads_db": reads("/var/lib/wb/db/wb.sqlite"), "reads_job_output": reads("/var/lib/wb/jobs/j0/out/result.txt"),
     "reads_install_id": reads("/var/lib/wb/install-id"), "imports_release_tools": imports_release_tools(),
+    **pins(),
 }))

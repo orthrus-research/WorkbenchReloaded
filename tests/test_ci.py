@@ -680,6 +680,37 @@ class EngineInProcess(unittest.TestCase):
                                       sys.executable, names)
             self.assertEqual(set(given) & set(execute.call_args.kwargs["environ"]), kept)
 
+    def test_steps_add_to_a_view_of_the_pin_cache_and_only_true_files_are_taken_into_it(self):
+        import hashlib
+        from types import SimpleNamespace
+
+        def named(data: bytes) -> str:
+            return hashlib.sha256(data).hexdigest()
+        pins, view = self.base / "pins", self.base / "view"
+        pins.mkdir()
+        (pins / named(b"held")).write_bytes(b"held")
+        (pins / "notes.txt").write_text("not a pin")
+        self.commands._pin_view(pins, view, SimpleNamespace(gid=os.getgid()))
+        self.assertEqual(view.stat().st_mode & 0o7777, 0o2770)
+        self.assertEqual(sorted(p.name for p in view.iterdir()), [named(b"held")])  # what the cache holds, by name
+        self.assertEqual((view / named(b"held")).read_bytes(), b"held")
+        # what a step leaves: a pin it fetched, a name with other bytes, a link to a true file, a pipe, a folder,
+        # and other bytes in place of a held pin's link
+        (view / named(b"fetched")).write_bytes(b"fetched")
+        (view / named(b"forged")).write_bytes(b"other bytes")
+        (self.base / "elsewhere").write_bytes(b"linked")
+        os.symlink(self.base / "elsewhere", view / named(b"linked"))
+        os.mkfifo(view / named(b"pipe"))
+        (view / named(b"folder")).mkdir()
+        (view / named(b"held")).unlink()
+        (view / named(b"held")).write_bytes(b"swapped")
+        self.assertEqual(self.commands._keep_pins(view, pins), [named(b"fetched")])
+        self.assertEqual(sorted(p.name for p in pins.iterdir()), sorted([named(b"held"), named(b"fetched"), "notes.txt"]))
+        self.assertEqual(((pins / named(b"fetched")).read_bytes(), (pins / named(b"held")).read_bytes()),
+                         (b"fetched", b"held"))
+        self.assertEqual(self.commands._keep_pins(view, pins), [])  # held already
+        self.assertEqual(self.commands._keep_pins(self.base / "no-view", pins), [])
+
     def test_cancelling_the_job_kills_the_running_step(self):
         import threading
         import time

@@ -19,11 +19,13 @@ installs a pre-push hook that asks it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -459,6 +461,70 @@ def _steps_run_folder(work: Path, steps) -> Path:
     return step_users.shared_folder(work / ".run", steps)
 
 
+PIN_NAME = re.compile(r"[0-9a-f]{64}")
+
+
+def _pin_view(pins: Path, view: Path, steps) -> Path:
+    """The pin cache as a run's steps get it where they run as a user of their own: a folder of the run's that they
+    may add to, with a link to each file the cache holds. The cache itself is Workbench's, which no step writes, so a
+    tool that fetches a pin and keeps it writes here; what it added is taken into the cache at the run's end, once
+    its bytes are its name's (_keep_pins)."""
+    from wb_core import steps as step_users
+    step_users.shared_folder(view, steps)
+    with os.scandir(pins) as held:
+        for entry in held:
+            if PIN_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                try:
+                    os.symlink(entry.path, view / entry.name)
+                except FileExistsError:
+                    pass
+    return view
+
+
+def _keep_pins(view: Path, pins: Path) -> list[str]:
+    """Takes into the pin cache what a run's steps added to their view of it: each regular file named by a SHA-256
+    that the cache lacks and whose bytes are that digest's; answers their names. A step wrote these, so nothing about
+    them is taken on trust: a link, a pipe and bytes that are not the name's are passed over, and a file is read
+    once, through the handle its kind was checked on, no further than its size then."""
+    kept = []
+    try:
+        names = sorted(name for name in os.listdir(view) if PIN_NAME.fullmatch(name))
+    except OSError:
+        return kept
+    for name in names:
+        target, part = pins / name, pins / f".{name}.{os.getpid()}.part"
+        if target.is_file():
+            continue
+        try:
+            handle = os.open(view / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            status = os.fstat(handle)
+            if not stat.S_ISREG(status.st_mode):
+                continue
+            digest, left = hashlib.sha256(), status.st_size
+            with open(part, "wb") as stream:
+                while left > 0:
+                    chunk = os.read(handle, min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    stream.write(chunk)
+                    left -= len(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if digest.hexdigest() == name:
+                os.replace(part, target)
+                kept.append(name)
+        except OSError:
+            pass
+        finally:
+            os.close(handle)
+            part.unlink(missing_ok=True)
+    return kept
+
+
 def _remove_step_tree(path: Path, user: tuple[int, int] | None):
     """Removes a folder the run's steps wrote in: what this process may remove, then, as the step user, what a step
     kept to itself (a folder of its own made 700), then the rest."""
@@ -890,8 +956,9 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
         from wb_core import steps as step_users
         trees, homes = step_users.passage(steps.area / "trees", steps), step_users.passage(steps.area / "homes", steps)
         work, home = trees / f"{project}-{ctx.job}", homes / f"{project}-{ctx.job}"
+        pin_view = homes / f"{project}-{ctx.job}.pins"
     else:
-        work, home = _folder(ctx, "workdir", _state() / "ci" / "trees") / f"{project}-{ctx.job}", None
+        work, home, pin_view = _folder(ctx, "workdir", _state() / "ci" / "trees") / f"{project}-{ctx.job}", None, None
     try:
         tree = _checkout(ctx, project, entry, commit, checkout, work)
         if steps:
@@ -922,8 +989,15 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
                                   cold)
         ctx.progress("jobs", msg=_options_text(options))
         step_env = {**prepared["env"], **({"HOME": str(home)} if home else {})}
+        pins = Path(prepared["env"]["WB_PIN_CACHE"])
+        if pin_view is not None:
+            # the cache is Workbench's: the steps, another user here, get a view of it that they may add to
+            step_env["WB_PIN_CACHE"] = str(_pin_view(pins, pin_view, steps))
         document = _engine(ctx, root, jobs_file, options, step_env, prepared["python"],
                            identity=prepared["identity"], step_user=step_user, steps_run_dir=steps_run)
+        if pin_view is not None:
+            for name in _keep_pins(pin_view, pins):
+                ctx.log.info(f"pin cache: kept {name}, which a step fetched")
         _failing_tails(ctx, (document.get("result") or {}).get("jobs") or {})
         for message in document.get("messages") or []:
             if message.get("level") == "warn":  # what the engine left out of the records, and the like
@@ -938,6 +1012,8 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
             _remove_step_tree(work, step_user)
             if home is not None:
                 _remove_step_tree(home, step_user)
+            if pin_view is not None:
+                _remove_step_tree(pin_view, step_user)
     result = document.get("result") or {}
     status = document.get("status")
     jobs_done = result.get("jobs") or {}
