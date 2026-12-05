@@ -23,6 +23,7 @@ from pathlib import Path
 from .workspace import Project, Workspace, WorkspaceError, common_dir, git
 
 SCRATCH = ("build/", ".gradle/", "out/", "__pycache__/")  # what finish may throw away with a member
+CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # how a CACHEDIR.TAG begins, by its specification
 
 
 def _say(text: str):
@@ -222,14 +223,32 @@ def adopt(workspace: Workspace, path: str) -> int:
     return 0
 
 
+def _in_a_cache(member: Path, name: str) -> bool:
+    """Whether a path is in a folder that says it is a cache: one with a CACHEDIR.TAG, as a linter, a type checker
+    and a test runner each leave in the folder they fill."""
+    folder = member / name
+    for parent in (folder, *folder.parents):
+        if parent == member or member not in parent.parents:
+            return False
+        try:
+            with open(parent / "CACHEDIR.TAG", "rb") as tag:
+                if tag.read(len(CACHE_TAG)) == CACHE_TAG:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def _unsaved(member: Path) -> list[str]:
     """Files a member holds that are not committed: changed, untracked or ignored, except build output, which may sit
-    at any depth (a subproject's build/ or .gradle/ is scratch as much as the top one)."""
+    at any depth (a subproject's build/ or .gradle/ is scratch as much as the top one), and what a tool keeps in a
+    folder it marks as its cache."""
     lines = git(member, "status", "--porcelain", "--untracked-files=all", "--ignored=matching",
                 check=False).splitlines()
     scratch = {s.strip("/") for s in SCRATCH}
     return [line for line in lines
-            if not any(part in scratch for part in line[3:].strip('"').rstrip("/").split("/"))]
+            if not any(part in scratch for part in line[3:].strip('"').rstrip("/").split("/"))
+            and not (line[:2] in ("!!", "??") and _in_a_cache(member, line[3:].strip('"').rstrip("/")))]
 
 
 def finish(workspace: Workspace, remote: bool = False) -> int:

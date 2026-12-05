@@ -13,6 +13,10 @@
   names the config folder's parent. The container always carries `WB_INSTANCE` and the label
   `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
   `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
+  cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
+  folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build
+  output is.
 - The code that only ran with Workbench itself on Windows is gone from the SDK, the core, the host runner and
   the modules: junction links for the release in service, `cmd.exe` hook commands, drive-letter project roots,
   `msvcrt` file locks, `taskkill`, `.exe`/`.bat` launcher names, the `py` launcher in `ci.matrix`, the WMI

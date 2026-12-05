@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -112,6 +113,17 @@ class Work(unittest.TestCase):
         (member / "core" / "build").mkdir(parents=True)  # a subproject's build output is scratch too
         (member / "core" / "build" / "out.bin").write_text("scratch", encoding="utf-8")
         (member / "notes.txt").write_text("unsaved", encoding="utf-8")
+        for cache, ignores_itself in ((".lint_cache", True), ("core/.test_cache", False)):  # a tool's cache is scratch
+            (member / cache / "v1").mkdir(parents=True)
+            (member / cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n",
+                                                         encoding="utf-8")
+            (member / cache / "v1" / "entry").write_text("cached", encoding="utf-8")
+            if ignores_itself:
+                (member / cache / ".gitignore").write_text("*\n", encoding="utf-8")
+        (member / "kept").mkdir()  # a folder that only looks like one is not
+        (member / "kept" / "CACHEDIR.TAG").write_text("not a cache\n", encoding="utf-8")
+        self.assertEqual(sorted(line[3:] for line in work._unsaved(member)), ["kept/CACHEDIR.TAG", "notes.txt"])
+        shutil.rmtree(member / "kept")
         code, out, _ = self.wb("finish", where=topic)
         self.assertEqual(code, 1)
         self.assertIn("kept", out)
