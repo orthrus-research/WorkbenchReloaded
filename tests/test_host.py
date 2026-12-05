@@ -92,6 +92,14 @@ class HostRunner(unittest.TestCase):
         self.assertFalse(lease.occupied(self.lock))
         self.assertIn("releasedUtc", lease.owner(self.lock))
 
+    def test_a_jdk_installed_since_the_runner_started_reaches_the_next_run(self):
+        from unittest import mock
+        self.assertNotIn("99", self.runner.jdks)
+        with mock.patch("wb_host.runner.find_jdks", return_value={"99": "/opt/jdk-99"}):  # no config file changed
+            result = self.c.submit("selftest.host-echo", {"text": "jdk"}).result(timeout=120)
+        self.assertEqual(result.outcome, "ok", result.summary)
+        self.assertEqual(self.runner.jdks.get("99"), "/opt/jdk-99")
+
     def test_waits_while_another_lane_holds_the_lease(self):
         other = lease.Lease(self.lock, {"pid": os.getpid(), "name": "someone", "lane": "quadrature"})
         job = self.c.submit("selftest.host-echo", {"text": "wait"})

@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 import wb_tools.adapter  # noqa: F401  (puts the absorbed orthrus engine on sys.path)
-from wb_core import filelock  # noqa: E402
+from wb_core import filelock, requirements  # noqa: E402
 from orthrus_tools import actions as engine
 from wb_build.files import write_atomic
 from wb_core.module import Context, EnvironmentProblem, ParamError
@@ -290,7 +290,7 @@ def _jdk_env(ctx: Context, major: str) -> dict:
             env[f"JAVA_HOME_{key}_X64"] = home
     if major:
         if major not in jdks:
-            raise EnvironmentProblem(f"JDK {major} is not available (have: {', '.join(sorted(jdks)) or 'none'})")
+            raise EnvironmentProblem(requirements.jdk_missing(major, jdks))
         env["JAVA_HOME"] = jdks[major]
         env["PATH"] = os.pathsep.join([str(Path(jdks[major]) / "bin"), os.environ.get("PATH", "")])
     return env

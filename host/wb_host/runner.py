@@ -69,7 +69,7 @@ class Runner:
         self.lane = runner.get("lane") or "workbench"
         self.token_env = [leases.TOKEN_ENV, *runner.get("token_env", [])]
         self.lane_env = [leases.LANE_ENV, *runner.get("lane_env", [])]
-        self.jdks = {**find_jdks(settings), **{str(k): str(v) for k, v in (runner.get("jdks") or {}).items()}}
+        self.jdks = self._find_jdks()
         self.java_home = str(runner.get("java_home") or "")
         from wb_core.identity import source_commit
         self.commit = source_commit(REPO_ROOT)  # the code this runner loaded at start; health reports it
@@ -175,13 +175,19 @@ class Runner:
         self.settings, self._stamp = settings, stamp
         self.lab = dict(getattr(settings, "lab", None) or {})
         runner = settings.runner
-        self.jdks = {**find_jdks(settings), **{str(k): str(v) for k, v in (runner.get("jdks") or {}).items()}}
+        self.jdks = self._find_jdks()
         self.java_home = str(runner.get("java_home") or "")
         self.log("config changed: read again ([lab], secrets, JDKs)")
         return True
 
+    def _find_jdks(self) -> dict[str, str]:
+        """The host's JDKs as its folders hold them now, then those [runner] jdks names."""
+        named = self.settings.runner.get("jdks") or {}
+        return {**find_jdks(self.settings), **{str(k): str(v) for k, v in named.items()}}
+
     def _spawn(self, run: Run, token: str | None):
         self.refresh()
+        self.jdks = self._find_jdks()  # a JDK installed since the runner started changes no config file
         work = self.lab_home / "runs" / run.id
         work.mkdir(parents=True, exist_ok=True)
         (work / "cancel").unlink(missing_ok=True)

@@ -26,6 +26,11 @@
   did not move (never what a hook said about them). The next `wb land` reported such a landing as finished when
   its push was refused again; it now says "still behind" with the push's words. A branch that already holds its
   line by another route (a pull request merged the landed commit) counts as moved, so the landing is finished.
+- A job that lacks a JDK says what brings one. "JDK 26 is not available (have: none)" named no fix, and the
+  requirement check named the image's policy even on the host. The words now fit the side that lacks it: the
+  image's `image/jdks.toml` in the container; on the host the folders its JDKs are found in and `[runner] jdks`.
+  The host runner also looks for JDKs again at each job, so one installed since it started needs no restart
+  (it read them again only when a config file changed).
 - Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
   `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
   every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own

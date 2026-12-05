@@ -36,6 +36,19 @@ def _in_container() -> bool:
     return Path("/.dockerenv").exists()
 
 
+def jdk_fix(key: str) -> str:
+    """What brings a missing JDK: the image's policy inside the container, a folder find_jdks reads on the host."""
+    if _in_container():
+        return f"add {key} to image/jdks.toml and run `python image/pins.py refresh`, then build the image again"
+    return (f"install JDK {key} where the host's are found ([core.jdks] root, ~/.jdks or {SYSTEM_JDKS}), or name its "
+            f"home under [runner] jdks ({key} = '<home>'); the host runner looks again at each job, with no restart")
+
+
+def jdk_missing(key: str, have) -> str:
+    """The words for a job that needs a JDK this side lacks: what there is, and what brings the missing one."""
+    return f"JDK {key} is not available (have: {', '.join(sorted(have)) or 'none'}): {jdk_fix(key)}"
+
+
 def find_jdks(settings: Settings) -> dict[str, str]:
     """JDKs by key: "26", "25", "8", "27-ea", plus exact folder names. Looks in [core.jdks].root, in
     ``WB_JDKS`` (a JSON object of key -> home) and, outside a container, in ``~/.jdks`` and then the
@@ -122,7 +135,7 @@ class Checker:
                 if shutil.which(n) is None]
 
     def _jdk(self, versions, module):
-        return [Reason("jdk", str(v), f"JDK {v} is not available", "add it to image/jdks.toml and run `python image/pins.py refresh`")
+        return [Reason("jdk", str(v), f"JDK {v} is not available", jdk_fix(str(v)))
                 for v in versions if str(v) not in self.jdks]
 
     def _config(self, keys, module):

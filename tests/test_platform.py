@@ -671,6 +671,13 @@ class JdkLock(unittest.TestCase):
         self.assertEqual(find(Path(tempfile.mkdtemp()))["26"], str(system / "java-26-temurin"))  # before OpenJDK's
         with mock.patch.object(requirements, "_in_container", return_value=True):
             self.assertNotIn("21", requirements.find_jdks(SimpleNamespace(core={"jdks": {"root": str(own)}})))
+            self.assertIn("image/jdks.toml", requirements.jdk_missing("25", found))  # the image's policy brings one
+        with mock.patch.object(requirements, "_in_container", return_value=False):
+            missing = requirements.jdk_missing("25", found)  # on the host: where its JDKs are found, and no restart
+        self.assertTrue(missing.startswith("JDK 25 is not available (have: "), missing)
+        for said in ("[core.jdks] root", "~/.jdks", "/usr/lib/jvm", "[runner] jdks", "no restart"):
+            self.assertIn(said, missing)
+        self.assertNotIn("image/", missing)
 
     def test_the_repositorys_lock_matches_its_policy_and_rentals_take_the_x64_build(self):
         pins = self.pins.load()

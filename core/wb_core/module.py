@@ -212,7 +212,8 @@ class Context:
     def jdk(self, version: str | int) -> Path:
         key = str(version)
         if key not in self._jdks:
-            raise EnvironmentProblem(f"JDK {key} is not available (have: {', '.join(sorted(self._jdks)) or 'none'})")
+            from .requirements import jdk_missing
+            raise EnvironmentProblem(jdk_missing(key, self._jdks))
         home = Path(self._jdks[key])
         release = home / "release"
         build = key
