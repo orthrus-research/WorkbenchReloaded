@@ -37,6 +37,10 @@
 - `wb work adopt` takes a worktree from inside it, and answers "in its Work already" for one that is. It refused
   the folder you stood in, for a platform that could not move a folder in use, and reported a worktree already in
   its Work as "exists already". A move git refuses is reported with git's own words.
+- A job's end counts only the processes that still ran. "stopped 406 process(es) the job left running" counted
+  detached processes that had ended on their own and waited to be reaped (git's background maintenance after each
+  commit leaves one), and counted a process again on each sweep until it was gone. They are now reaped without a
+  word, and each process that still ran is counted once.
 - Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
   `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
   every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own

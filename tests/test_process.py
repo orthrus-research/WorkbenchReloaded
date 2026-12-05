@@ -44,6 +44,23 @@ class Primitive(unittest.TestCase):
         self.assertIn("started", done.output)
         self.assertLess(seconds, process.PIPE_GRACE + 2, f"took {seconds:.1f} s")
 
+    def test_what_ended_on_its_own_is_reaped_and_only_what_still_ran_is_counted(self):
+        # A subreaper, as a job's worker is, in a process of its own. A launcher leaves four detached processes and
+        # exits: three end at once (git's background maintenance after a commit does) and one sleeps.
+        script = (
+            "import os, subprocess, sys, time\n"
+            f"sys.path.insert(0, {str(Path(process.__file__).resolve().parents[1])!r})\n"
+            "from wb_core import process\n"
+            "process.own_tree()\n"
+            "launch = 'import subprocess, sys; [subprocess.Popen([sys.executable, \"-c\", c]) for c in sys.argv[1:]]'\n"
+            "subprocess.run([sys.executable, '-c', launch, 'pass', 'pass', 'pass', 'import time; time.sleep(60)'])\n"
+            "time.sleep(1.5)\n"
+            "waiting = len(process._children()[1] & set(process._children()[0].get(os.getpid(), [])))\n"
+            "print(waiting, process.kill_descendants(), len(process._children()[0].get(os.getpid(), [])))\n")
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        # three had ended and waited to be reaped; one still ran and was killed; none is left either way
+        self.assertEqual(done.stdout.split(), ["3", "1", "0"], done.stderr)
+
     def test_a_silent_tool_is_stopped_at_its_deadline(self):
         started = time.monotonic()
         done = process.run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)

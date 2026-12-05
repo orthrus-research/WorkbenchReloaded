@@ -42,9 +42,10 @@ def own_tree() -> str:
     return "not a subreaper (prctl refused); detached descendants may outlive the job"
 
 
-def _children() -> dict[int, list[int]]:
-    """Parent pid -> child pids, from /proc."""
+def _children() -> tuple[dict[int, list[int]], set[int]]:
+    """Parent pid -> child pids, and the pids that have ended and wait to be reaped (zombies), from /proc."""
     tree: dict[int, list[int]] = {}
+    ended: set[int] = set()
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -54,34 +55,39 @@ def _children() -> dict[int, list[int]]:
         except OSError:
             continue
         tree.setdefault(int(fields[1]), []).append(int(entry))
-    return tree
+        if fields[0] == "Z":
+            ended.add(int(entry))
+    return tree, ended
 
 
 def kill_descendants() -> int:
-    """Kills every descendant of this process. Returns how many were killed."""
+    """Kills every descendant of this process that still runs, and reaps those that have ended: under a subreaper
+    a detached process that ended on its own (git's background maintenance after a commit) waits as a zombie
+    until then, and it was never left running. Returns how many still ran, each counted once."""
     if not os.path.isdir("/proc"):
         return 0
-    killed = 0
-    for _ in range(3):  # a process may fork while the first sweep runs
-        tree, found, frontier = _children(), [], [os.getpid()]
+    killed: set[int] = set()
+    for _ in range(40):  # a process may fork while a sweep runs, and a killed one takes a moment to end
+        (tree, ended), found, frontier = _children(), [], [os.getpid()]
         while frontier:
             frontier = [c for p in frontier for c in tree.get(p, [])]
             found.extend(frontier)
         if not found:
             break
         for pid in found:
+            if pid in ended:
+                try:
+                    os.waitpid(pid, os.WNOHANG)  # ours to reap once its own parent is gone
+                except OSError:
+                    pass
+                continue
             try:
                 os.kill(pid, signal.SIGKILL)
-                killed += 1
-            except OSError:
-                pass
-        for pid in found:
-            try:
-                os.waitpid(pid, os.WNOHANG)
+                killed.add(pid)
             except OSError:
                 pass
         time.sleep(0.05)
-    return killed
+    return len(killed)
 
 
 def start(args: list, *, cwd=None, env: dict | None = None, stdin: bool = False, owned: bool = False
