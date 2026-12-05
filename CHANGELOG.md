@@ -2,6 +2,9 @@
 
 ## 0.1.0 (unreleased)
 
+- `[modules.github] key` may start with `~`: `github.runner-key` and `github.runner` expand it to the user's home.
+  They took it as written before, and since a host job runs in a run folder of its own, the key was made inside that
+  folder and the next round found none. A key path that is still relative is refused.
 - The commit scrub lets more ordinary text through and catches more slips. Through: a built-in trailer such as
   `Created-By:` is attribution in a commit message only, not in a file (a JAR manifest); a lower-case drive letter is
   a path only before two folders, and no drive letter follows a backslash, so a time pattern in a regular expression
