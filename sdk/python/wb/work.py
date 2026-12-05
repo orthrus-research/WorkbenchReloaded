@@ -7,6 +7,8 @@
     wb work adopt <path>                    move a worktree made by hand into a Work (git worktree move)
     wb work finish                          remove the Work's members that hold nothing unsaved
     wb work finish --remote                 and delete each merged branch on its remote too
+    wb work sweep                           every Work under the work root: finished, or what keeps it
+    wb work sweep --yes                     and finish each one whose members are all merged and hold nothing unsaved
 
 A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
 line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
@@ -167,6 +169,11 @@ def start(workspace: Workspace, branch: str, names: list[str]) -> int:
     return 0
 
 
+def _members(folder: Path) -> list[Path]:
+    """A Work folder's members: its subfolders that are worktrees."""
+    return sorted(p for p in folder.iterdir() if p.is_dir() and (p / ".git").exists())
+
+
 def _work_of(workspace: Workspace) -> tuple[Path, str]:
     """The Work folder you stand in (or in a member of), and its branch."""
     here = Path.cwd().resolve()
@@ -177,7 +184,7 @@ def _work_of(workspace: Workspace) -> tuple[Path, str]:
     if not relative.parts:
         raise WorkspaceError(f"stand in a Work folder under {root}, not the root itself")
     folder = root / relative.parts[0]
-    members = [p for p in folder.iterdir() if p.is_dir() and (p / ".git").exists()]
+    members = _members(folder)
     branch = git(members[0], "rev-parse", "--abbrev-ref", "HEAD") if members else relative.parts[0]
     return folder, branch
 
@@ -251,14 +258,33 @@ def _unsaved(member: Path) -> list[str]:
             and not (line[:2] in ("!!", "??") and _in_a_cache(member, line[3:].strip('"').rstrip("/")))]
 
 
+def _holders(repo: Path, branch: str, fetched: set[Path] | None = None) -> list[str]:
+    """The remote branches, other than its own, that hold ``branch``. Judged against the remote as it is now, and
+    against every branch there: a pull request may have merged since the last fetch, and into a branch other than the
+    default (a set line). A repository in ``fetched`` was fetched already, and is not fetched again."""
+    if fetched is None or repo not in fetched:
+        git(repo, "fetch", "--quiet", "--prune", "origin", check=False)
+        if fetched is not None:
+            fetched.add(repo)
+    return [ref.strip() for ref in (git(repo, "branch", "-r", "--contains", branch, check=False) or "").splitlines()
+            if "->" not in ref and ref.strip() != f"origin/{branch}"]
+
+
 def finish(workspace: Workspace, remote: bool = False) -> int:
     folder, branch = _work_of(workspace)
     if Path.cwd().resolve() != folder.resolve() and folder.resolve() in Path.cwd().resolve().parents:
         raise WorkspaceError(f"you stand in a member, which git cannot remove while a shell uses it: "
                              f"`cd {folder}; wb work finish`")
-    members = [p for p in folder.iterdir() if p.is_dir() and (p / ".git").exists()]
+    return 1 if _finish(workspace, folder, branch, remote) else 0
+
+
+def _finish(workspace: Workspace, folder: Path, branch: str, remote: bool = False,
+            fetched: set[Path] | None = None) -> int:
+    """Removes the members of the Work in ``folder`` that hold nothing unsaved, each one's ``branch`` with it when a
+    remote branch holds it, and the folder with its last member; answers how many members it kept. ``fetched`` names
+    the repositories fetched already (see _holders)."""
     kept = 0
-    for member in members:
+    for member in _members(folder):
         project = workspace.find(member)
         unsaved = _unsaved(member)
         if unsaved:
@@ -268,18 +294,17 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
             continue
         repo = project.repo if project else member
         base = default = _default_branch(project) if project else "main"
-        # Judged against the remote as it is now, and against every branch there: a pull request may have merged
-        # since the last fetch, and into a branch other than the default (a set line).
-        git(repo, "fetch", "--quiet", "--prune", "origin", check=False)
-        holders = [ref.strip() for ref in (git(repo, "branch", "-r", "--contains", branch, check=False) or "").splitlines()
-                   if "->" not in ref and ref.strip() != f"origin/{branch}"]
+        holders = _holders(repo, branch, fetched)
         merged = bool(holders)
         if merged:
             base = (f"origin/{base}" if f"origin/{base}" in holders else holders[0]).split("/", 1)[1]
         git(repo, "worktree", "remove", "--force", str(member))  # only scratch is left: checked just above
         _say(f"{member.name}: removed {member}")
         if merged:
-            git(repo, "branch", "-q", "-d", branch, check=False)
+            # Forced: a remote branch holds it, which git branch -d does not ask (it asks the checkout's own branch,
+            # and that one may be behind its remote).
+            deleted = subprocess.run(["git", "branch", "-q", "-D", branch], cwd=repo, capture_output=True, text=True)
+            here = git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
             # Name the remote's copy only when this clone knows there is one (it was pushed or fetched).
             pushed = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False)
             there = ""
@@ -289,7 +314,12 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
             elif pushed:
                 there = f"; on the remote: wb work finish --remote does it next time, or now: " \
                         f"git -C {repo} push origin --delete {branch}"
-            _say(f"{member.name}: branch {branch} is in origin/{base}, so it was deleted here{there}")
+            if here:
+                there = "; it was deleted on the remote" if there.startswith(" and") else there
+                _say(f"{member.name}: branch {branch} is in origin/{base}, but it was kept here: "
+                     f"{(deleted.stderr or deleted.stdout).strip()[-300:]}{there}")
+            else:
+                _say(f"{member.name}: branch {branch} is in origin/{base}, so it was deleted here{there}")
         else:
             _say(f"{member.name}: branch {branch} has commits origin/{base} lacks, so it was kept")
     if not kept and not [p for p in folder.iterdir() if p.name != ".set"]:
@@ -299,7 +329,71 @@ def finish(workspace: Workspace, remote: bool = False) -> int:
             _say(f"removed {folder}")
         except OSError:
             _say(f"{folder} is empty; remove it once no shell stands in it")
-    return 1 if kept else 0
+    return kept
+
+
+def _keeps(workspace: Workspace, members: list[Path], branch: str, fetched: set[Path]) -> list[str]:
+    """What keeps a Work from being finished, member by member and by finish's own rules: nothing when every member
+    is a registered project's worktree on ``branch`` that holds nothing unsaved, and a remote branch holds it."""
+    keeps = []
+    for member in members:
+        project = workspace.find(member)
+        if project is None or (member / ".git").is_dir():
+            keeps.append(f"{member.name} is not a registered project's worktree")
+            continue
+        unsaved = _unsaved(member)
+        on = git(member, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+        if unsaved:
+            keeps.append(f"{member.name} holds {len(unsaved)} unsaved file(s), for example {unsaved[0][3:]}")
+        elif on == "HEAD":
+            keeps.append(f"{member.name} is on no branch")
+        elif on != branch:
+            keeps.append(f"{member.name} is on {on}, another branch than the Work's")
+        elif not _holders(project.repo, branch, fetched):
+            keeps.append(f"{member.name}'s branch {branch} has commits no remote branch holds")
+    return keeps
+
+
+def sweep(workspace: Workspace, yes: bool = False) -> int:
+    """Every Work under the work root, one line each: finished (every member is merged and holds nothing unsaved), or
+    what keeps it. Nothing is removed unless ``yes``, which finishes the finished ones as ``wb work finish`` would,
+    without touching a remote's branches and passing over the Work you stand in. Each repository is fetched once, and
+    what is not a Work is only counted."""
+    root, here = work_root(workspace).resolve(), Path.cwd().resolve()
+    fetched: set[Path] = set()
+    works = finished = removed = others = failed = 0
+    for folder in sorted(root.iterdir()) if root.is_dir() else []:
+        members = _members(folder) if folder.is_dir() and not folder.is_symlink() else []
+        if not members:
+            others += 1
+            continue
+        works += 1
+        if yes and (here == folder or folder in here.parents):
+            _say(f"{folder.name}: skipped, you stand in it")
+            continue
+        try:
+            branch = git(members[0], "rev-parse", "--abbrev-ref", "HEAD")
+            keeps = _keeps(workspace, members, branch, fetched)
+            if keeps:
+                _say(f"{folder.name}: kept: {'; '.join(keeps)}")
+                continue
+            finished += 1
+            _say(f"{folder.name}: finished: every member is merged and holds nothing unsaved")
+            if yes:
+                if _finish(workspace, folder, branch, fetched=fetched):
+                    failed += 1
+                else:
+                    removed += 1
+        except WorkspaceError as error:
+            failed += 1
+            _say(f"{folder.name}: kept: {error}")
+    if others:
+        _say(f"{others} other {'entry' if others == 1 else 'entries'} under {root}: not a Work, left as found")
+    if yes:
+        _say(f"removed {removed} of {works} Work(s)")
+    else:
+        _say(f"{finished} of {works} Work(s) finished" + (": wb work sweep --yes removes those" if finished else ""))
+    return 1 if failed else 0
 
 
 def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[str]) -> str:
@@ -333,13 +427,15 @@ def main(args) -> int:
             return adopt(workspace, args.names[0]) if args.names else _usage("wb work adopt <path>")
         if args.action == "finish":
             return finish(workspace, remote=bool(getattr(args, "remote", False)))
+        if args.action == "sweep":
+            return sweep(workspace, yes=bool(getattr(args, "yes", False)))
         if args.action == "sync":
             from . import setwork
             return setwork.sync(workspace, Path.cwd())
     except WorkspaceError as error:
         print(f"wb: {error}", file=sys.stderr)
         return 2
-    return _usage("wb work [start|add|adopt|finish|sync]")
+    return _usage("wb work [start|add|adopt|finish|sweep|sync]")
 
 
 def _usage(text: str) -> int:

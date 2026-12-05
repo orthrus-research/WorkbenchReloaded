@@ -1,5 +1,6 @@
 """wb work: a Work's members are cut from the remote's default branch, a name in use is refused with the fix, a
-worktree made by hand is adopted, and finish removes only members that hold nothing unsaved."""
+worktree made by hand is adopted, finish removes only members that hold nothing unsaved, and sweep finishes every
+Work whose members are all merged and hold nothing unsaved."""
 
 import argparse
 import contextlib
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402,F401
@@ -54,11 +56,12 @@ class Work(unittest.TestCase):
         subprocess.run(["git", "worktree", "prune"], cwd=self.repo, capture_output=True)
         self.folder.cleanup()
 
-    def wb(self, action, *names, everything=False, where=None, remote=False):
+    def wb(self, action, *names, everything=False, where=None, remote=False, yes=False):
         os.chdir(where or self.root)
         out, err = io.StringIO(), io.StringIO()
         with mock_workspace(self.values, self.root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = work.main(argparse.Namespace(action=action, names=list(names), all=everything, remote=remote))
+            code = work.main(argparse.Namespace(action=action, names=list(names), all=everything, remote=remote,
+                                                yes=yes))
         return code, out.getvalue(), err.getvalue()
 
     def test_start_cuts_members_from_the_remote_and_refuses_a_name_in_use(self):
@@ -185,6 +188,36 @@ class Work(unittest.TestCase):
                 self.assertIn("wb work finish --remote", out + err)  # said, and left where it is
                 self.assertEqual(there, f"refs/heads/{branch}")
 
+    def test_finish_deletes_a_merged_branch_though_the_local_default_branch_is_behind(self):
+        self.wb("start", "fix/behind", "demo")
+        topic = self.root / "work" / "fix-behind"
+        member = topic / "demo"
+        (member / "a.txt").write_text("merged", encoding="utf-8")
+        git(member, "commit", "-q", "-am", "merged")
+        git(member, "push", "-q", "origin", "fix/behind:main")  # merged on the remote; the checkout's main stays behind
+        self.assertNotEqual(git(self.repo, "rev-parse", "main"), git(member, "rev-parse", "HEAD"))
+        code, out, err = self.wb("finish", where=topic)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("is in origin/main, so it was deleted here", out)
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/fix/behind"), "")
+
+    def test_finish_says_so_when_git_keeps_the_merged_branch(self):
+        self.wb("start", "fix/held", "demo")
+        topic = self.root / "work" / "fix-held"
+        other = self.root / "elsewhere"
+        git(self.repo, "worktree", "add", "-q", "--force", str(other), "fix/held")  # checked out in a second worktree
+        git(other, "push", "-q", "origin", "fix/held")
+        code, out, err = self.wb("finish", where=topic, remote=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("deleted here", out)
+        self.assertIn("is in origin/main, but it was kept here: ", out)
+        self.assertIn(str(other), out)  # git's own words name what uses it
+        self.assertTrue(out.strip().splitlines()[-2].endswith("; it was deleted on the remote"), out)
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/heads/fix/held"),
+                         "refs/heads/fix/held")
+        self.assertEqual(git(self.root / "remote.git", "for-each-ref", "--format=%(refname)", "refs/heads/fix/held"),
+                         "")
+
     def test_finish_keeps_a_remote_branch_that_holds_more_than_was_merged(self):
         remote, seed = self.root / "remote.git", self.root / "seed"
         self.wb("start", "fix/more", "demo")
@@ -210,6 +243,78 @@ class Work(unittest.TestCase):
         said = work._delete_there(self.repo, "main", ahead, "origin/main", {"main", ""})
         self.assertIn("the remote keeps main", said)
         self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/main"), "refs/heads/main")
+
+    def sweep(self, **options):
+        """A sweep's exit code and lines, and the folders its git fetched in."""
+        fetched, real = [], work.git
+
+        def counted(cwd, *args, **kwargs):
+            if args[:1] == ("fetch",):
+                fetched.append(cwd)
+            return real(cwd, *args, **kwargs)
+        with mock.patch.object(work, "git", counted):
+            code, out, err = self.wb("sweep", **options)
+        return code, (out + err).splitlines(), fetched
+
+    def test_sweep_lists_every_work_and_removes_only_the_finished_ones_when_asked(self):
+        works = self.root / "work"
+        merged, unsaved, unmerged = (works / name / "demo" for name in ("fix-merged", "fix-unsaved", "fix-unmerged"))
+        for branch in ("fix/merged", "fix/unsaved", "fix/unmerged"):
+            self.wb("start", branch, "demo")
+        for member in (merged, unmerged):
+            (member / "a.txt").write_text(member.parent.name, encoding="utf-8")
+            git(member, "commit", "-q", "-am", member.parent.name)
+        git(merged, "push", "-q", "origin", "fix/merged:main")  # merged on the remote; the checkout's main is behind
+        (unsaved / "notes.txt").write_text("unsaved", encoding="utf-8")
+        (works / "stray.txt").write_text("not a Work", encoding="utf-8")
+        (works / "empty").mkdir()
+
+        def branches():
+            return git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/fix").split()
+        code, said, fetched = self.sweep(where=merged)  # listed from inside a Work too
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said, [
+            "fix-merged: finished: every member is merged and holds nothing unsaved",
+            "fix-unmerged: kept: demo's branch fix/unmerged has commits no remote branch holds",
+            "fix-unsaved: kept: demo holds 1 unsaved file(s), for example notes.txt",
+            f"2 other entries under {works}: not a Work, left as found",
+            "1 of 3 Work(s) finished: wb work sweep --yes removes those"])
+        self.assertEqual(fetched, [self.repo])  # one fetch for the three Works of one repository
+        self.assertTrue(merged.is_dir() and unsaved.is_dir() and unmerged.is_dir())
+        self.assertEqual(branches(), ["fix/merged", "fix/unmerged", "fix/unsaved"])
+        code, said, _ = self.sweep(yes=True, where=merged)  # never the Work the shell stands in
+        self.assertEqual(code, 0, said)
+        self.assertEqual((said[0], said[-1]), ("fix-merged: skipped, you stand in it", "removed 0 of 3 Work(s)"))
+        self.assertTrue(merged.is_dir())
+        code, said, fetched = self.sweep(yes=True)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said[-1], "removed 1 of 3 Work(s)")
+        self.assertIn("demo: branch fix/merged is in origin/main, so it was deleted here", said)
+        self.assertEqual(fetched, [self.repo])
+        self.assertFalse(merged.parent.exists())
+        self.assertTrue(unsaved.is_dir() and unmerged.is_dir())
+        self.assertEqual(branches(), ["fix/unmerged", "fix/unsaved"])
+        self.assertEqual((works / "stray.txt").read_text(encoding="utf-8"), "not a Work")
+        self.assertTrue((works / "empty").is_dir())
+        self.assertEqual(git(self.root / "remote.git", "for-each-ref", "--format=%(refname)", "refs/heads"),
+                         "refs/heads/main")  # and nothing was deleted on the remote
+
+    def test_sweep_keeps_what_finish_could_not_judge(self):
+        works = self.root / "work"
+        for branch in ("fix/moved", "fix/loose", "fix/other"):
+            self.wb("start", branch, "demo")
+        git(works / "fix-moved" / "demo", "checkout", "-q", "--detach")
+        git(self.root, "clone", "-q", str(self.root / "remote.git"), str(works / "fix-loose" / "other"))
+        git(self.repo, "worktree", "add", "-q", "-b", "fix/else", str(works / "fix-other" / "zeta"), "origin/main")
+        code, said, _ = self.sweep(yes=True)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said, [
+            "fix-loose: kept: other is not a registered project's worktree",
+            "fix-moved: kept: demo is on no branch",
+            "fix-other: kept: zeta is on fix/else, another branch than the Work's",
+            "removed 0 of 3 Work(s)"])
+        for kept in ("fix-moved/demo", "fix-loose/demo", "fix-loose/other", "fix-other/demo", "fix-other/zeta"):
+            self.assertTrue((works / kept).is_dir(), kept)
 
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"

@@ -32,6 +32,13 @@
 - Stopping a profile sampler ends what its tool started. The tool runs in a session of its own and a stop signals
   the whole group, so a wrapper script on `PATH` no longer leaves the real tool running: only the one process was
   ended.
+- `wb work finish` says a branch was deleted here only when it was. Once a remote branch holds a member's branch
+  it is deleted outright: `git branch -d` asked the main checkout's own branch, refused whenever that was behind
+  its remote, and `finish` still said "deleted here". A branch that stays is reported as kept, in git's words.
+- `wb work sweep` lists every Work under the work root, one line each: finished (every member merged, nothing
+  unsaved) or what keeps it. `wb work sweep --yes` finishes the finished ones as `wb work finish` would in each.
+  It removes nothing without `--yes`, never deletes a remote branch, passes over the Work you stand in, fetches
+  each repository once, and counts what is not a Work without touching it.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

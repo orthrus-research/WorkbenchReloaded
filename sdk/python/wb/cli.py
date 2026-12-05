@@ -694,12 +694,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now", action="store_true", help="cancel what still runs after the wait, listing it first")
     p.add_argument("--override", metavar="REASON", help="skip the gate (the container pass and the host suite); "
                                                          "the reason is recorded in RELEASE.json")
-    p = add("work", cmd_work, "worktrees with a lifecycle: the view, start, add, adopt, sync, finish")
-    p.add_argument("action", nargs="?", choices=["view", "start", "add", "adopt", "finish", "sync"])
+    p = add("work", cmd_work, "worktrees with a lifecycle: the view, start, add, adopt, sync, finish, sweep")
+    p.add_argument("action", nargs="?", choices=["view", "start", "add", "adopt", "finish", "sweep", "sync"])
     p.add_argument("names", nargs="*")
     p.add_argument("--all", action="store_true", help="every registered project's worktrees")
     p.add_argument("--remote", action="store_true",
                    help="finish: also delete each merged branch on its remote")
+    p.add_argument("--yes", action="store_true",
+                   help="sweep: finish every Work whose members are all merged and hold nothing unsaved (without it, "
+                        "sweep only lists them)")
     p = add("land", cmd_land, "move projects' lines in the Set: the only route to a set-named branch")
     p.add_argument("targets", nargs="*", metavar="PROJECT=REF", help="default: HEAD of the worktree you stand in")
     p.add_argument("--add", action="append", metavar="PROJECT=URL", help="a project's first line, with its public url")

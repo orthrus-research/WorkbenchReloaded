@@ -34,6 +34,7 @@ still builds what it built before.
 | `["work", "add", "<project>"]` | another member in the Work of `cwd` |
 | `["work", "adopt", "<path>"]` | moves a worktree made by hand into a Work |
 | `["work", "finish"]` | removes the Work's members that hold nothing unsaved; `"--remote"` also deletes each merged branch on its remote, which is the person's to ask for |
+| `["work", "sweep"]` | lists every Work under the work root as finished (every member merged, nothing unsaved) or with what keeps it, and removes nothing; `"--yes"` finishes the finished ones, which is the person's to ask for |
 
 Branches are `<type>/<topic>`: `feat/...`, `fix/...`, `docs/...`. Members of one Work stand in for their set
 lines in every verb, so a change across two projects is checked together before either lands. Make worktrees
