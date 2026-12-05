@@ -2,6 +2,9 @@
 
 ## 0.1.0 (unreleased)
 
+- `[modules.github] key` may start with `~`: `github.runner-key` and `github.runner` expand it to the user's home.
+  They took it as written before, and since a host job runs in a run folder of its own, the key was made inside that
+  folder and the next round found none. A key path that is still relative is refused.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project

@@ -199,6 +199,23 @@ class Keys(unittest.TestCase):
         self.assertIn("BEGIN PUBLIC KEY", made["public_key"])
         self.assertTrue(verifies(key, b"m", app.sign(key, b"m")))
 
+    def test_a_key_from_the_home_folder_is_made_there_and_read_from_there(self):
+        ctx = Ctx()
+        ctx.config = {"key": "~/private/runner.pem"}
+        with mock.patch.dict("os.environ", {"HOME": str(self.folder), "USERPROFILE": str(self.folder)}), \
+                mock.patch.object(runner, "mounted_folders", return_value=[self.folder / "projects"]):
+            made = commands.runner_key(ctx, bits=2048)
+            self.assertEqual(commands._key_path(ctx), self.folder / "private" / "runner.pem")
+        self.assertEqual(Path(made["key"]), self.folder / "private" / "runner.pem")
+        self.assertTrue((self.folder / "private" / "runner.pem").is_file())
+
+    def test_a_relative_key_path_is_refused(self):
+        ctx = Ctx()
+        ctx.config = {"key": "private/runner.pem"}
+        with mock.patch.object(runner, "mounted_folders", return_value=[self.folder / "projects"]):
+            with self.assertRaises(EnvironmentProblem):
+                commands.runner_key(ctx, bits=2048)
+
     @unittest.skipIf(OPENSSL is None, "OpenSSL is not on PATH")
     def test_openssl_reads_both_halves_and_verifies_a_signature_with_the_public_one(self):
         key = app.generate_key(2048)

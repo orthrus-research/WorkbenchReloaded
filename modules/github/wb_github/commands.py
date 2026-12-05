@@ -57,7 +57,11 @@ def _key_path(ctx: Context) -> Path:
     if not configured:
         raise EnvironmentProblem("[modules.github] key names no file; set it to where github.runner-key keeps this "
                                  "machine's key, outside every folder the container mounts")
-    path = Path(configured)
+    # A host job runs in a run folder of its own, so a path that is not absolute after ~ would land in that folder.
+    path = Path(os.path.expanduser(configured))
+    if not path.is_absolute():
+        raise EnvironmentProblem(f"[modules.github] key is {configured}, which is not absolute; give the whole path, "
+                                 "or one from ~")
     why = runner.key_outside_mounts(path, runner.mounted_folders())
     if why:
         raise EnvironmentProblem(why + "; keep the key elsewhere (under your user profile on a drive no root names)")
