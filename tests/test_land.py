@@ -889,9 +889,10 @@ class Reach(unittest.TestCase):
         self.assertEqual(self.set_json()["projects"]["app"]["artifacts"]["mod"]["mod_id"], "app")
         self.assertTrue(any("warning:" in s and "lib:mod@both declares no mod id" in s for s in self.said), self.said)
         said = len(self.said)  # a landing that moves neither the launch's project nor its member is not told again
-        beside = self.lander().land({}, doctor_exempt={"app:tools/recorded.txt": "it records a commit on purpose"},
-                                    dry=True)
-        self.assertEqual(beside["state"], "dry", self.said)
+        # It moves no project, and the Set is not a project here: it commits as the Set's home is configured.
+        beside = self.lander().land({}, doctor_exempt={"app:tools/recorded.txt": "it records a commit on purpose"})
+        self.assertEqual(beside["state"], "landed", self.said)
+        self.assertIn("doctor exempt app:tools/recorded.txt", git(self.home, "log", "-1", "--format=%s", "main"))
         self.assertFalse([s for s in self.said[said:] if "warning:" in s], self.said[said:])
         logged = [str(line) for line in self.c.logs(job=self.c.jobs(command="ci.land", limit=1)[0]["job"], limit=200)]
         self.assertTrue(any("lib:mod@both declares no mod id" in text for text in logged), logged)  # the log has it

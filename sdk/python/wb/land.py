@@ -420,7 +420,11 @@ class Lander:
             self._abandon(record, "the push of " + ", ".join(sorted(refused)) + " would be refused")
             raise WorkspaceError("the push of a set-named branch would be refused, so nothing was landed (the Set "
                                  "and every branch are as they were): " + "; ".join(refused.values()))
-        new = self._commit(record)
+        try:
+            new = self._commit(record)
+        except (WorkspaceError, subprocess.CalledProcessError) as error:
+            self._abandon(record, "the Set commit could not be made")  # else set.land holds its lock to the deadline
+            raise WorkspaceError(f"the Set commit could not be made, so nothing was landed: {error}") from None
         if self._remote():
             pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{new}:refs/heads/main"], cwd=self.home,
                                     capture_output=True, text=True)
@@ -510,7 +514,8 @@ class Lander:
                      or record.get("doctor") else []))
         if not names:
             raise WorkspaceError("a landing that names no project or hold has no identity to commit with")
-        first = self._repo(names[0])
+        # The Set need not be a project here: a landing of values alone then commits as the Set's home is configured.
+        first = self.home if names[0] == SET and SET not in self.workspace.projects() else self._repo(names[0])
         identity = {}
         for key, variable in (("user.name", "NAME"), ("user.email", "EMAIL")):
             value = git(first, "config", key, check=False)
