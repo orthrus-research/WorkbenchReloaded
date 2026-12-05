@@ -53,11 +53,11 @@ class Work(unittest.TestCase):
         subprocess.run(["git", "worktree", "prune"], cwd=self.repo, capture_output=True)
         self.folder.cleanup()
 
-    def wb(self, action, *names, everything=False, where=None):
+    def wb(self, action, *names, everything=False, where=None, remote=False):
         os.chdir(where or self.root)
         out, err = io.StringIO(), io.StringIO()
         with mock_workspace(self.values, self.root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = work.main(argparse.Namespace(action=action, names=list(names), all=everything))
+            code = work.main(argparse.Namespace(action=action, names=list(names), all=everything, remote=remote))
         return code, out.getvalue(), err.getvalue()
 
     def test_start_cuts_members_from_the_remote_and_refuses_a_name_in_use(self):
@@ -152,6 +152,26 @@ class Work(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("so it was kept", out)
         self.assertTrue(git(self.repo, "rev-parse", "--verify", "fix/three"))
+
+    def test_finish_deletes_a_merged_branch_on_the_remote_only_when_asked(self):
+        remote = self.root / "remote.git"
+        for branch, asked in (("fix/told", False), ("fix/done", True)):
+            self.wb("start", branch, "demo")
+            topic = self.root / "work" / branch.replace("/", "-")
+            member = topic / "demo"
+            (member / "a.txt").write_text(branch, encoding="utf-8")
+            git(member, "commit", "-q", "-am", branch)
+            git(member, "push", "-q", "origin", branch)
+            git(member, "push", "-q", "origin", f"{branch}:main")  # merged on the remote
+            code, out, err = self.wb("finish", where=topic, remote=asked)
+            self.assertEqual(code, 0, out + err)
+            there = git(remote, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}")
+            if asked:
+                self.assertIn("deleted here and on the remote", out + err)
+                self.assertEqual(there, "")
+            else:
+                self.assertIn("wb work finish --remote", out + err)  # said, and left where it is
+                self.assertEqual(there, f"refs/heads/{branch}")
 
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"

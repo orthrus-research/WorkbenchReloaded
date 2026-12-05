@@ -696,6 +696,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", nargs="?", choices=["view", "start", "add", "adopt", "finish", "sync"])
     p.add_argument("names", nargs="*")
     p.add_argument("--all", action="store_true", help="every registered project's worktrees")
+    p.add_argument("--remote", action="store_true",
+                   help="finish: also delete each merged branch on its remote")
     p = add("land", cmd_land, "move projects' lines in the Set: the only route to a set-named branch")
     p.add_argument("targets", nargs="*", metavar="PROJECT=REF", help="default: HEAD of the worktree you stand in")
     p.add_argument("--add", action="append", metavar="PROJECT=URL", help="a project's first line, with its public url")

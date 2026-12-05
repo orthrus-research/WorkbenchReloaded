@@ -6,6 +6,7 @@
     wb work add <project>                   another member in the Work you stand in
     wb work adopt <path>                    move a worktree made by hand into a Work (git worktree move)
     wb work finish                          remove the Work's members that hold nothing unsaved
+    wb work finish --remote                 and delete each merged branch on its remote too
 
 A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
 line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
@@ -233,7 +234,7 @@ def _unsaved(member: Path) -> list[str]:
             if not any(part in scratch for part in line[3:].strip('"').rstrip("/").split("/"))]
 
 
-def finish(workspace: Workspace) -> int:
+def finish(workspace: Workspace, remote: bool = False) -> int:
     folder, branch = _work_of(workspace)
     if Path.cwd().resolve() != folder.resolve() and folder.resolve() in Path.cwd().resolve().parents:
         raise WorkspaceError(f"you stand in a member, which git cannot remove while a shell uses it: "
@@ -264,8 +265,16 @@ def finish(workspace: Workspace) -> int:
             git(repo, "branch", "-q", "-d", branch, check=False)
             # Name the remote's copy only when this clone knows there is one (it was pushed or fetched).
             pushed = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False)
-            _say(f"{member.name}: branch {branch} is in origin/{base}, so it was deleted here"
-                 + (f"; on the remote: git -C {repo} push origin --delete {branch}" if pushed else ""))
+            there = ""
+            if pushed and remote:
+                gone = subprocess.run(["git", "push", "--quiet", "origin", "--delete", branch], cwd=repo,
+                                      capture_output=True, text=True)
+                there = " and on the remote" if gone.returncode == 0 else \
+                    f"; the remote kept it: {(gone.stderr or gone.stdout).strip()[-300:]}"
+            elif pushed:
+                there = f"; on the remote: wb work finish --remote does it next time, or now: " \
+                        f"git -C {repo} push origin --delete {branch}"
+            _say(f"{member.name}: branch {branch} is in origin/{base}, so it was deleted here{there}")
         else:
             _say(f"{member.name}: branch {branch} has commits origin/{base} lacks, so it was kept")
     if not kept and not [p for p in folder.iterdir() if p.name != ".set"]:
@@ -292,7 +301,7 @@ def main(args) -> int:
         if args.action == "adopt":
             return adopt(workspace, args.names[0]) if args.names else _usage("wb work adopt <path>")
         if args.action == "finish":
-            return finish(workspace)
+            return finish(workspace, remote=bool(getattr(args, "remote", False)))
         if args.action == "sync":
             from . import setwork
             return setwork.sync(workspace, Path.cwd())

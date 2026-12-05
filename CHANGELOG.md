@@ -17,6 +17,8 @@
   push the hook would refuse, but only after the checks, and a dry landing never reached it, so `wb land --dry`
   could pass a landing whose push was sure to be refused. Where pushes are scrubbed (the hook `wb setup` writes),
   the same commits are now scrubbed at the start, and a finding ends the landing, dry or not, with nothing checked.
+- `wb work finish --remote` also deletes each merged branch on its remote. `wb work finish` printed a git
+  command for every such branch and left them to be removed by hand.
 - A landing rehearses each branch push before the Set moves. The publish pushed each commit to a landing ref
   first, which a pre-push hook reads as the commits no remote branch holds yet; the push of the set-named branch
   itself adds every commit that branch lacks, which may be more (a commit that reached the remote on a work branch
