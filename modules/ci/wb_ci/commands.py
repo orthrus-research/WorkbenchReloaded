@@ -41,9 +41,7 @@ GIT_SAFE = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_
 # (WB_TOKEN, WB_URL, WB_CONFIG, ...), so a project's build cannot act as the job that runs it. The rest of a step's
 # environment is what ci.run gives it: the JDKs, the Gradle home, the pin cache, the project's own env.
 STEP_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "HOSTNAME",
-            "TMPDIR", "TEMP", "TMP", "PYTHONDONTWRITEBYTECODE",
-            "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-            "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+            "TMPDIR", "PYTHONDONTWRITEBYTECODE")
 PROJECT_KEYS = {"repo", "config", "jdk", "env", "python", "workflow", "gate",  # gate = false: pushes are only scrubbed
                 "sandbox_hosts"}  # more hosts its sandboxed runs may reach (ci.sandbox-run)
 REPOSITORY_SCRIPT = "workbench-repository.gradle"  # in the Gradle home's init.d: toolchain's rescue repository

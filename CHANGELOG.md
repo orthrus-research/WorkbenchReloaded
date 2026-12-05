@@ -25,6 +25,10 @@
   before anything is built or the GPU is taken. It was a Windows desktop object, refused everywhere else.
 - `wb check` advises a command this machine can run for a project whose setup is a PowerShell script:
   `pwsh ./<name> setup`. It advised `.\<name> setup`, a Windows prompt's form.
+- A step's environment no longer starts from Windows variable names. `TEMP`, `TMP`, `SYSTEMROOT`, `USERPROFILE`,
+  `APPDATA` and the like (fifteen names for every step, fourteen more for a host check's) passed through whenever
+  the worker had them set; a step now starts from the names a Linux process reads, and `TMPDIR` stays. A recorded
+  pass changes only for a project that names one of them in `identity_env` or an input pattern.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

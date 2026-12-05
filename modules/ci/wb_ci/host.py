@@ -29,11 +29,9 @@ from wb_core.module import Context, EnvironmentProblem, ParamError
 from . import commands as ci
 
 # What a host check's steps get of this worker's environment beyond a container step's: what a native window and
-# driver need (a display on Linux, the session and processor on Windows).
+# driver need (the display and the session's bus).
 HOST_ENV = ci.STEP_ENV + ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_SESSION_TYPE",
-                          "DBUS_SESSION_BUS_ADDRESS", "OS", "SESSIONNAME", "USERNAME", "USERDOMAIN", "HOMEDRIVE",
-                          "HOMEPATH", "PUBLIC", "ALLUSERSPROFILE", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
-                          "PROGRAMW6432", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION")
+                          "DBUS_SESSION_BUS_ADDRESS")
 TOKEN_ENV, LANE_ENV, LEASE_ENV, COORDINATION_ENV = "WB_TURN_TOKEN", "WB_TURN_LANE", "WB_LEASE_FILE", "WB_COORDINATION_DIR"
 
 

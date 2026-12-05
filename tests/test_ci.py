@@ -667,6 +667,19 @@ class EngineInProcess(unittest.TestCase):
         self.assertIn("[] given", log)  # no WB_ variable reached the step: neither the token nor the identities
         self.assertIn(str(Path(sys.executable)), log)
 
+    def test_a_step_starts_from_the_names_a_linux_process_reads(self):
+        from unittest import mock
+        from wb_ci import host
+        ctx = self.context()
+        given = {"TMPDIR": "scratch", "DISPLAY": ":1", "TEMP": "t", "USERPROFILE": "u", "SYSTEMROOT": "s",
+                 "USERNAME": "n"}
+        for names, kept in ((self.commands.STEP_ENV, {"TMPDIR"}), (host.HOST_ENV, {"TMPDIR", "DISPLAY"})):
+            with mock.patch.dict(os.environ, given), \
+                    mock.patch.object(self.commands.engine, "execute", return_value={}) as execute:
+                self.commands._engine(ctx, self.root, self.root / "actions.toml", {"targets": []}, {},
+                                      sys.executable, names)
+            self.assertEqual(set(given) & set(execute.call_args.kwargs["environ"]), kept)
+
     def test_cancelling_the_job_kills_the_running_step(self):
         import threading
         import time
