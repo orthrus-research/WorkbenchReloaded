@@ -76,6 +76,22 @@ class Params(unittest.TestCase):
         self.assertEqual(alike(2, "2026-01-02 03:57"), "  [2 alike, since 2026-01-02 03:57Z]")
         self.assertEqual(alike(1, "2026-01-02 03:56"), "")
 
+    def test_a_job_row_says_when_it_was_submitted_and_how_long_it_ran(self):
+        import datetime
+        from wb.client import timed
+        at = datetime.datetime(2026, 1, 2, 3, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+        def job(state, **timings):
+            return {"state": state, "timings": {name: f"2026-01-02T{value}Z" for name, value in timings.items()}}
+        settled = job("settled", submitted="02:58:20.000", started="02:58:21.000", settled="02:58:21.250")
+        self.assertEqual(timed(settled, at), ("1m", "0.2s"))
+        self.assertEqual(timed(job("settled", submitted="02:00:00", started="02:00:00", settled="02:04:01"), at),
+                         ("1h", "4m01s"))
+        self.assertEqual(timed(job("running", submitted="00:00:00", started="01:58:00"), at), ("3h", "1h02m"))
+        self.assertEqual(timed(job("queued", submitted="02:59:48.000"), at), ("12s", ""))  # it has not started
+        self.assertEqual(timed({"state": "settled", "timings": {"submitted": "long ago"}}, at), ("", ""))
+        self.assertEqual(timed({"state": "settled"}, at), ("", ""))
+
 
 class Verbs(unittest.TestCase):
     @classmethod
@@ -116,6 +132,8 @@ class Verbs(unittest.TestCase):
         code, out, _ = self.wb("jobs", "--json", "--limit", "3")
         self.assertEqual(code, 0)
         self.assertTrue(isinstance(json.loads(out), list))
+        code, out, _ = self.wb("jobs", "--limit", "1", "--command", "selftest.echo")  # a row: when, and how long
+        self.assertRegex(out, r"^j_\S+ +\d+[smhd] ago +[\d.hms]+  settled +ok +selftest\.echo")
         code, out, _ = self.wb("logs", "--json", "-n", "5")
         self.assertEqual(code, 0)
         self.assertTrue(isinstance(json.loads(out), list))

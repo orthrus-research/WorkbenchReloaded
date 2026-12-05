@@ -70,6 +70,40 @@ def folded(listed: list) -> list[tuple[dict, int, str]]:
             for newest, count, oldest, _ in rows]
 
 
+def _span(seconds: float) -> str:
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    minutes, rest = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m{rest:02d}s"
+    return f"{minutes // 60}h{minutes % 60:02d}m"
+
+
+def timed(envelope: dict, now: float | None = None) -> tuple[str, str]:
+    """When a job was submitted, as its age (``40s``, ``12m``, ``3h``, ``2d``), and how long it ran: from its start
+    to its end, or until now while it runs. Either is empty where the envelope does not say."""
+    import datetime
+
+    def stamp(name: str) -> float | None:
+        try:
+            text = str((envelope.get("timings") or {}).get(name) or "")
+            return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() if text else None
+        except ValueError:
+            return None
+    now = time.time() if now is None else now
+    submitted, started, settled = stamp("submitted"), stamp("started"), stamp("settled")
+    age = ""
+    if submitted is not None:
+        seconds = max(now - submitted, 0)
+        age = next(f"{int(seconds // size)}{unit}" for size, unit in ((86400, "d"), (3600, "h"), (60, "m"), (1, "s"))
+                   if seconds >= size or unit == "s")
+    ended = settled if settled is not None else (now if envelope.get("state") == "running" else None)
+    took = _span(max(ended - started, 0)) if started is not None and ended is not None else ""
+    return age, took
+
+
 def alike(count: int, since: str) -> str:
     """What a folded row says after its summary: how many jobs it stands for, and since when."""
     return f"  [{count} alike{f', since {since}Z' if since else ''}]" if count > 1 else ""

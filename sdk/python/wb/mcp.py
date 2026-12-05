@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .client import ALIKE_FETCH, TERMINAL, Client, Envelope, WbError, alike, folded
+from .client import ALIKE_FETCH, TERMINAL, Client, Envelope, WbError, alike, folded, timed
 
 MODERN = ("2026-07-28",)                                            # served request by request
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # served after an initialize handshake
@@ -340,7 +340,8 @@ TOOLS = [
            "wait": {"type": "number", "description": "seconds to wait for it to settle (default 0)"},
            "detail": _DETAIL}, **_READ),
     _tool("jobs", "List jobs",
-          "Recent jobs, newest first: id, state, outcome, command and summary. A run of jobs that ended alike (a "
+          "Recent jobs, newest first: id, when it was submitted, how long it ran, state, outcome, command and "
+          "summary. A run of jobs that ended alike (a "
           "schedule's rounds) is one line with its count.",
           {"state": {"type": "string", "description": "queued, running, awaiting_approval, settled, cancelled or "
                      "interrupted"},
@@ -493,8 +494,10 @@ class Tools:
             state = envelope["state"]
             if state == "queued" and envelope.get("phase"):
                 state += f" ({envelope['phase']})"
-            lines.append(f"{envelope['job']}  {state}  {envelope.get('outcome') or '-'}  {envelope['command']}  "
-                         f"{envelope.get('summary') or ''}"[:200].rstrip() + alike(count, since))
+            age, took = timed(envelope)
+            lines.append(f"{envelope['job']}  {age + ' ago' if age else '-'}  {took or '-'}  {state}  "
+                         f"{envelope.get('outcome') or '-'}  {envelope['command']}  "
+                         f"{envelope.get('summary') or ''}"[:216].rstrip() + alike(count, since))
         return Answer("\n".join(lines) or "no jobs match")
 
     def _logs(self, args, call) -> Answer:
