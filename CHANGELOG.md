@@ -2,6 +2,14 @@
 
 ## 0.1.0 (unreleased)
 
+- `profile.jfr` splits a recording's ticks into stages in time near their number. Each tick read every stage span
+  of its thread, so the split grew with the square of the ticks: a 1.5 s recording of 62,000 traced ticks took
+  three minutes, and an hour of a game's ticks would have taken far longer. Each thread's spans are now indexed by
+  start and reach, and a tick reads only those that can overlap it (`stages.StageSpans`).
+- The profile tests' demo no longer starves its main thread. Its worker took the shared lock again at once in a
+  tight loop, and an unfair monitor stays with the thread that just left it, so main waited on the lock for most
+  of the recording and often had no execution sample at all; `test_profile_of_a_real_recording` failed when it had
+  none. The worker now holds the lock briefly between spins of its own.
 - A test holds what Workbench ships to deciding nothing for the person who runs it: the example config and the
   code's defaults accept no EULA, trust no project, name no share key and run no schedule.
 - The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
