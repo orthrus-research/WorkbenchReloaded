@@ -19,6 +19,15 @@ sys.path[:0] = [str(HERE.parents[0])]
 
 from wb_lab import desktop as desktops  # noqa: E402
 
+def runs(pid: int) -> bool:
+    """Whether the process still runs: one that was killed and not yet reaped (its parent gone, a reaper slow) does
+    not."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
 THEIRS = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":0", "XAUTHORITY": "/their/xauthority", "SWAYSOCK": "/their/sock",
           "HYPRLAND_INSTANCE_SIGNATURE": "theirs", "XDG_ACTIVATION_TOKEN": "a-token", "HOME": "/their/home"}
 
@@ -71,9 +80,9 @@ class Named(unittest.TestCase):
         process.wait(10)
         process.close()
         deadline = time.monotonic() + 10
-        while Path(f"/proc/{child}").exists() and time.monotonic() < deadline:
+        while runs(child) and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertFalse(Path(f"/proc/{child}").exists())
+        self.assertFalse(runs(child))
 
     def test_the_launcher_relays_the_console_and_the_exit_status(self):
         name = self.desktop("wb-session-e", None)
@@ -113,7 +122,7 @@ class Made(unittest.TestCase):
             folder, compositor = desktops._folder(first.name), first._process.pid
         self.assertIsNotNone(process.poll())  # what the desktop started ended with it
         self.assertFalse(folder.exists())
-        self.assertFalse(Path(f"/proc/{compositor}").exists())
+        self.assertFalse(runs(compositor))
         self.assertTrue(first.record()["never_input"])
         with self.assertRaisesRegex(OSError, "no hidden desktop"):
             desktops.environment(first.name, {})
