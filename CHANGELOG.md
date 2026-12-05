@@ -2,6 +2,16 @@
 
 ## 0.1.0 (unreleased)
 
+- The commit scrub lets more ordinary text through and catches more slips. Through: a built-in trailer such as
+  `Created-By:` is attribution in a commit message only, not in a file (a JAR manifest); a lower-case drive letter
+  is a path only before two folders, and no drive letter follows a backslash, so a time pattern in a regular
+  expression or an escape after a word is not a path; a scaled image's file name, a Java member reference in mixed case and git's SSH user are not addresses; a file whose start
+  is not UTF-8 text is skipped like one with a NUL; an author or committer is credited to a rules name only when the
+  whole name, or the address's user or domain, is that name, never for a word inside a person's name. Caught: the
+  `scrub: allow` marker waives local paths and addresses only, never attribution, denied text or a personal term;
+  the pre-commit hook checks the author and committer the commit will name, so a wrong identity stops at the commit
+  rather than at the push; `noreply` is allowed only as the user or a domain label of an address. A rules pattern
+  that is not a regular expression is named instead of failing every hook.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
