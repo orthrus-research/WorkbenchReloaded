@@ -2,6 +2,10 @@
 
 ## 0.1.0 (unreleased)
 
+- `ci.store-refill` (`store.refill`) fetches into the Store each third-party Maven file the Set names and the
+  Store lacks, by the SHA-256 the Set gives, and leaves the Set alone. A new machine's Store began without them
+  (only the landing that added an entry fetched it), so a check that needed one failed there for no reason of its
+  own. An entry with no coordinate that is absent is a finding that names where the file came from.
 - `wb work finish` judges a branch by the remote as it is now, and by every branch there: it fetches first, and a
   branch that a remote branch other than the default holds (a pull request merged into a set line) is deleted as
   merged. Python's `__pycache__` folders are scratch, like build output, and no longer keep a member.
