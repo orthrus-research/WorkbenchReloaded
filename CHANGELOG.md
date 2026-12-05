@@ -19,6 +19,9 @@
   output is.
 - `wb jobs` and the `jobs` tool say when each job was submitted and how long it ran (`3m ago   4m01s`): the list
   had no time in it, so a job could not be placed without opening it.
+- A landing is told only the Set gate's warnings about what it moves. A warning about one project's launch (a
+  member that declares no mod id) was repeated by every landing of every project; it now goes to a landing that
+  moves that launch's project or the member, and to the job's log always. Refusals are unchanged.
 - The code that only ran with Workbench itself on Windows is gone from the SDK, the core, the host runner and
   the modules: junction links for the release in service, `cmd.exe` hook commands, drive-letter project roots,
   `msvcrt` file locks, `taskkill`, `.exe`/`.bat` launcher names, the `py` launcher in `ci.matrix`, the WMI

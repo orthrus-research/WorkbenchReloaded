@@ -888,6 +888,13 @@ class Reach(unittest.TestCase):
         self.assertEqual(result["state"], "landed", self.said)
         self.assertEqual(self.set_json()["projects"]["app"]["artifacts"]["mod"]["mod_id"], "app")
         self.assertTrue(any("warning:" in s and "lib:mod@both declares no mod id" in s for s in self.said), self.said)
+        said = len(self.said)  # a landing that moves neither the launch's project nor its member is not told again
+        beside = self.lander().land({}, doctor_exempt={"app:tools/recorded.txt": "it records a commit on purpose"},
+                                    dry=True)
+        self.assertEqual(beside["state"], "dry", self.said)
+        self.assertFalse([s for s in self.said[said:] if "warning:" in s], self.said[said:])
+        logged = [str(line) for line in self.c.logs(job=self.c.jobs(command="ci.land", limit=1)[0]["job"], limit=200)]
+        self.assertTrue(any("lib:mod@both declares no mod id" in text for text in logged), logged)  # the log has it
         before = git(self.home, "rev-parse", "main")
         manifest = (self.lib / "project.toml").read_text(encoding="utf-8")
         (self.lib / "project.toml").write_text(manifest.replace('file = "out/lib-*.jar"',

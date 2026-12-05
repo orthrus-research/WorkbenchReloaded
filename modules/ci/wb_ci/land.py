@@ -564,10 +564,11 @@ def _kept(root: Path, digest: str, file_name: str | None) -> Path | None:
     return found[0] if found else None
 
 
-def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], list[str]]:
+def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], dict[str, set[str]]]:
     """The launches of every project with a line, read at that line's commit, each against the set ``doc``: those
-    that would load two builds of one mod id (lab.resolve's rule), and members that declare no mod id. A launch that
-    inherits another (base = '<project>:<launch>' with members) takes that one's members too."""
+    that would load two builds of one mod id (lab.resolve's rule), and a warning for each member that declares no
+    mod id, with the names it is about (the launch's project and the member's). A launch that inherits another
+    (base = '<project>:<launch>' with members) takes that one's members too."""
     from wb_lab import resolve as launches
     root = commands._store_root(ctx)
     lines, holds, thirds = doc.get("projects") or {}, doc.get("holds") or {}, doc.get("third") or {}
@@ -579,7 +580,10 @@ def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], list[str]]:
             raws[name] = (_manifest(ctx, name, line["commit"])[1] or {}) if line else {}
         return raws[name]
 
-    warnings: list[str] = []
+    warnings: dict[str, set[str]] = {}
+
+    def warn(where: str, text: str, member: str):
+        warnings.setdefault(f"{where}: {text}", set()).update((where.split()[0], member))
 
     def members(name: str, launch: str, depth: int, where: str) -> list[tuple]:
         table = (raw(name).get("launch") or {}).get(launch)
@@ -604,7 +608,7 @@ def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], list[str]]:
             elif part and member in lines:
                 item = (lines[member].get("artifacts") or {}).get(part)
                 if not item:
-                    warnings.append(f"{where}: member {spec} names an artifact {member}'s line does not have")
+                    warn(where, f"member {spec} names an artifact {member}'s line does not have", member)
                     continue
                 found.append((spec, item.get("sha256"), item.get("file"), item.get("mod_id"), None))
             elif member in thirds:
@@ -615,7 +619,7 @@ def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], list[str]]:
                     found.append((spec, digest, None if entry.get("files") else entry.get("file"),
                                   entry.get("mod_id"), None))
             else:
-                warnings.append(f"{where}: member {spec} is not in the set")
+                warn(where, f"member {spec} is not in the set", member)
         return found
 
     problems = []
@@ -632,24 +636,30 @@ def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], list[str]]:
                 if declared:
                     ids.add(str(declared))
                 if not ids:
-                    warnings.append(f"{where}: member {label} declares no mod id (no mcmod.info, no mod_id), so a "
-                                    "second build of it would not be seen")
+                    warn(where, f"member {label} declares no mod id (no mcmod.info, no mod_id), so a second build "
+                                "of it would not be seen", launches.parse_member(spec)[0])
                 for mod_id in sorted(ids):
                     owners.setdefault(mod_id, []).append(label)
             refusal = launches.doubled(owners)
             if refusal:
                 problems.append(f"{where}: {refusal}")
-    return problems, sorted(set(warnings))
+    return problems, warnings
 
 
-def _set_gate(ctx: Context, composed: dict) -> tuple[list[str], list[str]]:
+def _moves(lines: dict, holds: dict, drop_holds: list, third: dict) -> set[str]:
+    """The names a landing moves: its projects, its third entries, and the projects its holds are of."""
+    return set(lines) | set(third) | {str(name).partition(":")[0] for name in [*holds, *drop_holds]}
+
+
+def _set_gate(ctx: Context, composed: dict, moved: set[str]) -> tuple[list[str], list[str]]:
     """The Set gate's refusals for a composed set (a URL a public set may not carry, a launch with two builds of one
-    mod id), and its warnings, which also go to the log."""
+    mod id), and its warnings. Every warning goes to the log; the ones returned, which the landing says, are those
+    about a name this landing moves, so a landing is not told of a launch it does not touch each time."""
     problems = setfile.private_urls(composed)
     launch_problems, warnings = _launch_problems(ctx, composed)
-    for warning in warnings:
+    for warning in sorted(warnings):
         ctx.log.warning(warning)
-    return problems + launch_problems, warnings
+    return problems + launch_problems, [warning for warning in sorted(warnings) if warnings[warning] & moved]
 
 
 def _doctor_parts(verb: str, keys: list[str]) -> list[str]:
@@ -677,7 +687,7 @@ def reach(ctx: Context, base: str, projects: dict, holds: dict | None = None, dr
     holds, drop_holds, third, platform = holds or {}, list(drop_holds or []), third or {}, platform or {}
     made = _compose(ctx, base, projects or {}, holds, drop_holds, third, platform, doctor_exempt, doctor_unexempt)
     composed = made["composed"]
-    problems, warnings = _set_gate(ctx, composed)
+    problems, warnings = _set_gate(ctx, composed, _moves(made["lines"], holds, drop_holds, third))
     if problems:
         for problem in problems:
             ctx.reason("set-gate", problem.split(":")[0], problem, "change what it names, then wb land again")
@@ -742,7 +752,7 @@ def land(ctx: Context, landing: str, base: str, projects: dict, deadline: float 
     if unmet:
         raise ParamError("not every check the landing reaches has passed under its new key: " + "; ".join(unmet)
                          + " (wb land runs them; another landing may have moved what they use while this one waited)")
-    problems, warnings = _set_gate(ctx, composed)
+    problems, warnings = _set_gate(ctx, composed, _moves(lines, holds, drop_holds, third))
     if problems:
         for problem in problems:
             ctx.reason("set-gate", problem.split(":")[0], problem, "change what it names, then wb land again")
