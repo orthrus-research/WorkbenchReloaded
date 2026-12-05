@@ -308,6 +308,35 @@ class GitFailures(unittest.TestCase):
         self.assertIn("unable to read", str(caught.exception))
 
 
+class PosixFailures(unittest.TestCase):
+    """A negative return code is the signal that ended the process: it is said by name, and a git or docker killed
+    without a word is not run again."""
+
+    def test_a_signal_reads_by_its_name(self):
+        self.assertEqual(sandbox.ci.exit_text(-9), "ended by SIGKILL")
+        self.assertEqual(sandbox.ci.exit_text(-15), "ended by SIGTERM")
+        self.assertEqual(sandbox.ci.exit_text(-200), "ended by signal 200")
+        self.assertEqual(sandbox.ci.exit_text(128), "exit 128")
+        self.assertEqual(sandbox.ci.exit_text(3221225794), "exit 3221225794")  # a large code is only a number
+
+    def test_a_killed_git_or_docker_runs_once(self):
+        from types import SimpleNamespace
+        from wb_core.module import EnvironmentProblem
+        killed = subprocess.CompletedProcess(["git"], -9, "", "")
+        with mock.patch.object(sandbox.time, "sleep"), \
+                mock.patch.object(sandbox.subprocess, "run", return_value=killed) as run:
+            with self.assertRaises(EnvironmentProblem) as caught:
+                sandbox._git(None, ["rev-parse", "HEAD"])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(str(caught.exception), "git rev-parse failed (ended by SIGKILL), with no output")
+        ctx = SimpleNamespace(log=SimpleNamespace(info=lambda *a, **k: None))
+        with mock.patch.object(sandbox.time, "sleep"), \
+                mock.patch.object(sandbox, "_run_docker", return_value=killed) as run:
+            with self.assertRaises(EnvironmentProblem):
+                sandbox._docker(ctx, ["volume", "create", "v"])
+        self.assertEqual(run.call_count, 1)
+
+
 class Verdicts(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp(prefix="wb-verdict-"))

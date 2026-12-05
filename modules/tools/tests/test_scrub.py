@@ -108,6 +108,59 @@ class LineTest(unittest.TestCase):
         self.assertEqual([f.where for f in found], ["f.py:2"])
 
 
+    def test_the_allow_marker_waives_paths_and_addresses_only(self):
+        mark = f"  # {scrub.ALLOW_MARKER}"
+        named = scrub.attribution_patterns(["examplebot"])
+        self.assertEqual(self.check(f"see {DRIVE} or {MAIL}{mark}"), [])
+        self.assertEqual(self.check(CREDIT + mark, attribution=named), ["attribution"])
+        denied = [re.compile(r"example\.chat/share")]
+        self.assertEqual(self.check("example.chat/share/1" + mark, deny_patterns=denied), ["denied-text"])
+        terms = [re.compile(r"(?i)(?<!\w)Zed(?!\w)")]
+        self.assertEqual(self.check("ask zed" + mark, terms=terms), ["personal-data"])
+
+    def test_trailers_count_in_messages_not_in_files(self):
+        manifest = "Created-" + "By: 26 (Example Vendor)"
+        self.assertEqual(categories(scrub.check_line(manifest, "MANIFEST.MF:3", rules(), message=False)), [])
+        self.assertEqual(categories(scrub.check_line(manifest, "message:3", rules())), ["attribution"])
+        named = scrub.attribution_patterns(["examplebot"])
+        self.assertEqual(categories(scrub.check_line(CREDIT, "f:1", rules(attribution=named), message=False)),
+                         ["attribution"])
+
+    def test_regular_expressions_and_escapes_are_not_drive_letters(self):
+        digits = "\\" + "d"
+        self.assertEqual(self.check(f'TIME = re.compile(r"^\\[(?P<t>{digits}{digits}:{digits}{digits})\\]")'), [])
+        self.assertEqual(self.check("did not settle within 5 s" + ":" + "\\" + "n {detail}"), [])
+        self.assertEqual(self.check("if p.startswith('" + "e" + ":" + "/menu/mods/')"), ["local-path"])
+        self.assertEqual(self.check("see " + "D" + ":" + "/art"), ["local-path"])
+
+    def test_what_is_not_an_address(self):
+        at = "@"
+        self.assertEqual(self.check(f"<img src='icon{at}2x.png'>"), [])
+        self.assertEqual(self.check(f'@At("TAIL") target = "never{at}pkg.fixture.LenientThing"'), [])
+        self.assertEqual(self.check(f"bytes qViWd{at}iSX.hOq"), [])
+        self.assertEqual(self.check(f"git clone git{at}github.com:org/repo.git"), [])
+        self.assertEqual(self.check("mail " + "x@noreplyfan" + ".net"), ["personal-data"])
+        self.assertEqual(self.check("mail " + "SOMEONE@CORP" + ".NET"), ["personal-data"])
+
+    def test_tool_names_credit_anywhere_and_given_names_only_whole(self):
+        credited = scrub.credited_pattern(["examplebot"], ["jo"])
+        for tool in ("Examplebot <bot@example.com>", "examplebot[bot] <1+examplebot[bot]@users.noreply.github.com>",
+                     "examplebot-swe-agent[bot] <1+Examplebot@users.noreply.github.com>",
+                     "Examplebot Opus <x@example.com>", "Jane (examplebot) <jane@example.com>",
+                     "Jo <jo@example.com>", "jo-bot <x@example.com>", "Robo <robo@jo.example>"):
+            self.assertIsNotNone(credited.search(tool), tool)
+        for person in ("Jo March <jo.march@example.com>", "Ann Jo <ann@example.com>"):
+            self.assertIsNone(credited.search(person), person)
+
+    def test_a_mixed_case_domain_is_still_an_address(self):
+        self.assertEqual(self.check("mail " + "Jane" + "@" + "Company.com"), ["personal-data"])
+
+    def test_binary_files_are_skipped(self):
+        self.assertTrue(scrub.is_binary(b"\x01\x02\x8fy\x1aF7z" * 400))
+        self.assertTrue(scrub.is_binary(b"text\0more"))
+        self.assertFalse(scrub.is_binary("plain text, ünïcode and\ttabs\n".encode() * 100))
+
+
 class PathTest(unittest.TestCase):
     def test_globs(self):
         self.assertTrue(scrub.glob_match("NOTES.md", "**/NOTES.md"))
@@ -159,6 +212,14 @@ class RulesFileTest(unittest.TestCase):
         self.assertEqual(categories(scrub.check_line(CREDIT, "x", loaded)), ["attribution"])
         self.assertEqual(categories(scrub.check_line("example.chat/share/9", "x", loaded)), ["denied-text"])
         self.assertEqual(categories(scrub.check_identity("Examplebot <bot@example.com>", "x", loaded)), ["attribution"])
+
+    def test_a_rule_that_is_not_a_regular_expression_is_named(self):
+        bad = self.root / "bad.toml"
+        bad.write_text("deny-patterns = ['(unclosed']\n", encoding="utf-8")
+        os.environ["ORTHRUS_SCRUB_RULES_FILE"] = str(bad)
+        with self.assertRaises(scrub.ToolError) as raised:
+            scrub.Rules.load(self.root)
+        self.assertIn("(unclosed", str(raised.exception))
 
     def test_a_named_rules_file_must_exist(self):
         os.environ["ORTHRUS_SCRUB_RULES_FILE"] = str(self.root / "missing.toml")
@@ -248,6 +309,13 @@ class RepositoryTest(unittest.TestCase):
         found = scrub.check_range(self.root, [f"{base}..HEAD"], named)
         self.assertEqual([(f.where.split()[1], f.category) for f in found], [("author", "attribution")])
         self.assertEqual(scrub.check_range(self.root, [f"{base}..HEAD"], rules()), [])
+
+    def test_the_identity_is_checked_at_the_commit(self):
+        self.assertEqual(scrub.check_identities(self.root, rules()), [])
+        self.git("config", "user.email", MAIL)
+        found = scrub.check_identities(self.root, rules())
+        self.assertEqual([(f.where, f.category) for f in found],
+                         [("the commit's author", "personal-data"), ("the commit's committer", "personal-data")])
 
     def test_message_file_ignores_git_comments(self):
         message = self.root / "MSG"

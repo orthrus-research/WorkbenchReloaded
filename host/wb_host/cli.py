@@ -88,7 +88,7 @@ def _server():
     return units.Server(instance=found.instance, config=Path(config.folder or wbconfig.default_folder()),
                         release=releases.current(config), display=int(runner.get("display", 90)),
                         headless=str(runner.get("headless", "xorg")),
-                        engine="podman" if engine == "podman" else "docker",
+                        engine="podman" if engine.startswith("podman") else "docker",
                         gpu_folder=found.gpu_folder())
 
 
@@ -127,9 +127,10 @@ def uninstall(args) -> int:
 def status(args) -> int:
     from wb import config as wbconfig
     config = wbconfig.load()
-    port = (config.table("runner") or {}).get("port", 7378)
-    named = (config.table("runner") or {}).get("token_file")
-    token_path = Path(os.path.expanduser(named)) if named else wbconfig.run_folder(config) / "host.token"
+    from wb_core.settings import resolve
+    runner = resolve(config).runner  # the token serve reads: its default follows the config folder and deployment
+    port = runner["port"]
+    token_path = Path(os.path.expanduser(runner["token_file"]))
     request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/health")
     if token_path.exists():
         request.add_header("Authorization", "Bearer " + token_path.read_text(encoding="ascii").strip())

@@ -76,6 +76,7 @@ class Compose(unittest.TestCase):
         self.assertEqual((service["userns_mode"], service["user"]), ("keep-id", "0:0"))
         self.assertEqual(service["environment"]["WB_UID"], str(os.getuid()))
         self.assertEqual(service["environment"]["WB_HOST_URL"], "http://127.0.0.1:7378")
+        self.assertEqual(service["labels"]["cc.orthrus.wb.deployment"], "workstation/wb/podman-rootless")
         self.assertNotIn("userns_mode", self.service(DOCKER))
 
     def test_docker_desktop_publishes_on_loopback_and_names_the_host(self):
@@ -127,6 +128,19 @@ class Compose(unittest.TestCase):
         environment = service["environment"]
         self.assertEqual((environment["WB_CONFIG"], environment["WB_SECRETS_DIR"], environment["WB_CONFIG_LAYERS"]),
                          ("/run/wb/config", "/run/wb/secrets", "/run/wb/layers/0"))
+
+    def test_wb_up_makes_the_host_token_so_the_core_has_it_whichever_starts_first(self):
+        """The compose file mounts the host runner's token only if it exists; wb host serve made it, so a core started
+        before its runner had none and every host routine was refused with 401."""
+        (self.run / "token").unlink()
+        environment = {"WB_RELEASES": str(Path(tempfile.mkdtemp()) / "releases")}
+        with mock.patch.dict(os.environ, environment):
+            path, _ = compose.write(wbconfig.load(self.folder), deployment=DOCKER)
+            made = (self.run / "host.token").read_text(encoding="ascii")
+            document = __import__("json").loads(path.read_text(encoding="utf-8"))
+            self.assertIn("wb_host_token", document["secrets"])
+            compose.write(wbconfig.load(self.folder), deployment=DOCKER)  # a second wb up keeps it: the runner holds it
+        self.assertEqual((self.run / "host.token").read_text(encoding="ascii"), made)
 
     def test_folders_workbench_writes_in_an_rw_root_are_given_to_its_user(self):
         out, src = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
@@ -407,6 +421,24 @@ class ToolPaths(unittest.TestCase):
             with self.assertRaises(ParamError, msg=outside):
                 adapter._translate(Ctx(), [outside])
 
+    def test_a_posix_path_under_no_root_is_refused_unless_it_is_the_images(self):
+        """On a Linux host a host path and a container path look alike: one under no root could name the state, the
+        config or a secret, so only the image's own read-only /opt passes through."""
+        sys.path.insert(0, str(REPO / "modules" / "tools"))
+        from wb_core.module import ParamError
+        from wb_tools import adapter
+
+        class Ctx:
+            spec = {"roots": [{"name": "work", "host": "/srv/work", "container": "/mnt/work", "mode": "ro"}]}
+        self.assertEqual(adapter._translate(Ctx(), ["/opt/jdk/26/bin/java", "/opt/wb/release", "/srv/work/a.jar"]),
+                         ["/opt/jdk/26/bin/java", "/opt/wb/release", "/mnt/work/a.jar"])
+        for outside in ("/var/lib/wb/db/wb.sqlite", "/run/wb/secrets/wb_token", "--key=/etc/shadow", "/opt/../etc/x",
+                        "/optional/x"):
+            with self.assertRaises(ParamError, msg=outside):
+                adapter._translate(Ctx(), [outside])
+        # Machine config's tool_env (a scrub's terms file in the config folder) is not the caller's: it passes as given.
+        self.assertEqual(adapter._env_value(Ctx(), "/run/wb/config/scrub-rules.toml"), "/run/wb/config/scrub-rules.toml")
+
 
 class Startup(unittest.TestCase):
     def test_each_platform_starts_the_launcher_in_the_desktop_session(self):
@@ -494,6 +526,299 @@ class ImageTools(unittest.TestCase):
             with self.assertRaises(compose.ComposeError) as raised:
                 compose.build("wb-core:test", ["cobol"])
         self.assertIn("cobol, which image/pins.toml does not pin", str(raised.exception))
+
+
+def _image_pins():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wb_image_pins_test", REPO / "image" / "pins.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class JdkLock(unittest.TestCase):
+    """The JDK policy (image/jdks.toml) and its lock (image/jdks.lock): refresh resolves only what the lock lacks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pins = _image_pins()
+        cls.v = cls.pins.jdk_vendors
+
+    def build(self, key, platform, vendor="temurin", version="1", release="r1", sha="a"):
+        return self.v.Build(key, vendor, platform, version, f"https://e/{key}-{platform}-{version}", sha * 64,
+                            release if vendor == "temurin" else "")
+
+    def fake(self, broken=()):
+        asked = []
+
+        def resolve(key, vendor, platform, release=""):
+            asked.append((key, vendor, platform, release))
+            if (key, vendor, platform) in broken:
+                raise self.v.ResolveError(f"{vendor} has no {key} for {platform}")
+            return self.build(key, platform, vendor, version=release or "latest", release=release or "rN")
+        return resolve, asked
+
+    def test_refresh_fills_what_is_missing_with_the_same_release_and_keeps_the_rest(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64", "linux-aarch64"]},
+                  "17": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64"]}}
+        held = [self.build("26", "linux-x64", release="jdk-26.0.2.1+1"), self.build("8", "linux-x64")]
+        resolve, asked = self.fake()
+        fresh = self.pins.refresh(policy, held, resolve=resolve, verify=lambda b: None, say=lambda _: None)
+        got = {(b.key, b.platform): b for b in fresh}
+        self.assertEqual(sorted(got), [("17", "linux-x64"), ("26", "linux-aarch64"), ("26", "linux-x64")])  # 8 dropped
+        self.assertIs(got[("26", "linux-x64")], held[0])  # kept as it was
+        self.assertIn(("26", "temurin", "linux-aarch64", "jdk-26.0.2.1+1"), asked)  # the sibling's release
+        self.assertIn(("17", "temurin", "linux-x64", ""), asked)  # a new key: the latest
+        self.assertEqual(len(asked), 2)
+
+    def test_update_resolves_a_key_again_and_a_failure_writes_nothing(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64"]}}
+        held = [self.build("26", "linux-x64", release="old")]
+        resolve, asked = self.fake()
+        fresh = self.pins.refresh(policy, held, update={"26"}, resolve=resolve, verify=lambda b: None,
+                                  say=lambda _: None)
+        self.assertEqual((asked, fresh[0].version), ([("26", "temurin", "linux-x64", "")], "latest"))
+        resolve, _ = self.fake(broken={("26", "temurin", "linux-x64")})
+        with self.assertRaises(self.v.ResolveError):
+            self.pins.refresh(policy, [], resolve=resolve, verify=lambda b: None, say=lambda _: None)
+
+    def test_the_fallback_is_taken_only_where_declared_said_and_verified(self):
+        policy = {"8": {"vendor": "temurin", "fallback": "corretto", "platforms": ["linux-x64", "mac-aarch64"]}}
+        resolve, asked = self.fake(broken={("8", "temurin", "mac-aarch64")})
+        verified, said = [], []
+        fresh = self.pins.refresh(policy, [], resolve=resolve, verify=verified.append, say=said.append)
+        vendors = {b.platform: b.vendor for b in fresh}
+        self.assertEqual(vendors, {"linux-x64": "temurin", "mac-aarch64": "corretto"})
+        self.assertEqual([b.vendor for b in verified], ["corretto"])  # Corretto's two answers are checked
+        self.assertTrue(any("taking corretto's" in line for line in said), said)
+        self.assertEqual(self.pins.lock_problems(policy, fresh), [])
+
+    def test_check_names_a_missing_an_extra_and_a_wrong_vendors_build(self):
+        policy = {"26": {"vendor": "temurin", "fallback": "", "platforms": ["linux-x64", "linux-aarch64"]}}
+        held = [self.build("26", "linux-x64", vendor="corretto"), self.build("17", "linux-x64")]
+        problems = self.pins.lock_problems(policy, held)
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(any("26 linux-aarch64: not in the lock" in p for p in problems))
+        self.assertTrue(any("17 linux-x64: in the lock, not in jdks.toml" in p for p in problems))
+        self.assertTrue(any("locked from corretto" in p for p in problems))
+
+    def test_the_lookup_gives_a_key_to_temurin_before_corretto(self):
+        """Two installs of one major: key 26 is Temurin's, which a project pinning JvmVendorSpec.ADOPTIUM needs;
+        Corretto's is still reachable by its folder's name."""
+        from types import SimpleNamespace
+        from wb_core.requirements import find_jdks
+        root = Path(tempfile.mkdtemp())
+        java = "java.exe" if os.name == "nt" else "java"
+        for name in ("corretto-26.0.2.11.1", "temurin-26.0.2.1+1", "corretto-8.472.08.1"):
+            (root / name / "bin").mkdir(parents=True)
+            (root / name / "bin" / java).write_text("")
+        found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
+        self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
+        self.assertEqual(found["8"], str(root / "corretto-8.472.08.1"))  # the only 8: Corretto's
+        self.assertEqual(found["corretto-26.0.2.11.1"], str(root / "corretto-26.0.2.11.1"))
+
+    def test_an_installed_build_is_found_by_its_key(self):
+        """The folder an install makes reads back as the build's key, Java 8's 1.8.0 versions too."""
+        from types import SimpleNamespace
+        from wb_core.requirements import find_jdks
+        root = Path(tempfile.mkdtemp())
+        java = "java.exe" if os.name == "nt" else "java"
+        builds = [self.build("8", "linux-x64", version="1.8.0_514-b01"), self.build("26", "linux-x64",
+                                                                                  version="26.0.2.1+1"),
+                  self.build("28-ea", "linux-x64", version="28-beta+25-ea"),
+                  self.build("8", "linux-x64", vendor="corretto", version="8.472.08.1")]
+        self.assertEqual([b.folder for b in builds], ["temurin-8-1.8.0_514-b01", "temurin-26.0.2.1+1",
+                                                      "temurin-28-beta+25-ea", "corretto-8.472.08.1"])
+        for build in builds:
+            (root / build.folder / "bin").mkdir(parents=True)
+            (root / build.folder / "bin" / java).write_text("")
+        found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
+        self.assertEqual(found["8"], str(root / "temurin-8-1.8.0_514-b01"))  # Temurin's, before Corretto's
+        self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
+        self.assertEqual(found["28-ea"], str(root / "temurin-28-beta+25-ea"))
+
+    def test_the_repositorys_lock_matches_its_policy_and_rentals_take_the_x64_build(self):
+        pins = self.pins.load()
+        builds = [b for platforms in pins["jdk"].values() for b in platforms.values()]
+        self.assertEqual(self.pins.lock_problems(self.pins.load_policy(), builds), [])
+        script = self.pins.bootstrap(pins, ["26"], gpu=False)
+        self.assertIn(pins["jdk"]["26"]["linux-x64"].url, script)
+        self.assertNotIn(pins["jdk"]["26"]["linux-aarch64"].url, script)
+        pins["jdk"]["26"].pop("linux-x64")
+        with self.assertRaises(KeyError):
+            self.pins.bootstrap(pins, ["26"], gpu=False)
+
+
+class Deployments(unittest.TestCase):
+    """[core.deployment]: a kind, an instance and an engine, as config and the environment name them."""
+
+    def setUp(self):
+        self.d = deployment
+        self.folder = Path(tempfile.mkdtemp())
+        (self.folder / "workbench.toml").write_text("[core.api]\nport = 7377\n", encoding="utf-8")
+        self.run = self.folder / "run"
+        self.run.mkdir()
+        (self.run / "token").write_text("t", encoding="ascii")
+
+    def generate(self, given, text="[core.api]\nport = 7377\n"):
+        (self.folder / "workbench.toml").write_text(text, encoding="utf-8")
+        return compose.generate(wbconfig.load(self.folder), self.run, given)
+
+    def test_the_default_deployment_keeps_its_project_volume_and_restart_on_every_engine(self):
+        for engine, url in ((Engine("docker-desktop"), "http://host.docker.internal:7378"),
+                            (Engine("docker"), "http://127.0.0.1:7378")):
+            document = self.generate(Deployment(engine=engine))
+            service = document["services"]["wb"]
+            self.assertEqual((document["name"], list(document["volumes"])), ("wb", ["wb-state"]), engine.label)
+            self.assertEqual(service["labels"], {"cc.orthrus.wb.deployment": f"workstation/wb/{engine.label}"})
+            self.assertEqual(service["environment"]["WB_INSTANCE"], "wb", engine.label)
+            self.assertEqual(service["environment"]["WB_HOST_URL"], url, engine.label)
+            self.assertEqual(service["restart"], "unless-stopped", engine.label)
+            self.assertNotIn("userns_mode", service, engine.label)
+            self.assertEqual("extra_hosts" in service, engine.name == "docker-desktop", engine.label)
+            self.assertIn("WB_UID", service["environment"], engine.label)
+
+    def test_an_instance_names_its_project_volume_and_label(self):
+        server = Deployment("server", "lab2", Engine("docker"))
+        document = self.generate(server)
+        service = document["services"]["wb"]
+        self.assertEqual((document["name"], list(document["volumes"])), ("lab2", ["lab2-state"]))
+        self.assertEqual(service["volumes"][0], "lab2-state:/var/lib/wb")
+        self.assertEqual(service["environment"]["WB_INSTANCE"], "lab2")
+        self.assertEqual(service["labels"]["cc.orthrus.wb.deployment"], "server/lab2/docker")
+        kept = self.generate(server, "[core.image]\nvolume = 'kept'\n")
+        self.assertEqual(list(kept["volumes"]), ["kept"])  # a configured volume still wins
+
+    def test_engines_are_named_and_checked(self):
+        names = [n for n in self.d.ENGINE_NAMES if n != "auto"]
+        self.assertEqual([self.d.engine_named(n).label for n in names], names)
+        self.assertEqual(self.d.engine_named("podman-rootless"), Engine("podman", rootless=True))
+        for bad in ("auto", "nerdctl", "docker-wsl", "docker-desktop-rootless"):
+            with self.assertRaises(self.d.DeploymentError, msg=bad):
+                self.d.engine_named(bad)
+        with self.assertRaises(self.d.DeploymentError):
+            Engine("nerdctl")
+        self.assertEqual(Engine("docker").host_address(), "127.0.0.1")
+        self.assertEqual(Engine("docker", rootless=True).host_address(), self.d.ROOTLESS_HOST)
+
+    def test_the_settings_take_every_engine_name(self):
+        from wb_core.settings import SettingsError, resolve
+        for name in self.d.ENGINE_NAMES:
+            (self.folder / "workbench.toml").write_text(f"[core.deployment]\nengine = '{name}'\n", encoding="utf-8")
+            self.assertEqual(resolve(wbconfig.load(self.folder)).core["deployment"]["engine"], name)
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nengine = 'docker-wsl'\n", encoding="utf-8")
+        with self.assertRaises(SettingsError):
+            resolve(wbconfig.load(self.folder))
+
+    def test_the_cli_follows_the_config_and_finds_podman_without_docker(self):
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nengine = 'podman-rootless'\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.d.engine_cli(wbconfig.load(self.folder)), ["podman"])
+            self.assertEqual(compose.engine_command(wbconfig.load(self.folder)), ["podman"])
+            with mock.patch.object(wbconfig, "load", side_effect=ValueError("broken")), \
+                    mock.patch.object(self.d.shutil, "which", side_effect={"docker": "/usr/bin/docker"}.get):
+                self.assertEqual(self.d.engine_cli(), ["docker"])  # a config that does not load: the default
+            with mock.patch.object(wbconfig, "load", return_value=wbconfig.load(self.folder.parent / "none")), \
+                    mock.patch.object(self.d.shutil, "which", side_effect={"podman": "/usr/bin/podman"}.get):
+                self.assertEqual(self.d.engine_cli(), ["podman"])  # auto, with Podman and no Docker
+        with mock.patch.dict(os.environ, {"WB_ENGINE": "docker"}):
+            self.assertEqual(self.d.engine_cli(wbconfig.load(self.folder)), ["docker"])  # the environment wins
+
+    def test_detection_takes_a_rootless_name_at_its_word_and_asks_the_rest(self):
+        found = {"docker": "/usr/bin/docker", "podman": "/usr/bin/podman"}
+        answers = {}
+        asked = []
+
+        def ask(argv, timeout=20):
+            asked.append(argv[0])
+            return answers.get(argv[0])
+        with mock.patch.object(self.d, "_ask", side_effect=ask), \
+                mock.patch.object(self.d.shutil, "which", side_effect=found.get), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.d.detect_engine("docker-rootless"), Engine("docker", rootless=True))
+            self.assertEqual(self.d.detect_engine("podman-rootless"), Engine("podman", rootless=True))
+            self.assertEqual(asked, [])  # the name said it
+            answers["docker"] = '{"SecurityOptions": ["name=seccomp"]}'
+            self.assertEqual(self.d.detect_engine(), Engine("docker"))
+            answers["docker"] = '{"SecurityOptions": ["name=seccomp", "name=rootless"]}'
+            self.assertEqual(self.d.detect_engine(), Engine("docker", rootless=True))
+            del answers["docker"]
+            answers["podman"] = "true"
+            self.assertEqual(self.d.detect_engine(), Engine("podman", rootless=True))
+            with mock.patch.dict(os.environ, {"WB_ENGINE": "podman"}):
+                answers["podman"] = "false"
+                self.assertEqual(self.d.detect_engine("docker"), Engine("podman"))  # the environment wins
+
+    def test_a_workstation_keeps_its_folders_and_a_server_takes_the_machines(self):
+        workstation = Deployment()
+        self.assertEqual(workstation.run_folder(self.folder), self.folder / "run")
+        self.assertEqual((workstation.gpu_folder(), workstation.token_mode()), (None, 0o600))
+        server = Deployment("server", "lab2")
+        self.assertEqual(server.run_folder(self.folder), Path("/var/lib/wb-lab2/run"))
+        self.assertEqual(server.releases(), Path("/opt/wb/lab2"))
+        self.assertEqual(Deployment("server").releases(), Path("/opt/wb/releases"))
+        self.assertEqual(server.lab_home(), Path("/var/lib/wb-host/lab2/lab"))
+        self.assertEqual((server.gpu_folder(), server.token_mode()), (Path("/var/lib/wb-gpu"), 0o640))
+        for bad in (dict(kind="laptop"), dict(instance="WB"), dict(instance="a_b"), dict(instance="x" * 32)):
+            with self.assertRaises(self.d.DeploymentError, msg=bad):
+                Deployment(**bad)
+        with mock.patch.dict(os.environ, {"WB_KIND": "server", "WB_INSTANCE": "ci"}):
+            found = self.d.named()
+        self.assertEqual((found.kind, found.instance), ("server", "ci"))
+
+    def test_settings_give_a_workstation_the_users_places_and_fill_a_servers(self):
+        from wb_core.settings import resolve
+        home = Path(tempfile.mkdtemp())
+        own = home / ".config" / "wb"
+        own.mkdir(parents=True)
+        (own / "workbench.toml").write_text("", encoding="utf-8")
+        with mock.patch("pathlib.Path.home", return_value=home), mock.patch.dict(os.environ, {"HOME": str(home)}):
+            for variable in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "WB_RUN", "WB_KIND", "WB_INSTANCE"):
+                os.environ.pop(variable, None)
+            runner = resolve(wbconfig.load(own)).runner
+        self.assertEqual(Path(runner["lab_home"]), home / ".local" / "share" / "wb" / "lab")
+        self.assertEqual(Path(runner["token_file"]), own / "run" / "host.token")
+        self.assertIsNone(runner.get("lease_file"))
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n",
+                                                   encoding="utf-8")
+        runner = resolve(wbconfig.load(self.folder)).runner
+        self.assertEqual(Path(runner["lab_home"]).as_posix(), "/var/lib/wb-host/lab2/lab")
+        self.assertEqual(Path(runner["lease_file"]).as_posix(), "/var/lib/wb-gpu/gpu.lock")
+        self.assertEqual(Path(runner["token_file"]).as_posix(), "/var/lib/wb-lab2/run/host.token")
+        # A config folder elsewhere (WB_CONFIG): the runner reads the token `wb up` made beside the compose file it
+        # mounts, not the one in the user's own config folder (every host routine was refused with 401).
+        (self.folder / "workbench.toml").write_text("", encoding="utf-8")
+        runner = resolve(wbconfig.load(self.folder)).runner
+        self.assertEqual(Path(runner["token_file"]), self.folder / "run" / "host.token")
+
+    def test_a_user_without_a_folder_of_their_own_reaches_the_servers_from_their_home_too(self):
+        home, system = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        with mock.patch("pathlib.Path.home", return_value=home), mock.patch.object(wbconfig, "SYSTEM_FOLDER", system), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WB_CONFIG", None)
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            self.assertEqual(wbconfig.default_folder(), home / ".config" / "wb")  # no server config either
+            (system / "workbench.toml").write_text("", encoding="utf-8")
+            self.assertEqual(wbconfig.default_folder(), system)
+            (home / ".config" / "wb").mkdir(parents=True)
+            self.assertEqual(wbconfig.default_folder(), home / ".config" / "wb")  # their own wins
+
+    def test_the_host_runner_hands_routines_the_deployment_and_takes_rootless_dockers_host(self):
+        from wb_core.settings import resolve
+        from wb_host.runner import Runner
+        runner = Runner.__new__(Runner)  # the settings it holds are resolve()'s, as `wb host serve` gives them
+        (self.folder / "workbench.toml").write_text("[core.deployment]\nkind = 'server'\ninstance = 'lab2'\n"
+                                                   "engine = 'podman'\n", encoding="utf-8")
+        runner.settings = resolve(wbconfig.load(self.folder))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runner.deployment_env(),
+                             {"WB_INSTANCE": "lab2", "WB_KIND": "server", "WB_ENGINE": "podman"})
+            (self.folder / "workbench.toml").write_text("", encoding="utf-8")
+            runner.settings = resolve(wbconfig.load(self.folder))
+            self.assertEqual(runner.deployment_env(), {"WB_INSTANCE": "wb", "WB_KIND": "workstation"})  # no engine named
+        import inspect
+        from wb_host import runner as runner_module
+        self.assertIn("ROOTLESS_HOST", inspect.getsource(runner_module.HostServer.__init__))
 
 
 if __name__ == "__main__":

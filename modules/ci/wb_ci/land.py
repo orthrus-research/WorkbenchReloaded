@@ -188,6 +188,74 @@ def _set_change(ctx: Context, wanted: dict, base: str, current: dict) -> tuple[s
     return sha, logic, body
 
 
+def store_refill(ctx: Context, set: str = ""):
+    """Fetches into the Store each Maven file the Set's third entries name and the Store lacks, checked against the
+    SHA-256 the Set gives. A machine's Store starts without them (only the landing that added an entry fetched
+    it), and a check that needs one then fails for no reason of its own. The Set is read, never moved. An entry
+    with no coordinate (one JAR from a drop folder) cannot be fetched: it is named with where it came from."""
+    import tempfile
+    from . import platform
+    sets = _sets(ctx)
+    revision = set or setfile.read_head(sets) or ""
+    if not revision:
+        raise EnvironmentProblem("the Store holds no set to read; wb work sync exports the Set's head")
+    third = setfile.read_export(sets, revision).get("third") or {}
+    root = commands._store_root(ctx)
+    hosts = [str(h) for h in ctx.config.get("store_hosts") or []]
+    pins = commands._folder(ctx, "pin_cache", commands._state() / "cache" / "pins")
+    fetched, present, absent = [], [], []
+    for name, entry in sorted(third.items()):
+        if not entry.get("module"):
+            digest = str(entry.get("sha256") or "")
+            if (root / "files" / digest / str(entry.get("file") or "")).is_file():
+                present.append(name)
+            else:
+                absent.append(name)
+                ctx.reason("store", f"third.{name}", f"{entry.get('file')} has no Maven coordinate and is not in the "
+                           f"Store; it came from {entry.get('source') or 'a source the Set does not name'}",
+                           "wb store import from a machine that has it")
+            continue
+        group, artifact, version = str(entry["module"]).split(":")
+        repository = str(entry.get("repository") or "").rstrip("/")
+        for kind, digest in sorted((entry.get("files") or {}).items()):
+            kept = root / "files" / digest
+            if kept.is_dir() and any(kept.iterdir()):
+                present.append(f"{name}:{kind}")
+                continue
+            # The Set keeps a file's digest, not its classifier: the kind names it for every kind but runtime.
+            problems = []
+            for classifier in dict.fromkeys(["" if kind == "runtime" else kind, "", kind]):
+                file_name = f"{artifact}-{version}{'-' + classifier if classifier else ''}.jar"
+                url = f"{repository}/{group.replace('.', '/')}/{artifact}/{version}/{file_name}"
+                if not platform._allowed(url, hosts):
+                    problems.append(f"{url} is on a host outside [modules.ci] store_hosts")
+                    break
+                ctx.progress("fetch", msg=f"third.{name} {kind}: {file_name}")
+                try:
+                    with tempfile.TemporaryDirectory(dir=root) as scratch:
+                        downloaded = Path(scratch) / file_name
+                        platform._download(ctx, url, digest, downloaded, hosts)
+                        store.put(root, downloaded, digest, pins)
+                    fetched.append(f"{name}:{kind}")
+                    break
+                except (EnvironmentProblem, OSError) as error:
+                    if ctx.cancelled.is_set():
+                        raise
+                    problems.append(str(error))
+            else:
+                problems = problems or ["no file name fits"]
+            if f"{name}:{kind}" not in fetched:
+                absent.append(f"{name}:{kind}")
+                ctx.reason("store", f"third.{name}", f"{kind} could not be fetched: {'; '.join(problems)}", None)
+    if absent:
+        ctx.finding(f"set {revision[:12]}: the Store still lacks {', '.join(absent)}"
+                    + (f"; fetched {', '.join(fetched)}" if fetched else ""))
+    else:
+        ctx.summary(f"set {revision[:12]}: the Store holds every third-party file"
+                    + (f"; fetched {', '.join(fetched)}" if fetched else " already"))
+    return {"set": revision, "fetched": fetched, "present": present, "absent": absent}
+
+
 THIRD_DIR = "third"  # beside the Store: <out>/third/<name>/ holds the JAR a third entry without a coordinate comes from
 
 

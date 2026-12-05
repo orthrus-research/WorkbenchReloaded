@@ -58,7 +58,7 @@ utility lands beside its kin: what a JAR contains is `jar.*`, a world on disk is
 |---|---|---|
 | `assets` | Assets and resource packs: content JSON generated from one manifest, reference blockstates copied from the client JAR into a pack complete but for its textures, and texture readability metrics. | `generate`, `blockstates`, `texture-metrics` |
 | `build` | Builds with receipts and reproducible archives. | `receipt`, `archive` |
-| `ci` | Run a project's checks, gate pushes on them, and keep commits clean. | `run`, `host-run`, `sandbox-run`, `gate`, `status`, `hook`, `actions`, `scrub`, `matrix`, `store-verify`, `store-export`, `store-import`, `land`, `reach`, `store-platform` |
+| `ci` | Run a project's checks, gate pushes on them, and keep commits clean. | `run`, `host-run`, `sandbox-run`, `gate`, `status`, `hook`, `actions`, `scrub`, `matrix`, `store-verify`, `store-refill`, `store-export`, `store-import`, `land`, `reach`, `store-platform` |
 | `content` | Content and data: modpack scripts, recipes and placement data, read without running the game. | `scripts`, `recipe-graph`, `placement` |
 | `drive` | Workload drivers: what a game session is made to do and see. Tours checked before a session plays them, camera paths made from keyframes and checked against the frames captured along them, and block galleries laid out for review. | `tour-lint`, `path`, `path-check`, `gallery`, `send` |
 | `frames` | Score captured frames: pass or fail against references, capture noise, wrong-view checks, and PSNR/SSIM quality (from Quadrature's frames.py). | `compare`, `measure`, `check`, `quality` |
@@ -99,9 +99,14 @@ Workbench is deployed on Linux, as one of two kinds (`[core.deployment] kind`), 
 | lab home, GPU lease | `~/.local/share/wb/lab` | `/var/lib/wb-host/<instance>/lab`; one lease for every GPU user in `/var/lib/wb-gpu` |
 | started by | the engine (`unless-stopped`) and a `systemd --user` unit for wb-host, in the desktop session | system units `wb-core@<instance>`, `wb-display@<instance>` (Xorg on the GPU, or Xvfb) and `wb-host@<instance>` |
 
-The engine is Docker as root (the host's network), rootless Docker (a port on loopback; its RootlessKit must let
-containers reach the host's loopback, `DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`), rootless Podman
-(the host's network, `keep-id`) or Docker Desktop. Only Docker as root has run end to end so far, with both kinds'
+A second instance name keeps another Workbench on the same machine apart: its compose project, its state volume
+(`<instance>-state`), its units and a server's folders.
+
+The engine is Docker as root (the host's network), rootless Docker (a port on loopback, reaching wb-host at
+RootlessKit's `10.0.2.2`; its RootlessKit must let containers reach the host's loopback,
+`DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`), rootless Podman (the host's network, `keep-id`) or
+Docker Desktop. `auto` asks Docker, then Podman, and each whether it runs rootless; `docker-rootless` and
+`podman-rootless` say so without asking. Only Docker as root has run end to end so far, with both kinds'
 lifecycles (a server's without its units installed); rootless Docker and Podman, an installed server and its
 headless Xorg display are written to their documentation and not yet run. `wb host install` shows what it would install for the kind, and
 `--yes` installs it; a server's units are root's (`sudo wb host install --yes`), with `[runner] display` and
@@ -228,6 +233,11 @@ for the other folders the container may read or write (mounted at `/mnt/<name>`)
 (`[paths.roots.out]`, a root's `container`, `[modules.ci] store`, `records` and `pin_cache`, `[modules.toolchain]
 pin_cache`) are still read for one release, each with a warning in `wb status`, `wb config show --local` and the
 daemon's log.
+
+A machine that has no use for some modules parks them: `[core.modules] park = ["render", "profile"]`. A parked
+module's manifest and config are still read, so a shared layer may configure it, but its commands are inactive, each
+naming the setting as its reason, a module that requires it is inactive with it, and its startup hook, its schedules
+and its host routines do not run. Nothing is removed: unparking it and `wb restart` bring it back.
 
 ## Game instances
 
@@ -358,7 +368,8 @@ approval. A settled envelope's `code` is the same number.
 
 ```sh
 python tests/run_all.py            # every suite; --quick skips the SDK and host suites
-python image/pins.py check         # image locks match image/pins.toml
+python image/pins.py check         # image locks match image/pins.toml and image/jdks.toml
+python image/pins.py refresh       # resolve the JDKs image/jdks.lock lacks (--update KEY: again)
 python schema/generate.py --check  # SDK envelope types match the schema
 wb build                           # docker build -f image/Dockerfile -t wb-core:dev .
 ```

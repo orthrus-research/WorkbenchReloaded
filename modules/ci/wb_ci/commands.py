@@ -168,15 +168,26 @@ def _host_repo(ctx: Context, name: str, repo: str) -> str:
     return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
 
 
+# The signals whose numbers Linux and macOS share, for naming one where this Python's own table lacks it.
+POSIX_SIGNALS = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 13: "SIGPIPE",
+                 14: "SIGALRM", 15: "SIGTERM"}
+
+
+def _signal_name(number: int) -> str | None:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return POSIX_SIGNALS.get(number)
+
+
 def exit_text(code: int | None) -> str:
-    """An exit code as a person reads it: a process ended by a signal by the signal's name, any other in decimal."""
+    """An exit code as a person reads it: a process ended by a signal (subprocess's -N) by the signal's name, any
+    other in decimal."""
     if code is None:
         return "no exit code"
     if code < 0:
-        try:
-            return f"ended by {signal.Signals(-code).name}"
-        except ValueError:
-            return f"ended by signal {-code}"
+        name = _signal_name(-code)
+        return f"ended by {name}" if name else f"ended by signal {-code}"
     return f"exit {code}"
 
 
@@ -450,6 +461,15 @@ def _close_to_steps(path: Path):
                 os.chmod(item, item.stat().st_mode & ~0o022)
 
 
+def _steps_run_folder(work: Path, steps) -> Path:
+    """The folder ``{run_dir}`` names to a run's steps when they run as its step user: one in the run's own folder of
+    the steps' area, its group's to write (2770), since the run's records folder stays Workbench's alone (a step that
+    could write there could change its logs and summary, or leave a link for Workbench to follow). The engine copies
+    what the steps leave in it into the records at the run's end (actions.keep_step_files); it goes with the tree."""
+    from wb_core import steps as step_users
+    return step_users.shared_folder(work / ".run", steps)
+
+
 def _remove_step_tree(path: Path, user: tuple[int, int] | None):
     """Removes a folder the run's steps wrote in: what this process may remove, then, as the step user, what a step
     kept to itself (a folder of its own made 700), then the rest."""
@@ -460,18 +480,21 @@ def _remove_step_tree(path: Path, user: tuple[int, int] | None):
 
 
 def _engine(ctx: Context, root: Path, jobs_file: Path, options: dict, env: dict, python: str,
-            names: tuple = STEP_ENV, identity: dict | None = None, step_user: tuple[int, int] | None = None) -> dict:
+            names: tuple = STEP_ENV, identity: dict | None = None, step_user: tuple[int, int] | None = None,
+            steps_run_dir: Path | None = None) -> dict:
     """The actions engine, as a library inside this job: its document, as ``actions run --json`` prints it. Nothing
     reaches it through this worker's environment: its steps start from ``names`` of that environment and ``env``, its
     ``{python}`` is ``python`` (the project's interpreter, which the steps still run under as processes of their own)
     and the set's identities come in ``identity``. Cancelling the job kills the running steps. ``step_user`` (uid, gid)
-    runs every step as that user (in the container: see _step_user)."""
+    runs every step as that user (in the container: see _step_user), and ``steps_run_dir`` is the folder ``{run_dir}``
+    names to them (_steps_run_folder)."""
     from wb_core.module import Cancelled
     base = {key: value for key, value in os.environ.items() if key.upper() in names}
     environ = {**base, **GIT_SAFE, **env, "PYTHONPATH": str(TOOLS_SRC)}
     try:
         return engine.execute(root, options["targets"], config=jobs_file, environ=environ, python=python,
                               identity=identity or {}, stop=ctx.cancelled, step_user=step_user,
+                              steps_run_dir=steps_run_dir,
                               **{k: v for k, v in options.items() if k != "targets"})
     except engine.Stopped:
         raise Cancelled() from None
@@ -893,6 +916,7 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
             home.mkdir(parents=True, exist_ok=True)
             os.chown(home, -1, steps.gid)
             os.chmod(home, 0o2770)
+        steps_run = _steps_run_folder(work, steps) if steps else None
         root, sha, worktree, config, pinned = (tree[k] for k in ("root", "commit", "worktree", "config", "pinned"))
         records = tree["records"]
         jobs_file = _jobs_copy(root, entry, records, work)
@@ -912,8 +936,11 @@ def run(ctx: Context, project: str, commit: str, workflow: str, jobs: list, if_n
         ctx.progress("jobs", msg=_options_text(options))
         step_env = {**prepared["env"], **({"HOME": str(home)} if home else {})}
         document = _engine(ctx, root, jobs_file, options, step_env, prepared["python"],
-                           identity=prepared["identity"], step_user=step_user)
+                           identity=prepared["identity"], step_user=step_user, steps_run_dir=steps_run)
         _failing_tails(ctx, (document.get("result") or {}).get("jobs") or {})
+        for message in document.get("messages") or []:
+            if message.get("level") == "warn":  # what the engine left out of the records, and the like
+                ctx.log.warning(str(message.get("text")))
         # The tree the run vouches for: the engine's record of it, or, when every check had passed already and the
         # engine ran nothing, the clone's.
         tested = (document.get("result") or {}).get("trees") or {}

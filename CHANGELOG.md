@@ -2,6 +2,86 @@
 
 ## 0.1.0 (unreleased)
 
+- The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
+  two deliveries at once; each saw no head and posted a check run, the gate completed the first, and GitHub showed
+  the second, queued for good, so a pull request the gate had passed stayed blocked. The head's row is now claimed
+  before the check run is posted, and a delivery that finds it claimed waits for that check run.
+- `ci.store-refill` (`store.refill`) fetches into the Store each third-party Maven file the Set names and the
+  Store lacks, by the SHA-256 the Set gives, and leaves the Set alone. A new machine's Store began without them
+  (only the landing that added an entry fetched it), so a check that needed one failed there for no reason of its
+  own. An entry with no coordinate that is absent is a finding that names where the file came from.
+- `wb work finish` judges a branch by the remote as it is now, and by every branch there: it fetches first, and a
+  branch that a remote branch other than the default holds (a pull request merged into a set line) is deleted as
+  merged. Python's `__pycache__` folders are scratch, like build output, and no longer keep a member.
+- A `github.runner` round whose verdict was not success settles as a finding, not ok, so a failed gate shows in
+  the job list by its outcome.
+- The MCP server says when a deploy has replaced the release it started from. The daemon refused its requests with
+  "run wb deploy" while its verbs still ran on the old code; both now say to reconnect the server.
+- `[modules.github] key` may start with `~`: `github.runner-key` and `github.runner` expand it to the user's home.
+  They took it as written before, and since a host job runs in a run folder of its own, the key was made inside that
+  folder and the next round found none. A key path that is still relative is refused.
+- The commit scrub lets more ordinary text through and catches more slips. Through: a built-in trailer such as
+  `Created-By:` is attribution in a commit message only, not in a file (a JAR manifest); a lower-case drive letter is
+  a path only before two folders, and no drive letter follows a backslash, so a time pattern in a regular expression
+  or an escape after a word is not a path; a scaled image's file name, a Java member reference in mixed case and git's
+  SSH user are not addresses; a file whose start is not UTF-8 text is skipped like one with a NUL; a name under the
+  new rules key `attribution-given-names` (a tool named like a person) credits an author or committer only as the
+  whole name or the address's user or domain, while `attribution-names` still credits as a word anywhere. Caught: the
+  `scrub: allow` marker waives local paths and addresses only, never attribution, denied text or a personal term; the
+  pre-commit hook checks the author and committer the commit will name, so a wrong identity stops at the commit rather
+  than at the push; `noreply` is allowed only as the user or a domain label of an address. A rules pattern that is not
+  a regular expression is named instead of failing every hook.
+- A check whose steps write in `{run_dir}` passes in the container on Linux. The run's records folder is Workbench's,
+  and the steps run as a step user that cannot write in it, so such a step failed (Riven's `regional-store` and
+  `regional-bake`: AccessDenied); Docker Desktop's file sharing never enforced the modes, so Windows hid it. `ci.run`
+  now gives each run's steps a folder of their own beside the trees (`.run`, 2770 to the run's group), `{run_dir}`
+  names it to them, and the engine copies what they leave there into the records at the end of the run (a folder
+  named after a job into that job's folder): folders and plain files only, never through a link, never over a file
+  the records have, and never to the summary or a job's artifacts; what it leaves out (also a folder a step closed
+  to itself, such as a 700 temporary folder) `wb check` shows as a warning.
+  The records stay closed to steps, so no step can change a run's summary or plant a link there for Workbench to
+  follow.
+- A step that ends within milliseconds has a peak memory again. The sampler's first full sample reads every process
+  on the machine and took longer than such a step lives (8 ms against 6 ms for a `python -c`, on a Linux host with 600
+  processes), so on Linux the step had exited, and its memory gone, before anything was read: 97 quick steps in 100
+  had no `peakRssBytes`, and `test_ci` failed on the missing key about one run in four. For its first half second the
+  sampler now reads only the step's own process, every 2 ms, and then samples the whole tree as before; the empty
+  resident set a process has the instant it starts is not taken as a reading.
+- A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
+  Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
+  lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
+  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root, Desktop or in
+  WSL, rootless Docker, or Podman, rootless or not). A machine that sets none is generated exactly as before: same
+  project, volume, labels, environment and host-runner places. The host runner's address in the compose file now
+  takes `[runner] port`; wb-host accepts rootless Docker's `10.0.2.2` as a Host name and hands a routine the
+  deployment's instance and engine, so `ci.sandbox-run` finds that instance's image with that engine's CLI. Only
+  Docker as root has run; the rootless engines and Podman follow their documentation.
+- JDKs are provisioned, not pinned by hand. `image/jdks.toml` says which JDKs the image and rentals carry, for which
+  platforms (`linux-x64`, `linux-aarch64`) and from which vendor; `python image/pins.py refresh` resolves what
+  `image/jdks.lock` lacks through the vendor's own metadata and writes it, one build per key and platform with its
+  vendor, version, URL and SHA-256, and `check` holds the lock to the policy offline. A build the lock holds is kept
+  unless `--update` names its key, and a new platform of a key gets the same Temurin release, so x64 and aarch64 run
+  one build. Temurin comes first; Amazon Corretto is a fallback a key must declare, taken only where Temurin has no
+  build, said each time, and downloaded and hashed before it is locked (its link and checksum are two answers).
+  `orthrus-jdk resolve` and `install` (`toolchain.jdk`) do the same for one build, installing it checked under a JDK
+  root such as `~/.jdks`. The image installs the lock's builds for the architecture it is built for, and the lock
+  now holds aarch64 builds of every key, the same releases as before on x64. Workbench's JDK lookup reads a
+  `corretto-` folder and gives a key to Temurin before another vendor, since a project pinning
+  `JvmVendorSpec.ADOPTIUM` (OrthLib) needs Temurin's build.
+- A machine parks the modules it has no use for: `[core.modules] park = [...]`. A parked module's manifest and
+  config are still read (so a shared layer may configure it), but its commands are inactive with the setting as
+  their reason, a module that requires it is inactive with it, its startup hook and schedules do not run (a schedule
+  is passed over with one line in the log, not an error each round), and the host runner refuses its routines,
+  reading the config again first so unparking it needs no runner restart. A name the release lacks is a warning; a
+  change to the list needs `wb restart`, since startup hooks run only at start.
+- Seven defects a Linux host showed, found running the suite and an instance there: `bin/wb` is committed
+  executable (it was `100644`, so every unit, shim, hook and MCP entry that ran it was refused on Linux); the
+  entrypoint gives every folder it makes in an rw root to Workbench's user, not only the last (`mkdir -p` left the
+  ones between root's, in the user's own root); the tools adapter refuses a POSIX path under no root unless it is the
+  image's read-only `/opt`, so a caller can no longer name the state, the config or a secret; a negative exit code
+  outside Windows is the signal that ended the process ("ended by SIGKILL"), never a Windows start that failed and is
+  tried again; `wb up` makes the host runner's token, so a core started before its runner has it; the sandbox keeps
+  logs in name order, whatever the filesystem lists first; and the `pythonw` test runs on Windows only.
 - `wb deploy --commit` runs its host suite against the clone's own code: `bin/wb` puts the checkout's `sdk`, `core`
   and `host` on `PYTHONPATH`, and the clone's suite inherited them, so with the checkout on another branch its
   client-daemon tests refused the version they found and the deploy was refused.

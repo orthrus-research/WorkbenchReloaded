@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,10 @@ class Config:
     # (uid, gid) or (uid, gid, group): run each step as this user, with no capabilities and no way to gain one
     # (see ``step_prefix``).
     step_user: tuple[int, ...] | None = None
+    # The folder ``{run_dir}`` names to the steps when it is not the run's own: one the step user may write in, when the
+    # run's folder is this process's alone. What the steps leave there is copied into the run's folder at its end
+    # (``keep_step_files``).
+    steps_run_dir: Path | None = None
 
     @property
     def env(self) -> Any:
@@ -403,11 +408,12 @@ def _console_python() -> str:
 
 def placeholders(config: Config, run_id: str) -> dict[str, Any]:
     """Values for ``{name}`` in steps: python, run_id, run_dir, root, each repository by name,
-    each interpreter, ``env.NAME`` and the ``[placeholders]`` table, in that order."""
+    each interpreter, ``env.NAME`` and the ``[placeholders]`` table, in that order. ``run_dir`` is the run's folder, or
+    the folder the steps write in for it when the caller gives one (``Config.steps_run_dir``)."""
     values: dict[str, Any] = {
         "python": config.python or _console_python(),
         "run_id": run_id,
-        "run_dir": str(config.runs / run_id),
+        "run_dir": str(config.steps_run_dir or config.runs / run_id),
         "root": str(config.root),
         "env": Environment(config.environ),
     }
@@ -1203,6 +1209,68 @@ def run_jobs(
         raise Stopped("the run was stopped")
 
 
+def keep_step_files(source: Path, target: Path, reserved: Iterable[str] = ()) -> list[str]:
+    """Copies into the run's folder ``target`` what the steps left in ``source``, the folder ``{run_dir}`` named to them
+    (``Config.steps_run_dir``), and says what it left out and why. The run's folder stays this process's alone, so a
+    step can neither change its logs and summary nor plant a link there for this process to follow. Nothing is followed
+    on the way either: each folder and file is opened inside the folder already open and never through a link
+    (O_NOFOLLOW), and only folders and plain files are copied. A folder the run's folder already has (a job's, which a
+    step may name after its job) is copied into; a file it already has is never replaced, and nothing is copied to a
+    path named in ``reserved`` (relative, with /: the summary, each job's artifacts). Linux only: it is used where
+    steps run as a user of their own."""
+    left: list[str] = []
+    reserved = set(reserved)
+    no_follow, directory = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
+
+    def copy(folder: int, into: Path, shown: str) -> None:
+        with os.scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries)
+        for name in names:
+            label, destination = shown + name, into / name
+            try:
+                if label in reserved:
+                    left.append(f"{label}: the run keeps its own {name} there")
+                    continue
+                mode = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+                ours = os.lstat(destination).st_mode if os.path.lexists(destination) else None
+                if ours is not None and not (stat.S_ISDIR(mode) and stat.S_ISDIR(ours)):
+                    left.append(f"{label}: the run's folder has its own {name}")
+                    continue
+                if stat.S_ISDIR(mode):
+                    inner = os.open(name, os.O_RDONLY | directory | no_follow, dir_fd=folder)
+                    try:
+                        if ours is None:
+                            destination.mkdir()
+                        copy(inner, destination, label + "/")
+                    finally:
+                        os.close(inner)
+                elif stat.S_ISREG(mode):
+                    # O_NONBLOCK: what was swapped for a fifo since the stat fails the check below instead of hanging
+                    handle = os.open(name, os.O_RDONLY | no_follow | os.O_NONBLOCK, dir_fd=folder)
+                    with os.fdopen(handle, "rb") as reader:
+                        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+                            left.append(f"{label}: not a plain file")
+                            continue
+                        with destination.open("xb") as writer:
+                            shutil.copyfileobj(reader, writer)
+                else:
+                    left.append(f"{label}: a link or something other than a file or folder, never followed")
+            except OSError as error:
+                left.append(f"{label}: {error.strerror or error}")
+
+    try:
+        top = os.open(source, os.O_RDONLY | directory | no_follow)
+    except FileNotFoundError:
+        return left
+    except OSError as error:
+        return [f"{source}: {error.strerror or error}"]
+    try:
+        copy(top, target, "")
+    finally:
+        os.close(top)
+    return left
+
+
 def new_run(runs: Path, run_id: str | None = None) -> tuple[str, Path]:
     """A run id and its folder, made here. Making the folder is what claims the id, so two runs
     in one records folder never share one and need no lock. A caller's id (a Workbench job id)
@@ -1598,6 +1666,10 @@ def _run(config: Config, args: argparse.Namespace, out: Output) -> int:
     finally:
         for name in order:
             results.setdefault(name, {"status": "skipped", "reason": "interrupted"})
+        if config.steps_run_dir is not None:
+            reserved = ["summary.json", *(f"{job}/artifacts" for job in config.jobs)]
+            for reason in keep_step_files(config.steps_run_dir, run_dir, reserved):
+                out.warn(f"left out of the run's folder: {reason}")
         summary = {
             "schema": SUMMARY_SCHEMA,
             "runId": run_id,
@@ -1708,6 +1780,7 @@ def execute(
     identity: dict[str, Any] | None = None,
     stop: threading.Event | None = None,
     step_user: tuple[int, ...] | None = None,
+    steps_run_dir: Path | None = None,
     if_needed: bool = False,
     keep_going: bool = False,
     dry_run: bool = False,
@@ -1725,13 +1798,15 @@ def execute(
     WB_JDK_IDENTITY, WB_USES_IDENTITY and WB_TOOLS_ROOTS. When ``stop`` is set the running
     steps are killed and ``Stopped`` is raised after the run's summary is written; KeyboardInterrupt is not caught.
     Steps still run as processes of their own; only the engine runs in the caller. ``step_user`` (uid, gid) runs
-    every step as that user (``step_prefix``)."""
+    every step as that user (``step_prefix``). ``steps_run_dir`` is what ``{run_dir}`` names to the steps when the
+    run's folder is not theirs to write (a step user's): what they leave there is copied into it at the run's end."""
     out = Output("actions", True, io.StringIO(), io.StringIO())
     out.command = "run"
     try:
         loaded = load(root.resolve(), config, environ=environ)
         # The caller names the step user and the environment here, whatever this process's ORTHRUS_STEP_USER says.
         loaded.python, loaded.identity, loaded.stop, loaded.step_user = python, identity, stop, step_user
+        loaded.steps_run_dir = steps_run_dir
         loaded.environ = environ
         if runs is not None:
             loaded.runs = runs

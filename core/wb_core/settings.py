@@ -42,8 +42,16 @@ CORE = {
         "instance": {"type": "string", "default": "wb",
                      "summary": "the name that keeps two Workbenches on one machine apart: compose project, state "
                                 "volume, units and folders"},
-        "engine": {"type": "enum", "values": ["auto", "docker", "podman", "docker-desktop"], "default": "auto",
-                   "summary": "the container engine; auto asks docker, then podman (rootless is asked of it)"},
+        "engine": {"type": "enum", "values": ["auto", "docker", "docker-rootless", "docker-desktop", "podman",
+                                              "podman-rootless"], "default": "auto",
+                   "summary": "the container engine; auto asks docker, then podman, and each whether it runs "
+                              "rootless; a -rootless name says so itself"},
+    },
+    "modules": {
+        "park": {"type": "list", "items": "string", "default": [],
+                 "summary": "modules this machine does not run: their manifests and config are still read, but their "
+                            "commands are inactive, their startup hooks and schedules do not run and the host runner "
+                            "refuses their routines; a change needs a restart"},
     },
     "budget": {
         "cpu_cores": {"type": "float", "optional": True, "min": 0.5},
@@ -60,7 +68,7 @@ CORE = {
     },
     "image": {
         "name": {"type": "string", "default": "wb-core:dev"},
-        "volume": {"type": "string", "default": "wb-state"},
+        "volume": {"type": "string", "default": "", "summary": "empty: <instance>-state, wb-state for the default"},
         "tools": {"type": "list", "items": "string", "default": [],
                   "summary": "optional tools built into the image (image/pins.toml [tool.<name>]); wb build installs them"},
     },
@@ -194,6 +202,11 @@ class Settings:
     warnings: list[str] = field(default_factory=list)  # old keys still read, each with what replaced it
 
     @property
+    def parked(self) -> set[str]:
+        """The modules this machine does not run ([core.modules] park)."""
+        return set((self.core.get("modules") or {}).get("park") or [])
+
+    @property
     def state_dir(self) -> Path:
         if os.environ.get("WB_STATE_DIR"):
             return Path(os.environ["WB_STATE_DIR"])
@@ -272,6 +285,8 @@ def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
     if not runner["lab_home"]:
         runner["lab_home"] = str(found.lab_home())
     if not runner["token_file"]:
+        # Where `wb up` makes the host token: the run folder of this config folder, wherever that is (WB_CONFIG), so
+        # the runner reads the token the core mounts and never another folder's.
         folder = Path(config.folder) if config.folder else wbconfig.default_folder()
         runner["token_file"] = str(found.run_folder(folder) / "host.token")
     gpu = found.gpu_folder()
@@ -334,9 +349,16 @@ def resolve(config: wbconfig.Config, module_schemas: dict[str, dict] | None = No
         modules["ci"]["projects_root"] = workspace["root"]  # the one place relative repos resolve from
     lab = check_lab(values.get("lab"), config)
     _out_folders(config, roots, modules)
+    warnings = wbconfig.deprecations(config)
+    if module_schemas:
+        # A name this release does not have (misspelt, or a module a newer release adds) parks nothing: said, not
+        # refused, so a shared layer can park a module older releases lack.
+        warnings += [f"{_where(config, 'core.modules.park')}[core.modules] park names {name}, which this release "
+                     "does not have; it is passed over"
+                     for name in core["modules"]["park"] if name not in module_schemas]
     return Settings(config=config, core=core, roots=roots, secrets=secrets, schedules=schedules,
                     modules=modules, runner=runner, workspace=workspace, lab=lab, paths=paths,
-                    warnings=wbconfig.deprecations(config))
+                    warnings=warnings)
 
 
 def _out_folders(config: wbconfig.Config, roots: list[Root], modules: dict[str, dict]) -> None:

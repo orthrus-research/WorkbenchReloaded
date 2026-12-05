@@ -16,7 +16,16 @@ from pathlib import Path
 from .manifest import VOLATILE, Command, Module
 from .settings import Settings
 
-_JDK_NAME = re.compile(r"^(?:jdk-?|temurin-?|zulu-?)?(\d+)(?:[.\-+_][\w.+\-]*)?$", re.I)
+_JDK_NAME = re.compile(r"^(?:jdk-?|temurin-?|corretto-?|zulu-?)?(\d+)(?:[.\-+_][\w.+\-]*)?$", re.I)
+# When two folders give one key (temurin-26... and corretto-26...), the first in this order takes it: Temurin, which
+# a project pinning its toolchain vendor (JvmVendorSpec.ADOPTIUM) needs, then a bare jdk-, then the rest.
+_VENDOR_ORDER = ("temurin", "jdk")
+
+
+def _preferred(home: Path) -> tuple:
+    name = home.name.lower()
+    rank = next((i for i, prefix in enumerate(_VENDOR_ORDER) if name.startswith(prefix)), len(_VENDOR_ORDER))
+    return rank, name
 
 
 def find_jdks(settings: Settings) -> dict[str, str]:
@@ -29,7 +38,7 @@ def find_jdks(settings: Settings) -> dict[str, str]:
     for root in roots:
         if not root.is_dir():
             continue
-        for home in sorted(root.iterdir()):
+        for home in sorted(root.iterdir(), key=_preferred):
             java = home / "bin" / "java"
             if not java.exists():
                 continue
@@ -102,7 +111,7 @@ class Checker:
                 if shutil.which(n) is None]
 
     def _jdk(self, versions, module):
-        return [Reason("jdk", str(v), f"JDK {v} is not available", "add it to image/pins.toml")
+        return [Reason("jdk", str(v), f"JDK {v} is not available", "add it to image/jdks.toml and run `python image/pins.py refresh`")
                 for v in versions if str(v) not in self.jdks]
 
     def _config(self, keys, module):
@@ -150,6 +159,9 @@ class Checker:
 
     def activation(self, module: Module, command: Command, *, volatile: bool) -> Activation:
         reasons, warnings = [], []
+        if module.name in self.settings.parked:
+            reasons.append(Reason("parked", module.name, f"module {module.name} is parked on this machine",
+                                  f"remove {module.name} from [core.modules] park and restart"))
         requires = merged_requires(module, command)
         if "host" in command.runs_on and command.runs_on == ["host"]:
             requires.setdefault("host", True)

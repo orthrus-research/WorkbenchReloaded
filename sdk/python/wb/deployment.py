@@ -25,7 +25,9 @@ A deployment has three parts:
   not yet run: 10.0.2.2 is the host address RootlessKit's slirp4netns network documents, assumed, not observed.
 
 The kind and instance come from ``[core.deployment]`` (``WB_KIND`` and ``WB_INSTANCE`` win); the engine is found by
-asking the CLIs, unless ``[core.deployment] engine`` or ``WB_ENGINE`` names one.
+asking the CLIs, unless ``[core.deployment] engine`` or ``WB_ENGINE`` names one (ENGINE_NAMES). A plain name
+(``docker``, ``podman``) still asks that engine whether it runs rootless; ``docker-rootless`` and
+``podman-rootless`` say so themselves, and nothing is asked.
 """
 
 from __future__ import annotations
@@ -40,11 +42,13 @@ from pathlib import Path
 
 KINDS = ("workstation", "server")
 ENGINES = ("docker", "podman", "docker-desktop")
+# What [core.deployment] engine and WB_ENGINE may say: an engine, or one said to run rootless.
+ENGINE_NAMES = ("auto", "docker", "docker-rootless", "docker-desktop", "podman", "podman-rootless")
 INSTANCE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 DEFAULT_INSTANCE = "wb"
 ROOTLESS_HOST = "10.0.2.2"  # the host as RootlessKit's slirp4netns network documents it (not yet run)
 SERVER_CONFIG = Path("/etc/wb")
-GPU_GROUP_FOLDER = Path("/var/lib/wb-gpu")  # the server's one GPU lease and lanes, shared by every GPU user
+GPU_FOLDER = Path("/var/lib/wb-gpu")  # the server's one GPU lease and lanes, shared by every GPU user
 
 
 class DeploymentError(Exception):
@@ -164,7 +168,7 @@ class Deployment:
 
     def gpu_folder(self) -> Path | None:
         """The GPU lease's folder when the machine shares it (a server); None: under the lab home."""
-        return GPU_GROUP_FOLDER if self.server else None
+        return GPU_FOLDER if self.server else None
 
     def token_mode(self) -> int:
         """The token's mode: the user's alone on a workstation; on a server the ``wb`` group's clients read it too."""
@@ -184,12 +188,23 @@ def _ask(argv: list[str], timeout: float = 20) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def engine_named(name: str) -> Engine:
+    """The engine a [core.deployment] engine value names (not auto), asking it nothing: rootless only when the name
+    says so."""
+    if name == "auto" or name not in ENGINE_NAMES:
+        raise DeploymentError(f"engine {name!r}: one of {', '.join(ENGINE_NAMES)}")
+    rootless = name.endswith("-rootless")
+    return Engine(name.removesuffix("-rootless"), rootless)
+
+
 def detect_engine(name: str = "auto") -> Engine:
     """The engine named (``WB_ENGINE`` wins), else the one this machine has: docker if its CLI answers, else podman.
-    Rootless is asked of the engine itself."""
+    Rootless is asked of the engine itself, unless the name says it."""
     name = os.environ.get("WB_ENGINE") or name or "auto"
-    if name not in ("auto", *ENGINES):
-        raise DeploymentError(f"engine {name!r}: one of auto, {', '.join(ENGINES)}")
+    if name not in ENGINE_NAMES:
+        raise DeploymentError(f"engine {name!r}: one of {', '.join(ENGINE_NAMES)}")
+    if name.endswith("-rootless"):
+        return engine_named(name)
     if name in ("auto", "docker", "docker-desktop") and (name != "auto" or shutil.which("docker")):
         info = _ask(["docker", "info", "--format", "{{json .}}"])
         try:
@@ -217,20 +232,34 @@ def named(kind: str = "workstation", instance: str = DEFAULT_INSTANCE, engine: E
                       os.environ.get("WB_INSTANCE") or instance or DEFAULT_INSTANCE, engine or Engine("docker"))
 
 
-def engine_cli() -> list[str]:
-    """The engine's CLI without asking the engine anything: WB_ENGINE's, else docker's when it is on PATH, else
-    podman's. For what only runs the CLI (the sandbox), whose arguments the two take alike."""
-    named = os.environ.get("WB_ENGINE")
-    if named and named != "auto":
-        return Engine(named).command
+def _table(config) -> dict:
+    core = (getattr(config, "values", None) or {}).get("core") or {}
+    return core.get("deployment") or {}
+
+
+def engine_cli(config=None) -> list[str]:
+    """The engine's CLI without asking the engine anything: the one WB_ENGINE or [core.deployment] engine names (the
+    config read here when none is given), else docker's when it is on PATH, else podman's. For what only runs the
+    CLI (the sandbox, an image build and inspect, a backup), whose arguments the two take alike; rootless or not,
+    the CLI is the same."""
+    name = os.environ.get("WB_ENGINE")
+    if not name:
+        if config is None:
+            from . import config as wbconfig
+            try:
+                config = wbconfig.load()
+            except Exception:  # noqa: BLE001 - a config that does not load names no engine; the default stands
+                config = None
+        name = str(_table(config).get("engine") or "auto")
+    if name != "auto":
+        return engine_named(name).command
     return ["docker"] if shutil.which("docker") or not shutil.which("podman") else ["podman"]
 
 
 def of(config, engine: Engine | None = None) -> Deployment:
     """The deployment a config folder describes; the environment's WB_KIND, WB_INSTANCE and WB_ENGINE win. The engine
     is asked for only when ``engine`` is not given."""
-    core = (getattr(config, "values", None) or {}).get("core") or {}
-    table = core.get("deployment") or {}
+    table = _table(config)
     return named(table.get("kind") or "workstation", table.get("instance") or DEFAULT_INSTANCE,
                  engine or detect_engine(str(table.get("engine") or "auto")))
 

@@ -251,13 +251,7 @@ def engine_command(config: wbconfig.Config | None = None) -> list[str]:
     """The CLI of this machine's engine: the one [core.deployment] engine names, else the one on PATH. Nothing is
     asked of the engine; only ``up`` needs to know how it runs (rootless or not)."""
     from . import deployment as deployments
-    try:
-        named = str((config if config is not None else wbconfig.load()).get("core.deployment.engine") or "auto")
-    except wbconfig.ConfigError:
-        named = "auto"
-    if named != "auto" and not os.environ.get("WB_ENGINE"):
-        return deployments.Engine(named).command
-    return deployments.engine_cli()
+    return deployments.engine_cli(config)
 
 
 def check_engine(deployment):

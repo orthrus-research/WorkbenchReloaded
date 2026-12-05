@@ -21,6 +21,23 @@ from wb_host.runner import HostServer, Runner  # noqa: E402
 
 
 class Refresh(unittest.TestCase):
+    def test_a_parked_modules_routine_is_refused_and_unparking_needs_no_restart(self):
+        import copy
+        from unittest import mock
+        lab = Path(tempfile.mkdtemp(prefix="wb-lab-"))
+        probe = Daemon(f"[runner]\nlab_home = '{lab}'\n[core.modules]\npark = ['selftest']\n")
+        probe.hub.close()
+        parked = probe.settings
+        unparked = copy.copy(parked)
+        unparked.core = {**parked.core, "modules": {"park": []}}
+        stamps = iter([("a",), ("a",), ("b",)])
+        runner = Runner(parked, probe.modules, reload=lambda: unparked, stamp=lambda: next(stamps), log=lambda _: None)
+        with self.assertRaises(KeyError) as refused:
+            runner.start("selftest.host-echo", {})
+        self.assertIn("parked", str(refused.exception))
+        with mock.patch.object(runner, "_run"):  # the config changed: the routine is the runner's again
+            self.assertTrue(runner.start("selftest.host-echo", {}).startswith("r_"))
+
     def test_a_config_edit_reaches_the_next_run_without_a_restart(self):
         import dataclasses
         lab = Path(tempfile.mkdtemp(prefix="wb-lab-"))

@@ -230,6 +230,83 @@ class PlatformValues(Fetch):
             self.resolve("jdk.26", "latest")
 
 
+class Refill(unittest.TestCase):
+    """store.refill: the Maven files the Set's third entries name and the Store lacks are fetched by SHA-256; the
+    Set does not move, and a file with no coordinate that is absent is a finding."""
+
+    def setUp(self):
+        from wb_ci import land, platform
+        self.land, self.platform = land, platform
+        self.folder = tempfile.TemporaryDirectory()
+        base = Path(self.folder.name)
+        self.store = base / "out" / "store"
+        self.store.mkdir(parents=True)
+        repo = "https://maven.example.org"
+        self.bodies = {f"{repo}/org/lib/thing/1.0/thing-1.0.jar": b"runtime jar",
+                       f"{repo}/org/lib/thing/1.0/thing-1.0-dev.jar": b"dev jar"}
+        digests = {url: hashlib.sha256(body).hexdigest() for url, body in self.bodies.items()}
+        self.third = {"thing": {"module": "org.lib:thing:1.0", "repository": repo, "licence": "MIT", "files": {
+            "runtime": digests[f"{repo}/org/lib/thing/1.0/thing-1.0.jar"],
+            "dev": digests[f"{repo}/org/lib/thing/1.0/thing-1.0-dev.jar"]}}}
+        self.revision = "b" * 40
+        self.asked = []
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def export(self, third):
+        base = Path(self.folder.name)
+        doc = {"schema": 1, "projects": {}, "third": third, "holds": {}, "doctor": {}, "platform": {}}
+        setfile.export(base / "out" / "sets", self.revision, setfile.dump(doc))
+        setfile.write_head(base / "out" / "sets", self.revision)
+        return setfile.dump(doc)
+
+    def context(self):
+        base = Path(self.folder.name)
+        return Context({"job": "direct", "command": "ci.store-refill", "module": "ci", "work": str(base / "work"),
+                        "out": str(base / "job-out"),
+                        "module_config": {"store": str(self.store), "store_hosts": ["maven.example.org"],
+                                          "pin_cache": str(base / "pins")}}, lambda *a, **k: None)
+
+    def serve(self, url, hosts=()):
+        self.asked.append(url)
+        if url not in self.bodies:
+            raise EnvironmentProblem(f"{url}: HTTP 404")
+        return io.BytesIO(self.bodies[url])
+
+    def test_what_the_store_lacks_is_fetched_once_and_the_set_stays(self):
+        before = self.export(self.third)
+        with mock.patch.object(self.platform, "_open", self.serve):
+            ctx = self.context()
+            done = self.land.store_refill(ctx)
+            self.assertEqual(done["fetched"], ["thing:dev", "thing:runtime"])
+            self.assertEqual(done["absent"], [])
+            self.assertEqual(ctx.outcome, "ok")
+            for url, body in self.bodies.items():
+                kept = self.store / "files" / hashlib.sha256(body).hexdigest() / url.rsplit("/", 1)[1]
+                self.assertEqual(kept.read_bytes(), body)
+            asked = len(self.asked)
+            again = self.land.store_refill(self.context())
+            self.assertEqual((again["fetched"], again["present"]), ([], ["thing:dev", "thing:runtime"]))
+            self.assertEqual(len(self.asked), asked)  # nothing is asked for twice
+        base = Path(self.folder.name)
+        self.assertEqual(setfile.read_head(base / "out" / "sets"), self.revision)
+        self.assertEqual(setfile.dump(setfile.read_export(base / "out" / "sets", self.revision)), before)
+
+    def test_other_bytes_and_a_file_with_no_coordinate_are_findings(self):
+        third = {**self.third, "dropped": {"file": "dropped-1.jar", "sha256": "c" * 64, "source": "a download page",
+                                           "licence": "MIT"}}
+        third["thing"] = {**third["thing"], "files": {"runtime": "d" * 64}}
+        self.export(third)
+        with mock.patch.object(self.platform, "_open", self.serve):
+            ctx = self.context()
+            done = self.land.store_refill(ctx)
+        self.assertEqual(done["absent"], ["dropped", "thing:runtime"])
+        self.assertEqual(ctx.outcome, "finding")
+        self.assertFalse((self.store / "files" / ("d" * 64)).exists())
+        self.assertTrue(any("a download page" in reason["detail"] for reason in ctx.reasons))
+
+
 class Plugins(unittest.TestCase):
     """The Set's packed plugins go into the Store's plugins folder once, by logic id, never replaced."""
 

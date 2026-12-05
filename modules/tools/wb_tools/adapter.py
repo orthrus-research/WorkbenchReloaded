@@ -57,6 +57,7 @@ SYSTEM = ("/opt",)  # what the image itself holds, read-only: its JDKs and Workb
 
 
 def _system(path: str) -> bool:
+    """Whether ``path`` is under SYSTEM, naming no parent folder."""
     from wb_core.paths import under
     return ".." not in path.split("/") and any(under(path, folder) is not None for folder in SYSTEM)
 

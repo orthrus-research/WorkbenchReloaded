@@ -92,6 +92,35 @@ class Work(unittest.TestCase):
         self.assertNotIn("--delete", out)  # it was never pushed, so there is no remote copy to delete
         self.assertFalse((topic / ".set").exists())  # the Work's revision goes with its last member
 
+    def test_finish_passes_over_python_caches_and_judges_the_branch_by_the_remote_as_it_is_now(self):
+        self.wb("start", "fix/two", "demo")
+        topic = self.root / "work" / "fix-two"
+        member = topic / "demo"
+        (member / "b.txt").write_text("b\n", encoding="utf-8")
+        git(member, "add", "-A")
+        git(member, "commit", "-q", "-m", "two")
+        (member / "pkg" / "__pycache__").mkdir(parents=True)
+        (member / "pkg" / "__pycache__" / "m.pyc").write_text("cache", encoding="utf-8")
+        # Merged on the remote since this clone last fetched, and into a branch that is not the default.
+        git(self.root / "remote.git", "fetch", "-q", str(self.repo), "fix/two:line")
+        code, out, _ = self.wb("finish", where=topic)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(member.exists())
+        self.assertIn("is in origin/line, so it was deleted here", out)
+
+    def test_finish_keeps_a_branch_no_remote_branch_holds(self):
+        self.wb("start", "fix/three", "demo")
+        topic = self.root / "work" / "fix-three"
+        member = topic / "demo"
+        (member / "c.txt").write_text("c\n", encoding="utf-8")
+        git(member, "add", "-A")
+        git(member, "commit", "-q", "-m", "three")
+        git(member, "push", "-q", "origin", "fix/three")  # its own remote copy does not make it merged
+        code, out, _ = self.wb("finish", where=topic)
+        self.assertEqual(code, 0, out)
+        self.assertIn("so it was kept", out)
+        self.assertTrue(git(self.repo, "rev-parse", "--verify", "fix/three"))
+
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"
         git(self.repo, "worktree", "add", "-q", "-b", "topic/x", str(hand), "origin/main")

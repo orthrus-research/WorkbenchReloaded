@@ -394,8 +394,8 @@ class Tools:
     """The tools' behaviour. ``client`` makes a Workbench client for one call (the daemon's token changes when it
     restarts, so none is kept), and ``runner`` runs the CLI for ``cli``."""
 
-    def __init__(self, client=Client, runner=None):
-        self._client, self._runner = client, runner or run_cli
+    def __init__(self, client=Client, runner=None, replaced=None):
+        self._client, self._runner, self._replaced = client, runner or run_cli, replaced or replaced_by_a_deploy
 
     def call(self, name: str, arguments: dict, call: Call) -> Answer | Ask:
         tool = next((tool for tool in TOOLS if tool["name"] == name), None)
@@ -405,10 +405,17 @@ class Tools:
         if problem:
             return Answer(f"{name}: {problem}", error=True)
         try:
-            return getattr(self, "_" + name)(arguments, call)
+            answer = getattr(self, "_" + name)(arguments, call)
         except WbError as error:
+            stale = self._replaced()
+            if stale and error.status == 409:
+                return Answer(f"wb: {stale}", error=True)
             reach = "" if error.status is not None else "  (start the daemon in a terminal: wb up)"
             return Answer(f"wb: {error}{reach}", error=True)
+        stale = self._replaced() if name == "cli" else None
+        if stale and isinstance(answer, Answer):
+            answer.text += f"\nwb: {stale}"
+        return answer
 
     # -- reading ---------------------------------------------------------------------------------------------------
     def _commands(self, args, call) -> Answer:
@@ -738,6 +745,23 @@ def _head(text: str, limit: int = TEXT_LIMIT) -> str:
 
 def _tail(text: str, limit: int = TEXT_LIMIT) -> str:
     return text if len(text) <= limit else f"... ({len(text) - limit} earlier characters not shown)\n" + text[-limit:]
+
+
+def replaced_by_a_deploy() -> str | None:
+    """What to say when a deploy has put another release in service than the one this server started from, else
+    None (also for a server that runs a checkout). The server cannot swap itself: the daemon refuses its requests
+    as another release's, while a verb still runs with the old code."""
+    own = Path(__file__).resolve().parents[3]
+    try:
+        from . import config as wbconfig
+        from . import releases
+        current = releases.current(wbconfig.load()).resolve()
+    except Exception:  # noqa: BLE001 - no config or no release: nothing to compare
+        return None
+    if own == current or own.parent != current.parent:
+        return None
+    return (f"this server runs release {own.name} and a deploy has put {current.name} in service: reconnect the wb "
+            "MCP server (in Claude Code: /mcp) so that it starts from the release in service")
 
 
 def run_cli(words: list[str], cwd: str | None, seconds: float, call: Call,
