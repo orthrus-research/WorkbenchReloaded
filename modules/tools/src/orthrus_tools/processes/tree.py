@@ -7,6 +7,13 @@ the largest sum. It also keeps the largest high-water mark any one of the step's
 reported (the kernel's own peak, which a spike between two samples still reaches), so the peak it
 gives is the larger of the two.
 
+A full sample reads every process on the machine, and takes longer than a quick step lives (8 ms
+against the 6 ms a ``python -c`` takes, on a Linux host with 600 processes): once a process exits,
+its memory can no longer be read. So for its first ``interval`` the sampler reads only the step's
+own process, every ``QUICK`` seconds, and only then samples the whole tree. A step that ends within
+milliseconds is still measured, by its own process; what it started counts from the first full
+sample on, and a member's high-water mark there still reaches what it held before.
+
 - Linux: ``/proc``. The tree is the step's process, its descendants by parent, and every process
   of the session the step leads (a stoppable step leads one, so a daemon whose parent exited still
   counts). RSS is ``VmRSS``, the high-water mark ``VmHWM``.
@@ -25,7 +32,8 @@ another step may have made.
 
 The container image carries no psutil (image/apt-image.txt, tests/requirements.txt), so this
 reads the OS itself. Reads only; a process that exits between two reads is skipped. Where no
-backend exists, or no sample saw a process, there is no peak (None), never a made-up zero.
+backend exists, or no sample saw a process, there is no peak (None), never a made-up zero; nor is
+the empty resident set a process has the instant it starts a reading.
 """
 
 from __future__ import annotations
@@ -34,10 +42,12 @@ import ctypes
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 INTERVAL = 0.5  # seconds between samples
+QUICK = 0.002  # seconds between reads of the step's own process, for its first interval
 JAVA = ("java", "javaw", "java.exe", "javaw.exe")
 
 
@@ -86,7 +96,22 @@ class TreeMemory:
             self.samples += 1
             self.peak_sum = max(self.peak_sum, total)
 
+    def _sample_root(self) -> None:
+        """The step's own process alone: one read, quick enough for a step that lives for milliseconds."""
+        try:
+            resident, high = self._backend.memory(self._backend.root)
+        except OSError:
+            return
+        if high or resident:  # nothing resident yet: the process has only just started
+            self.samples += 1
+            self.peak_member = max(self.peak_member, high, resident)
+
     def _run(self) -> None:
+        started = time.monotonic()
+        while time.monotonic() - started < self.interval:
+            self._sample_root()
+            if self._stop.wait(QUICK):
+                return
         while True:
             self._sample()
             if self._stop.wait(self.interval):

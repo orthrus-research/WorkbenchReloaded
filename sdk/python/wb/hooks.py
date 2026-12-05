@@ -72,7 +72,7 @@ def run(name: str, args: list[str], stdin: str | None = None) -> int:
         findings = list(scrub.check_text(body, "message", rules))
         return _verdict(None, root, name, findings, [])
     if name == "pre-commit":
-        return _verdict(None, root, name, scrub.check_staged(root, rules), [])
+        return _verdict(None, root, name, scrub.check_staged(root, rules) + scrub.check_identities(root, rules), [])
     lines = [line for line in (stdin if stdin is not None else sys.stdin.read()).splitlines() if line.strip()]
     findings = scrub.pre_push(root, "\n".join(lines), rules)
     for line in lines:
@@ -111,8 +111,8 @@ def _verdict(workspace, root: Path, name: str, findings: list, refused: list) ->
     for finding in findings:
         _say(f"scrub: {finding}")
     if findings:
-        _say(f"{len(findings)} scrub finding(s). Remove them, or mark a line that must keep its text with "
-             "'scrub: allow'.")
+        _say(f"{len(findings)} scrub finding(s). Remove them, or mark a line that must keep a local path or an "
+             "address with 'scrub: allow' (it never waives attribution, denied text or a personal term).")
     verdict = "refused" if (findings or refused) else "ok"
     # Each refused ref with its commit and the gate's reason, so a refusal can be explained afterwards. A scrub
     # finding is counted only: its text may quote what the scrub caught, which a log must not keep.

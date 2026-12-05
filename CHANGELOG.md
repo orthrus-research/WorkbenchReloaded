@@ -5,6 +5,33 @@
 - `[modules.github] key` may start with `~`: `github.runner-key` and `github.runner` expand it to the user's home.
   They took it as written before, and since a host job runs in a run folder of its own, the key was made inside that
   folder and the next round found none. A key path that is still relative is refused.
+- The commit scrub lets more ordinary text through and catches more slips. Through: a built-in trailer such as
+  `Created-By:` is attribution in a commit message only, not in a file (a JAR manifest); a lower-case drive letter is
+  a path only before two folders, and no drive letter follows a backslash, so a time pattern in a regular expression
+  or an escape after a word is not a path; a scaled image's file name, a Java member reference in mixed case and git's
+  SSH user are not addresses; a file whose start is not UTF-8 text is skipped like one with a NUL; a name under the
+  new rules key `attribution-given-names` (a tool named like a person) credits an author or committer only as the
+  whole name or the address's user or domain, while `attribution-names` still credits as a word anywhere. Caught: the
+  `scrub: allow` marker waives local paths and addresses only, never attribution, denied text or a personal term; the
+  pre-commit hook checks the author and committer the commit will name, so a wrong identity stops at the commit rather
+  than at the push; `noreply` is allowed only as the user or a domain label of an address. A rules pattern that is not
+  a regular expression is named instead of failing every hook.
+- A check whose steps write in `{run_dir}` passes in the container on Linux. The run's records folder is Workbench's,
+  and the steps run as a step user that cannot write in it, so such a step failed (Riven's `regional-store` and
+  `regional-bake`: AccessDenied); Docker Desktop's file sharing never enforced the modes, so Windows hid it. `ci.run`
+  now gives each run's steps a folder of their own beside the trees (`.run`, 2770 to the run's group), `{run_dir}`
+  names it to them, and the engine copies what they leave there into the records at the end of the run (a folder
+  named after a job into that job's folder): folders and plain files only, never through a link, never over a file
+  the records have, and never to the summary or a job's artifacts; what it leaves out (also a folder a step closed
+  to itself, such as a 700 temporary folder) `wb check` shows as a warning.
+  The records stay closed to steps, so no step can change a run's summary or plant a link there for Workbench to
+  follow.
+- A step that ends within milliseconds has a peak memory again. The sampler's first full sample reads every process
+  on the machine and took longer than such a step lives (8 ms against 6 ms for a `python -c`, on a Linux host with 600
+  processes), so on Linux the step had exited, and its memory gone, before anything was read: 97 quick steps in 100
+  had no `peakRssBytes`, and `test_ci` failed on the missing key about one run in four. For its first half second the
+  sampler now reads only the step's own process, every 2 ms, and then samples the whole tree as before; the empty
+  resident set a process has the instant it starts is not taken as a reading.
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
