@@ -142,14 +142,18 @@ class LineTest(unittest.TestCase):
         self.assertEqual(self.check("mail " + "x@noreplyfan" + ".net"), ["personal-data"])
         self.assertEqual(self.check("mail " + "SOMEONE@CORP" + ".NET"), ["personal-data"])
 
-    def test_a_person_named_like_a_product_is_not_credited(self):
-        credited = scrub.credited_pattern(["examplebot", "jo"])
-        self.assertIsNotNone(credited.search("Examplebot <bot@example.com>"))
-        self.assertIsNotNone(credited.search("examplebot[bot] <1+examplebot[bot]@users.noreply.github.com>"))
-        self.assertIsNotNone(credited.search("Robo <robo@examplebot.example>"))
-        self.assertIsNotNone(credited.search("Jo <jo@example.com>"))
-        self.assertIsNone(credited.search("Jo March <jo.march@example.com>"))
-        self.assertIsNone(credited.search("Ann Jo <ann@example.com>"))
+    def test_tool_names_credit_anywhere_and_given_names_only_whole(self):
+        credited = scrub.credited_pattern(["examplebot"], ["jo"])
+        for tool in ("Examplebot <bot@example.com>", "examplebot[bot] <1+examplebot[bot]@users.noreply.github.com>",
+                     "examplebot-swe-agent[bot] <1+Examplebot@users.noreply.github.com>",
+                     "Examplebot Opus <x@example.com>", "Jane (examplebot) <jane@example.com>",
+                     "Jo <jo@example.com>", "jo-bot <x@example.com>", "Robo <robo@jo.example>"):
+            self.assertIsNotNone(credited.search(tool), tool)
+        for person in ("Jo March <jo.march@example.com>", "Ann Jo <ann@example.com>"):
+            self.assertIsNone(credited.search(person), person)
+
+    def test_a_mixed_case_domain_is_still_an_address(self):
+        self.assertEqual(self.check("mail " + "Jane" + "@" + "Company.com"), ["personal-data"])
 
     def test_binary_files_are_skipped(self):
         self.assertTrue(scrub.is_binary(b"\x01\x02\x8fy\x1aF7z" * 400))

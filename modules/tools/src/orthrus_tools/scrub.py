@@ -24,6 +24,8 @@ addresses and ``.local/``. What else is private is the machine's to say, in a ru
 of every repository: ``~/.config/wb/scrub-rules.toml``, or the file ``ORTHRUS_SCRUB_RULES_FILE``
 names. It takes the same keys as the settings below:
 
+    attribution-given-names = ["jo"]         # names that are also people's: an author is credited
+                                             # only when the whole name or address is one
     attribution-names = ["examplebot"]       # regular expressions: names that no co-author
                                              # trailer, "made with ..." line, author or committer
                                              # may credit
@@ -86,18 +88,21 @@ def attribution_patterns(names: list[str], trailers: bool = True) -> list[re.Pat
     return patterns
 
 
-def credited_pattern(names: list[str]) -> re.Pattern[str] | None:
-    """An author or committer (``name <address>``) that is one of ``names`` (regular expressions): the whole
-    name, maybe with a bot suffix, or the address's user or domain. A person whose name merely contains one of
-    them as a word (a first name that is also a product) is not credited."""
-    if not names:
-        return None
-    either = "|".join(f"(?:{name})" for name in names)
-    return re.compile(
-        rf"(?i)^\s*({either})(\s*\[bot\]|[- ]?bot|[- ]?agent)?\s*<"  # the whole name
-        rf"|<({either})(\[bot\])?@"  # the address's user
-        rf"|@([\w-]+\.)*({either})\.[\w.-]+>"  # the address's domain
-    )
+def credited_pattern(names: list[str], strict: list[str] | None = None) -> re.Pattern[str] | None:
+    """An author or committer (``name <address>``) credited to a tool: one of ``names`` (regular expressions)
+    as a whole word anywhere in it, or one of ``strict`` (names that are also people's given names) only as the
+    whole name (maybe with a bot suffix) or as the address's user or domain, so a person called that is not."""
+    parts = []
+    if names:
+        parts.append(rf"\b({'|'.join(f'(?:{name})' for name in names)})\b")
+    if strict:
+        given = "|".join(f"(?:{name})" for name in strict)
+        parts += [
+            rf"^\s*({given})(\s*\[bot\]|[- ]?bot|[- ]?agent)?\s*<",  # the whole name
+            rf"<({given})(\[bot\])?@",  # the address's user
+            rf"@([\w-]+\.)*({given})\.[\w.-]+>",  # the address's domain
+        ]
+    return re.compile("(?i)" + "|".join(parts)) if parts else None
 
 
 def private_rules() -> dict[str, Any]:
@@ -174,15 +179,16 @@ class Rules:
                 lines = path.read_text(encoding="utf-8").splitlines()
                 terms += [t.strip() for t in lines if t.strip() and not t.startswith("#")]
         names = both("attribution-names")
+        strict = both("attribution-given-names")
         try:
             return Rules(
                 allow_paths=both("allow-paths"),
                 deny_paths=DEFAULT_DENY_PATHS + both("deny-paths"),
                 allow_emails=[re.compile(p, re.I) for p in DEFAULT_ALLOW_EMAILS + both("allow-emails")],
                 terms=[re.compile(rf"(?i)(?<!\w){re.escape(t)}(?!\w)") for t in terms],
-                attribution=attribution_patterns(names),
+                attribution=attribution_patterns(names + strict),
                 deny_patterns=[re.compile(p) for p in both("deny-patterns")],
-                credited=credited_pattern(names),
+                credited=credited_pattern(names, strict),
             )
         except re.error as error:
             raise ToolError(ENVIRONMENT, f"a scrub rule is not a regular expression ({error}): "
@@ -229,11 +235,13 @@ def check_text(text: str, where: str, rules: Rules, first_line: int = 1, message
 
 
 def is_address(address: str) -> bool:
-    """Whether a match of EMAIL reads as an address rather than a file name or a member reference."""
+    """Whether a match of EMAIL reads as an address rather than a file name or a member reference (whose last
+    label is in mixed case: pkg.Class)."""
     domain = address.rsplit("@", 1)[1]
     if NOT_A_DOMAIN.search(domain):
         return False
-    return domain == domain.lower() or domain == domain.upper()
+    last = domain.rsplit(".", 1)[-1]
+    return last == last.lower() or last == last.upper()
 
 
 def check_line(line: str, place: str, rules: Rules, message: bool = True) -> Iterator[Finding]:
@@ -453,7 +461,8 @@ def report(findings: list[Finding], context: str, out: Output) -> int:
     if findings:
         out.error(
             f"orthrus-scrub: {len(findings)} finding(s) in {context}. Remove them, or mark a line "
-            f"that must keep its text with '{ALLOW_MARKER}'."
+            f"that must keep a local path or an address with '{ALLOW_MARKER}' (it never waives "
+            f"attribution, denied text or a personal term)."
         )
         return FINDING
     return OK
