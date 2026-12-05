@@ -106,7 +106,7 @@ def own_setup(repo: Path, commit: str) -> tuple[str, list[str]] | None:
                             env=_env())
     for name in sorted(listed.stdout.splitlines()) if listed.returncode == 0 else []:
         if name.lower().endswith(".ps1") and re.search(r"['\"]setup['\"]", _show(repo, commit, name) or ""):
-            return f"its {name}", [f".\\{name} setup"]
+            return f"its {name}", [f"pwsh ./{name} setup"]
     return None
 
 

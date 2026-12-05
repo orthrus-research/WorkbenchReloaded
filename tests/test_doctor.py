@@ -123,7 +123,7 @@ class PreConversion(unittest.TestCase):
                       check.predates(self.workspace, self.project, bare)["message"])
         script = commit(self.repo, {"demo.ps1": "param([ValidateSet('setup','build')]$Action)\n"}, "script",
                         remove=["tools/setup.py"])
-        self.assertIn("from its demo.ps1: .\\demo.ps1 setup",
+        self.assertIn("from its demo.ps1: pwsh ./demo.ps1 setup",
                       check.predates(self.workspace, self.project, script)["message"])
         none = commit(self.repo, {}, "none", remove=["demo.ps1"])
         answer = check.predates(self.workspace, self.project, none)

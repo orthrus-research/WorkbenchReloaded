@@ -23,6 +23,8 @@
   whose client showed no window there is a finding, as is a desktop that had an input device. The output is the
   size of the session's window. A machine without sway is refused with what to install, and `wb play` refuses
   before anything is built or the GPU is taken. It was a Windows desktop object, refused everywhere else.
+- `wb check` advises a command this machine can run for a project whose setup is a PowerShell script:
+  `pwsh ./<name> setup`. It advised `.\<name> setup`, a Windows prompt's form.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build
