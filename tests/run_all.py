@@ -60,6 +60,7 @@ SUITES = [
     ["modules/lab/tests/test_resolve.py"],
     ["modules/lab/tests/test_instance.py"],
     ["modules/lab/tests/test_run.py"],
+    ["modules/lab/tests/test_desktop.py"],
     ["modules/lab/tests/test_legacy.py"],
     ["modules/lab/tests/test_compare.py"],
     ["modules/lab/tests/test_play.py"],

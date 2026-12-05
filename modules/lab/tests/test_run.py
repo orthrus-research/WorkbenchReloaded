@@ -4,6 +4,7 @@ inputs reach the command lines and session.json and never the template; the rece
 of another build is refused, the same build at another path accepted); a failure names its decisive line and crash
 report; a debug session writes its attach configuration; a kept session is a retention root."""
 
+import ctypes.util
 import hashlib
 import json
 import os
@@ -30,6 +31,8 @@ from wb_lab import worlds  # noqa: E402
 from wb_lab.store import Store  # noqa: E402
 
 BUILD = "26.0.2.1+1"
+# A hidden desktop needs its compositor; the stand-in client's window is an X window, opened with libX11.
+HIDDEN = bool(desktops.available() and ctypes.util.find_library("X11"))
 FAKE = r'''
 import json, os, socket, sys, threading, time
 from pathlib import Path
@@ -74,6 +77,20 @@ if os.environ.get("FAKE_CRASH"):
     print('Exception in thread "main" java.lang.IllegalStateException: no GL', flush=True)
     sys.exit(3)
 connection = socket.create_connection(("127.0.0.1", int(args[args.index("--port") + 1])))
+if os.environ.get("FAKE_WINDOW"):  # a window on the display the client was given, open while the client runs
+    import ctypes, ctypes.util
+    x = ctypes.CDLL(ctypes.util.find_library("X11"))
+    x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+    x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]
+    x.XCreateSimpleWindow.restype = ctypes.c_ulong
+    x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_int] * 2 + [ctypes.c_uint] * 3 + \
+        [ctypes.c_ulong] * 2
+    x.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x.XFlush.argtypes = [ctypes.c_void_p]
+    display = x.XOpenDisplay(None)
+    x.XMapWindow(display, x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 320, 200, 0, 0, 0))
+    x.XFlush(display)
+    print("window on", os.environ.get("WAYLAND_DISPLAY"), os.environ.get("DISPLAY"), flush=True)
 if os.environ.get("FAKE_FIXTURE"):  # a fixture mod: answers the requests of the session's client channel
     channel = Path(next(a.split("=", 1)[1] for a in sys.argv if a.startswith("-Dfixture.channel=")))
     (channel / "fixture-ready.json").write_text("{}")
@@ -141,7 +158,8 @@ class Sessions(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         os.environ["WB_TURN_TOKEN"] = "a-token"
         self.addCleanup(os.environ.pop, "WB_TURN_TOKEN", None)
-        for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD", "FAKE_AGENT"):
+        for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD", "FAKE_AGENT",
+                     "FAKE_WINDOW"):
             self.addCleanup(os.environ.pop, name, None)
         self.system = "linux"
         self.store = self.root / "store"
@@ -577,23 +595,49 @@ class Sessions(unittest.TestCase):
         with self.assertRaisesRegex(channels.ChannelError, "names no action"):
             channels.parse('{"name": "a.png"}')
 
-    @unittest.skipUnless(desktops.available(), "a hidden desktop is a Windows feature")
+    @unittest.skipUnless(HIDDEN, "a hidden desktop needs sway, and the stand-in client's window libX11")
     def test_a_client_on_a_hidden_desktop_runs_there_and_the_desktop_never_has_the_input(self):
         self.fixture_instance("hidden")
+        os.environ["FAKE_WINDOW"] = "1"
         session = "20261124-100000-d0d0d0"
         self.write_commands(session, ["client status", "client quit"])
-        ctx, result, record = self.play(instance="hidden", kind="open", session=session, desktop="hidden")
+        ctx, result, record = self.play(instance="hidden", kind="open", session=session, desktop="hidden",
+                                        window="640x360")
         self.assertEqual(ctx.outcome, "ok", ctx.findings)
         desktop = record["desktop"]
         self.assertTrue(desktop["name"].startswith("wb-session-"))
         self.assertTrue(desktop["never_input"])
-        self.assertNotIn(desktop["name"], desktop["input_seen"])
+        self.assertEqual(desktop["input_seen"], [])
+        self.assertEqual((desktop["output"]["width"], desktop["output"]["height"]), (640, 360))  # the window's size
         self.assertEqual(record["inputs"]["desktop"], "hidden")
         self.assertEqual([r["action"] for r in record["channel"]["requests"]], ["status", "quit"])
-        self.assertIn("fixture ready", (Path(result["folder"]) / "client-console.log").read_text())  # its pipe
+        console = (Path(result["folder"]) / "client-console.log").read_text()
+        self.assertIn("fixture ready", console)  # its pipe
+        # the client was given the desktop's displays, not this process's, and its window was seen there
+        self.assertIn(f"window on {desktop['displays']['wayland']} {desktop['displays']['x']}\n", console)
+        self.assertNotEqual(desktop["displays"]["wayland"], os.environ.get("WAYLAND_DISPLAY"))
+        self.assertNotEqual(desktop["displays"]["x"], os.environ.get("DISPLAY"))
+        self.assertEqual([window["shell"] for window in desktop["windows"]], ["xwayland"])
         self.assertEqual(record["exit"]["client"], 0)
+        self.assertFalse((desktops._folder(desktop["name"])).exists())  # the desktop ended with the session
         with self.assertRaisesRegex(ParamError, "none of hidden"):
             self.play(kind="open", desktop="elsewhere", label="other")
+
+    @unittest.skipUnless(desktops.available(), "a hidden desktop needs sway")
+    def test_a_client_that_shows_no_window_on_its_hidden_desktop_is_a_finding(self):
+        self.fixture_instance("hidden")
+        session = "20261124-100000-d0d0d1"
+        self.write_commands(session, ["client quit"])
+        ctx, result, record = self.play(instance="hidden", kind="open", session=session, desktop="hidden")
+        self.assertEqual(ctx.outcome, "finding")
+        self.assertIn("no window of the client was seen on the hidden desktop", str(ctx.findings))
+        self.assertEqual((record["desktop"]["windows"], record["desktop"]["never_input"]), ([], True))
+
+    def test_a_machine_that_cannot_make_a_hidden_desktop_is_refused_before_the_session_starts(self):
+        with mock.patch.object(desktops.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(EnvironmentProblem, "install sway.*nothing falls back"):
+                self.play(kind="open", desktop="hidden", label="none")
+        self.assertEqual(list((self.root / "sessions").glob("*")), [])
 
     # -- kinds that are evidence, and drivers -------------------------------------------------------------------
     def test_measure_plays_a_fresh_copy_of_the_launch_it_names(self):
@@ -683,22 +727,28 @@ class Sessions(unittest.TestCase):
         with self.assertRaisesRegex(ParamError, "not in \\[lab\\] trusted"):
             self.play(kind="driver", driver="probe", driver_root=str(root), label="untrusted")
 
-    @unittest.skipUnless(desktops.available(), "a hidden desktop is a Windows feature")
+    @unittest.skipUnless(HIDDEN, "a hidden desktop needs sway, and the stand-in client's window libX11")
     def test_a_driver_starts_its_client_on_the_sessions_hidden_desktop(self):
         root = self.root / "project"
         root.mkdir()
-        # the "client": says which desktop its thread is on, then exits 3
+        # the "client": opens a window, says which displays it was given, then exits 3
         (root / "client.py").write_text(
-            "import ctypes, sys\n"
-            "from ctypes import wintypes as W\n"
-            "user, kernel = ctypes.WinDLL('user32'), ctypes.WinDLL('kernel32')\n"
-            "user.GetThreadDesktop.restype = W.HANDLE\n"
-            "user.GetUserObjectInformationW.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD,"
-            " ctypes.POINTER(W.DWORD)]\n"
-            "handle = user.GetThreadDesktop(kernel.GetCurrentThreadId())\n"
-            "name, needed = ctypes.create_unicode_buffer(256), W.DWORD()\n"
-            "user.GetUserObjectInformationW(handle, 2, name, ctypes.sizeof(name), ctypes.byref(needed))\n"
-            "print('on', name.value, flush=True)\n"
+            "import ctypes, ctypes.util, os, sys, time\n"
+            "x = ctypes.CDLL(ctypes.util.find_library('X11'))\n"
+            "x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]\n"
+            "x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ctypes.c_ulong, [ctypes.c_void_p]\n"
+            "x.XCreateSimpleWindow.restype = ctypes.c_ulong\n"
+            "x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong] + [ctypes.c_int] * 2"
+            " + [ctypes.c_uint] * 3 + [ctypes.c_ulong] * 2\n"
+            "x.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]\n"
+            "x.XFlush.argtypes = [ctypes.c_void_p]\n"
+            "display = x.XOpenDisplay(None)\n"
+            "x.XMapWindow(display, x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 320, 200,"
+            " 0, 0, 0))\n"
+            "x.XFlush(display)\n"
+            "print('on', os.environ.get('WAYLAND_DISPLAY'), os.environ.get('DISPLAY'),"
+            " os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'), flush=True)\n"
+            "time.sleep(1)\n"
             "sys.exit(3)\n", encoding="utf-8")
         # the driver: starts the client by the launcher the session names, as a MenuMod script would
         (root / "hidden.py").write_text(
@@ -710,15 +760,19 @@ class Sessions(unittest.TestCase):
             " 'launcher': os.environ.get('WB_DESKTOP_LAUNCHER') == launcher, 'out': done.stdout,"
             " 'code': done.returncode}, open(os.path.join(os.environ['WB_SESSION'], 'seen.json'), 'w'))\n",
             encoding="utf-8")
-        ctx, result, record = self.play(kind="driver", driver="hidden", driver_root=str(root), desktop="hidden")
+        with mock.patch.dict(os.environ, {"HYPRLAND_INSTANCE_SIGNATURE": "the-persons-own"}):
+            ctx, result, record = self.play(kind="driver", driver="hidden", driver_root=str(root), desktop="hidden")
         self.assertEqual(ctx.outcome, "ok", ctx.findings)
         seen = json.loads((Path(result["folder"]) / "seen.json").read_text())
         self.assertTrue(seen["desktop"].startswith("wb-session-"))
         self.assertEqual((seen["env"], seen["launcher"]), (seen["desktop"], True))
-        self.assertEqual(seen["out"].strip(), f"on {seen['desktop']}")  # the client ran there, its console relayed
+        displays = record["desktop"]["displays"]
+        # the client ran on the desktop's displays, with nothing of the person's session, and its console was relayed
+        self.assertEqual(seen["out"].strip(), f"on {displays['wayland']} {displays['x']} None")
         self.assertEqual(seen["code"], 3)  # and its status is the launcher's
         self.assertEqual(record["desktop"]["name"], seen["desktop"])
         self.assertTrue(record["desktop"]["never_input"])
+        self.assertEqual([window["shell"] for window in record["desktop"]["windows"]], ["xwayland"])
         self.assertEqual(record["inputs"]["desktop"], "hidden")
         # without desktop=hidden a driver gets no desktop
         ctx, result, record = self.play(kind="driver", driver="hidden", driver_root=str(root), label="plain")

@@ -13,6 +13,16 @@
   names the config folder's parent. The container always carries `WB_INSTANCE` and the label
   `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
   `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- `--desktop hidden` works on Linux. `wb play --desktop hidden` and `lab.run desktop=hidden` start the client on a
+  desktop of its own: a compositor started for the session (sway on its headless backend, with Xwayland) whose one
+  output no monitor shows and which has no keyboard or mouse, the GPU drawing the game as on the person's display.
+  A process started there is given the desktop's displays in place of the person's and never beside them, so
+  nothing falls back to the person's desktop. What a driver gets is unchanged (`WB_DESKTOP`, `WB_DESKTOP_LAUNCHER`,
+  `{desktop}`, `{desktop_launcher}`, `wb_lab.desktop.start_on`). `session.json` records the desktop's displays, its
+  output and each window seen on it (its process, that process's session, and `xwayland` or `xdg_shell`); a session
+  whose client showed no window there is a finding, as is a desktop that had an input device. The output is the
+  size of the session's window. A machine without sway is refused with what to install, and `wb play` refuses
+  before anything is built or the GPU is taken. It was a Windows desktop object, refused everywhere else.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

@@ -36,8 +36,8 @@ A session through `cli` must end on its own, so choose a kind that does:
 | `--driver <name>` | runs a driver the launch declares, for a project the machine trusts |
 
 An open session, where a person plays, lasts until they close the game: ask them to run `wb play` in a
-terminal. `--desktop hidden` (Windows) runs the client on a desktop of its own that never takes the person's
-input; use it for sessions nobody watches.
+terminal. `--desktop hidden` runs the client on a desktop of its own that no screen shows and that never takes
+the person's input (it needs sway on the machine, and is refused without it); use it for sessions nobody watches.
 
 More options, as `describe("lab.run")` and the verb's help explain them: `@<ref>`, `@set` or `@head` after
 the project, `--from <launch.json>` (replay a launch file's exact bytes), `--name`, `--param k=v`, `--jvm`,

@@ -778,8 +778,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edit", action="append", metavar="SIDE/FILE:KEY=VALUE", help="an instance file changed for this "
                    "session only")
     p.add_argument("--no-rebuild", action="store_true", help="build no missing member: refuse, naming the check")
-    p.add_argument("--desktop", choices=["hidden"], help="hidden: the client on a hidden Windows desktop that never "
-                   "takes the input")
+    p.add_argument("--desktop", choices=["hidden"], help="hidden: the client on a desktop of its own that no screen "
+                   "shows and that never takes the input (needs sway)")
     p.add_argument("--with", dest="stand_in", action="append", metavar="PROJECT=REF|FOLDER",
                    help="this project stands in for its line at that commit (a folder: its HEAD), once its checks "
                         "pass; a Work's other members stand in without it")

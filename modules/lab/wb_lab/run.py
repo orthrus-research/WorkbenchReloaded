@@ -413,8 +413,9 @@ class Session:
             raise ParamError("fresh_world and keep_world ask for two worlds: give one")
         if p.get("desktop") not in (None, *DESKTOPS):
             raise ParamError(f"desktop: {p['desktop']!r} is none of hidden or empty (the person's own desktop)")
-        if p.get("desktop") == "hidden" and not desktops.available():
-            raise ParamError("desktop=hidden starts the client on a hidden Windows desktop; this is not Windows")
+        if p.get("desktop") == "hidden" and desktops.unavailable():
+            raise EnvironmentProblem(f"desktop=hidden: {desktops.unavailable()}; nothing falls back to the person's "
+                                     "desktop")
         self.id = p.get("session") or new_id()
         if not ID.match(self.id):
             raise ParamError(f"session: {self.id!r} is not an id like 20261124-101500-a1b2c3")
@@ -661,7 +662,7 @@ class Session:
         if side == "client" and self.p.get("desktop") == "hidden":
             try:
                 if self.desktop is None:
-                    self.desktop = desktops.HiddenDesktop().__enter__()
+                    self.desktop = desktops.HiddenDesktop(size=self._screen()).__enter__()
                 process = self.desktop.start(argv, cwd=cwd, env=self.env())
             except OSError as error:
                 raise EnvironmentProblem(f"the client could not be started on a hidden desktop: {error}; nothing "
@@ -910,7 +911,7 @@ class Session:
         ``WB_DESKTOP``) with the launcher that starts a command there (``{desktop_launcher}``,
         ``WB_DESKTOP_LAUNCHER``: ``python -I <it> --desktop <name> -- <command>``, wb_lab.desktop)."""
         try:
-            self.desktop = desktops.HiddenDesktop().__enter__()
+            self.desktop = desktops.HiddenDesktop(size=self._screen()).__enter__()
         except OSError as error:
             raise EnvironmentProblem(f"the driver's hidden desktop could not be made: {error}; nothing falls back to "
                                      "the person's desktop") from None
@@ -918,6 +919,12 @@ class Session:
         write_json(self.folder / SESSION, self.record)
         self.ctx.log.info(f"desktop   {self.desktop.name} (hidden): the driver starts its client there")
         return {"desktop": self.desktop.name, "desktop_launcher": str(Path(desktops.__file__).resolve())}
+
+    def _screen(self) -> tuple[int, int] | None:
+        """The hidden desktop's screen: the size of the session's window, so the window fills it; the desktop's own
+        default when the launch names none."""
+        found = re.match(r"^([0-9]+)x([0-9]+)$", self.window or self._receipt_window())
+        return (int(found[1]), int(found[2])) if found else None
 
     def _watch_desktop(self, stop: threading.Event):
         while not stop.wait(OBSERVE):
@@ -969,8 +976,16 @@ class Session:
         if self.desktop is not None:
             self.desktop.__exit__(None, None, None)
             self.record["desktop"] = self.desktop.record()
-            if not self.record["desktop"]["never_input"]:
-                self.ctx.finding(f"the hidden desktop {self.desktop.name} had the input during the session")
+            if self.record["desktop"]["input_seen"]:
+                self.ctx.finding(f"the hidden desktop {self.desktop.name} had an input device during the session "
+                                 f"({', '.join(self.record['desktop']['input_seen'])})")
+            elif not self.record["desktop"]["never_input"]:
+                self.ctx.finding(f"the hidden desktop {self.desktop.name} could not be asked for its input devices, "
+                                 "so the session cannot say it never had the input")
+            drawn = self.desktop.windows(client.process.pid) if client is not None else self.desktop.windows()
+            if not drawn and self.failure is None:
+                self.ctx.finding(f"no window of the client was seen on the hidden desktop {self.desktop.name}, so "
+                                 "the session cannot say the game drew there")
         self.record["stop"] = record
         self.mark("stopped")
 

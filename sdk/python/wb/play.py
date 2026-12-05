@@ -24,10 +24,12 @@ world written by another build is set aside, and the play prints the --keep-worl
 --fresh-world starts a fresh world. Then the session runs (lab.run) under the GPU lease in a lane of its own, on this machine, as
 wb-host would run them: the job id, launch file, instance and session folder are printed at once, the consoles are
 streamed, and a failure prints the decisive line, the crash report and the next command. With --desktop hidden
-(Windows) the client runs on a hidden desktop of its own that never takes the input, so a session, an open one
-included, never takes the person's focus (a driver starts its client there by the desktop's name and launcher, which
-it gets in WB_DESKTOP and WB_DESKTOP_LAUNCHER); an open session's commands.txt then reaches the client's fixture by its
-'client <action> [<JSON>]' lines.
+the client runs on a hidden desktop of its own: a compositor started for the session (sway, which must be installed)
+with no screen and no keyboard or mouse, the GPU drawing the game as on the person's own display. The session, an
+open one included, never takes the person's focus or input (a driver starts its client there by the desktop's name
+and launcher, which it gets in WB_DESKTOP and WB_DESKTOP_LAUNCHER), and session.json records the windows seen on the
+desktop; a machine that cannot make one is refused before anything is built. An open session's commands.txt then
+reaches the client's fixture by its 'client <action> [<JSON>]' lines.
 """
 
 from __future__ import annotations
@@ -378,6 +380,11 @@ def main(args) -> int:
     owned_processes.own_tree()
     from wb_lab import instance as instances
     from wb_lab import run as runs
+    if getattr(args, "desktop", None) == "hidden":  # asked before anything is built or the GPU is taken
+        from wb_lab import desktop as desktops
+        if desktops.unavailable():
+            say(f"refused: --desktop hidden: {desktops.unavailable()}; nothing falls back to your own desktop")
+            return 3
     session = runs.new_id()
     job = "p_" + session.replace("-", "")
     folder = host.lab_home / "play" / session
