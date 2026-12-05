@@ -48,6 +48,10 @@
   with a link to each cached file, where a tool adds what it fetched. At the run's end Workbench takes in each added
   file whose bytes are its name's SHA-256 and passes over the rest (a forged name, a link, a pipe). The cache itself
   stays Workbench's.
+- The Set gate reads a launch member's mod id from its classes when the JAR has no `mcmod.info` and its project
+  declares no `mod_id`: the `@Mod` annotation says it. Such a member drew "declares no mod id" on every landing
+  that moved its launch, and a second build of it in the same launch went unseen. A `mod_id` written by hand is
+  needed only for a JAR whose classes say nothing either.
 - `wb work finish` no longer keeps a member for a tool's cache. A linter's, a type checker's or a test runner's
   cache folder counted as unsaved work, so one run of such a tool in a member made `finish` refuse until the
   folder was removed by hand. A folder that marks itself as a cache (a `CACHEDIR.TAG`) is scratch now, as build

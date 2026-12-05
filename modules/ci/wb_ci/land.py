@@ -12,7 +12,7 @@ set, and exported the Set at the head it validated against. This job, holding lo
    builds with {gradle} when the platform moved), has a pass record in the Store for every gate check under the key
    it has in the new set, with the artifacts the pass records name;
 3. applies the Set gate: no line or third entry with a URL a public set may not carry, and no launch of any project
-   that would load two builds of one mod id (a member that declares no mod id is a warning);
+   that would load two builds of one mod id (a member whose mod id nothing says is a warning);
 4. composes the commit body (names, commits, checks, artifacts, what was reached; no paths) and scrubs it and
    set.json with every ref name the publish will push, the tag's included;
 5. writes the landing record (state ``prepared``) and waits, holding the lock, while the CLI publishes with the
@@ -566,9 +566,11 @@ def _kept(root: Path, digest: str, file_name: str | None) -> Path | None:
 
 def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], dict[str, set[str]]]:
     """The launches of every project with a line, read at that line's commit, each against the set ``doc``: those
-    that would load two builds of one mod id (lab.resolve's rule), and a warning for each member that declares no
-    mod id, with the names it is about (the launch's project and the member's). A launch that inherits another
-    (base = '<project>:<launch>' with members) takes that one's members too."""
+    that would load two builds of one mod id (lab.resolve's rule), and a warning for each member whose mod id
+    nothing says, with the names it is about (the launch's project and the member's). A member's mod ids are its
+    JAR's mcmod.info and its declared mod_id, or, when it has neither, the ``@Mod`` annotations of its classes. A
+    launch that inherits another (base = '<project>:<launch>' with members) takes that one's members too."""
+    from wb_content import mods as jars
     from wb_lab import resolve as launches
     root = commands._store_root(ctx)
     lines, holds, thirds = doc.get("projects") or {}, doc.get("holds") or {}, doc.get("third") or {}
@@ -635,9 +637,11 @@ def _launch_problems(ctx: Context, doc: dict) -> tuple[list[str], dict[str, set[
                 ids = set(launches.mod_ids(path)) if path else set()
                 if declared:
                     ids.add(str(declared))
+                if not ids and path:
+                    ids = set(jars.annotated(path))  # with no metadata file, its classes still say what it is
                 if not ids:
-                    warn(where, f"member {label} declares no mod id (no mcmod.info, no mod_id), so a second build "
-                                "of it would not be seen", launches.parse_member(spec)[0])
+                    warn(where, f"member {label} declares no mod id (no mcmod.info, no @Mod class, no mod_id), so "
+                                "a second build of it would not be seen", launches.parse_member(spec)[0])
                 for mod_id in sorted(ids):
                     owners.setdefault(mod_id, []).append(label)
             refusal = launches.doubled(owners)

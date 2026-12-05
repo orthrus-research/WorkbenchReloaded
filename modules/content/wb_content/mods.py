@@ -96,6 +96,23 @@ def _listed(mods: Mods, path: Path) -> None:
             mods.add(re.split(r"[\s@,;=]", line, maxsplit=1)[0], path.name)
 
 
+def annotated(path: Path) -> list[str]:
+    """The mod ids the ``@Mod`` annotations of a JAR's classes declare, which is what a JAR with no metadata file
+    still says of itself; none for a file that is not a readable JAR."""
+    found: set[str] = set()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if info.filename.endswith(".class") and info.file_size <= MAX_CLASS:
+                    try:
+                        found.update(mod for mod in classfile.mod_ids(archive.read(info)) if _ID.fullmatch(mod))
+                    except (classfile.ClassError, zipfile.BadZipFile, OSError):
+                        continue
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return sorted(found)
+
+
 def _jar(mods: Mods, path: Path, label: str, scan: str) -> None:
     mods.jars += 1
     try:

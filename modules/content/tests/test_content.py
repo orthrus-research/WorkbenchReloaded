@@ -466,6 +466,11 @@ class Jars(Temporary):
                                          "ae2": "appliedenergistics2", "mekanism": "mekanism"})
         self.assertEqual(len(found.problems), 1)
         self.assertEqual(classfile.mod_ids(annotated), ["gamma"])
+        # a JAR with no metadata file still says what it is in its classes; one with none, or no JAR, says nothing
+        jar(folder / "e.jar", {"g/Main.class": annotated, "g/Other.class": class_file(Pool(), "g/Other")})
+        self.assertEqual(mods.annotated(folder / "e.jar"), ["gamma"])
+        self.assertEqual((mods.annotated(folder / "a.jar"), mods.annotated(folder / "broken.jar"),
+                          mods.annotated(folder / "none.jar")), ([], [], []))
 
     def test_ids_from_a_list(self):
         listed = write(self.root, {"mods.txt": "# a comment\nalpha@1.0\nbeta 2.0\n\n",
