@@ -920,5 +920,91 @@ class StepUserTest(Project):
             actions.keep_artifacts(config, "build", {}, Path(self.temporary.name) / "run")
 
 
+
+WRITER = """import os, pathlib, sys
+folder = pathlib.Path(sys.argv[1])
+(folder / "bake").mkdir(parents=True, exist_ok=True)
+(folder / "bake" / "tile.txt").write_text("baked")
+(folder / "summary.json").write_text("forged")
+(folder / "write").mkdir(exist_ok=True)
+(folder / "write" / "01-write.log").write_text("forged")
+(folder / "write" / "tiles.txt").write_text("the job's own output")
+(folder / "write" / "artifacts").mkdir()
+(folder / "write" / "artifacts" / "tool.jar").write_text("forged")
+os.symlink(sys.argv[2], folder / "secret")
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "steps run as a user of their own only on Linux")
+class StepsRunFolderTest(unittest.TestCase):
+    """When the run's folder is not the steps' to write (a step user's), ``{run_dir}`` names a folder of theirs, and
+    what they leave there is copied into the run's folder at its end, into a job's folder too: never over the engine's
+    own logs, summary or artifacts, and never through a link."""
+
+    def setUp(self):
+        temporary = Path(tempfile.mkdtemp(prefix="wb-engine-steps-run-")).resolve()
+        self.addCleanup(shutil.rmtree, temporary, True)
+        self.root, self.runs, self.steps = temporary / "repo", temporary / "runs", temporary / "steps-run"
+        self.root.mkdir()
+        self.steps.mkdir()
+        git_repo(self.root)
+        self.secret = temporary / "secret.txt"
+        self.secret.write_text("a secret of the machine", encoding="utf-8")
+        (self.root / "write.py").write_text(WRITER, encoding="utf-8")
+        (self.root / "actions.toml").write_text(textwrap.dedent(f"""
+            [workflows]
+            ci = ["write"]
+
+            [jobs.write]
+            steps = [{{ name = "write", run = ["{{python}}", "write.py", "{{run_dir}}", "{self.secret.as_posix()}"] }}]
+        """), encoding="utf-8")
+        commit_all(self.root, "base")
+
+    def test_the_steps_write_in_their_folder_and_the_run_keeps_what_they_left(self):
+        environ = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME")}
+        document = actions.execute(self.root, ["ci"], runs=self.runs, run_id="r1", environ=environ,
+                                   python=sys.executable, steps_run_dir=self.steps)
+        self.assertEqual(document["status"], "ok", document)
+        run = self.runs / "r1"
+        self.assertEqual((self.steps / "bake" / "tile.txt").read_text(), "baked")  # {run_dir} was their folder
+        self.assertEqual((run / "bake" / "tile.txt").read_text(), "baked")
+        # the engine's own: its summary and the job's log, not the steps' forgeries; the link is not followed
+        self.assertEqual(json.loads((run / "summary.json").read_text())["runId"], "r1")
+        self.assertNotEqual((run / "write" / "01-write.log").read_text(), "forged")
+        self.assertEqual((run / "write" / "tiles.txt").read_text(), "the job's own output")  # named after its job
+        self.assertFalse(os.path.lexists(run / "write" / "artifacts"))
+        self.assertFalse(os.path.lexists(run / "secret"))
+        said = json.dumps(document["messages"])
+        for name in ("summary.json", "write/01-write.log", "write/artifacts", "secret"):
+            self.assertIn(f"{name}: ", said)
+
+    def test_without_a_steps_folder_run_dir_is_the_run_folder_as_before(self):
+        config = actions.load(self.root)
+        config.runs = self.runs
+        self.assertEqual(actions.placeholders(config, "r1")["run_dir"], str(self.runs / "r1"))
+        config.steps_run_dir = self.steps
+        self.assertEqual(actions.placeholders(config, "r1")["run_dir"], str(self.steps))
+
+    def test_nothing_in_the_run_folder_is_replaced_and_only_plain_files_are_copied(self):
+        run = self.runs / "r1"
+        (run / "kept").mkdir(parents=True)
+        (run / "kept" / "a.txt").write_text("the run's")
+        (self.steps / "kept").mkdir()
+        (self.steps / "kept" / "a.txt").write_text("the steps'")
+        (self.steps / "kept" / "b.txt").write_text("new")
+        (self.steps / "deep" / "er").mkdir(parents=True)
+        (self.steps / "deep" / "er" / "b.txt").write_text("b")
+        os.mkfifo(self.steps / "deep" / "pipe")
+        (self.steps / "deep" / "link").symlink_to(self.secret)
+        left = actions.keep_step_files(self.steps, run, ["summary.json"])
+        self.assertEqual((run / "kept" / "a.txt").read_text(), "the run's")
+        self.assertEqual((run / "kept" / "b.txt").read_text(), "new")  # an existing folder is copied into
+        self.assertEqual((run / "deep" / "er" / "b.txt").read_text(), "b")
+        self.assertFalse(os.path.lexists(run / "deep" / "pipe"))
+        self.assertFalse(os.path.lexists(run / "deep" / "link"))
+        self.assertEqual([reason.split(":")[0] for reason in left], ["deep/link", "deep/pipe", "kept/a.txt"])
+        self.assertEqual(actions.keep_step_files(self.steps / "none", run), [])
+
+
 if __name__ == "__main__":
     unittest.main()
