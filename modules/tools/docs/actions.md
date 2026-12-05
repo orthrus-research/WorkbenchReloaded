@@ -94,7 +94,7 @@ replaced in `run`, `cwd`, `env`, `inputs`, `[placeholders]` and `identity_files`
 | Placeholder | Value |
 | --- | --- |
 | `{python}` | the interpreter running orthrus-tools |
-| `{run_id}`, `{run_dir}` | the run's id and its folder |
+| `{run_id}`, `{run_dir}` | the run's id and its folder (for steps run as a user of their own, a folder of theirs: see Run records) |
 | `{root}` and `{<name>}` | the project root; each repository by name, the project included |
 | `{<interpreter>}` | each `[interpreters]` entry |
 | `{env.NAME}` | the environment variable NAME, or empty |
@@ -234,6 +234,17 @@ copy of the index, so a run before a commit vouches for that commit. A run durin
 changed (`treesChanged`) vouches for nothing. The runs folder never counts as a change.
 `run --if-needed` skips jobs that already passed for the current trees, and `status` exits 1
 until every job of the workflow has.
+
+Where the steps run as a user of their own (Workbench's container), the run's folder is the
+engine's alone and `{run_dir}` names a folder of the steps' (`execute(steps_run_dir=...)`; Workbench's
+`ci.run` gives each run one beside its trees). At the end of the run the engine copies what the steps
+left there into the run's folder, so `{run_dir}/out` still ends up as `<run>/out`, and a folder
+named after a job goes into that job's folder. It copies only folders and plain files, never
+through a link, never over a file the run's folder already has, and never to `summary.json` or a
+job's `artifacts`; what it leaves out it names in a warning, which `wb check` shows. Steps write with
+umask 002 in their run's group, which Workbench belongs to, so what they make is kept; a folder or
+file a step closed to itself (a temporary folder Java or Python made 700) cannot be read, and is
+left out with a warning.
 
 `report` writes `timing.md` beside a run's summary: jobs and steps with their time and peak
 memory, and the timing records.
