@@ -12,7 +12,9 @@ What happens, in order:
 1. Any unfinished landing is finished (its Set commit exists: its branches are fast-forwarded, no check runs) or
    cleaned up (it stopped before the Set moved: its landing refs are deleted).
 2. Each project's remote is fetched; a commit that does not descend from its line is refused with the git command
-   that fixes it. The head of the Set is exported for the job.
+   that fixes it. Where pushes are scrubbed (wb setup's hook), the commits each set-named branch would gain are
+   scrubbed here, so a push the scrub would refuse ends the landing before a check runs, a dry landing too. The
+   head of the Set is exported for the job.
 3. Each commit's gate checks run with ci.run (a pass already recorded stands), outside the lock, producers first: a
    project that uses another one landing with it runs against the would-be set holding that one's new line.
 4. set.reach composes the would-be set and names every consumer the landing reaches (its [uses] names a project
@@ -241,6 +243,7 @@ class Lander:
             if urls and name in urls:
                 item["url"] = urls[name]
             wanted[name] = item
+        self._scrub_first({name: item for name, item in wanted.items() if name != SET})
         self.export(revision, text, head=True)
         holds, drop_holds, third, platform = holds or {}, list(drop_holds or []), third or {}, platform or {}
         if not (wanted or holds or drop_holds or third or platform or doctor_exempt or doctor_unexempt):
@@ -531,6 +534,25 @@ class Lander:
             raise WorkspaceError(f"the Set commit could not be made: {made.stderr.strip()} (set user.name and "
                                  "user.email in the landed repository)")
         return made.stdout.strip()
+
+    def _scrub_first(self, wanted: dict):
+        """Refuses the landing before any check runs when this machine's scrub would refuse a branch push: the
+        commits each set-named branch would gain, judged as the pre-push hook will judge them. The rehearsal is
+        still what decides (it runs the hook itself, and asks the remote), but it comes after the checks and never
+        in a dry landing; this answers at once, and a dry landing gets it too."""
+        from . import hooks
+        refused = []
+        for name, item in wanted.items():
+            repo = self._repo(name)
+            there = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{item['branch']}^{{commit}}",
+                        check=False)
+            found = hooks.push_would_find(repo, item["commit"], f"refs/heads/{item['branch']}", there or None)
+            if found:
+                refused.append(f"{name} {item['branch']}: " + "; ".join(found)[:REFUSAL])
+        if refused:
+            raise WorkspaceError("the scrub would refuse the push of a set-named branch, so nothing was checked or "
+                                 "landed: " + " | ".join(refused) + ". The scrub reads every commit the branch "
+                                 "would gain, so a later commit that removes a line does not clear an earlier one")
 
     def _rehearse(self, record: dict) -> dict[str, str]:
         """Each member whose set-named branch would not take its commit, with what git said: the push finish() makes,

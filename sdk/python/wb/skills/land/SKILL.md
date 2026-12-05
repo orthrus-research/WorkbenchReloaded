@@ -33,7 +33,7 @@ still builds what it built before.
 | `["work", "start", "<branch>", "<project>", ...]` | a Work: `<work root>/<branch as a folder>/<project>`, one worktree per project, each on `<branch>`, cut from its remote's default branch (from its set line while that branch is behind it) |
 | `["work", "add", "<project>"]` | another member in the Work of `cwd` |
 | `["work", "adopt", "<path>"]` | moves a worktree made by hand into a Work |
-| `["work", "finish"]` | removes the Work's members that hold nothing unsaved |
+| `["work", "finish"]` | removes the Work's members that hold nothing unsaved; `"--remote"` also deletes each merged branch on its remote, which is the person's to ask for |
 
 Branches are `<type>/<topic>`: `feat/...`, `fix/...`, `docs/...`. Members of one Work stand in for their set
 lines in every verb, so a change across two projects is checked together before either lands. Make worktrees
@@ -51,8 +51,9 @@ Landing publishes: it pushes to remotes and moves set-named branches. Land only 
    already recorded stands.
 
 A commit that does not descend from its project's line is refused with the git command that fixes it. A failure
-before the Set moves leaves every branch as it was: a branch push that the pre-push hook or the remote would
-refuse is found by a rehearsal, and ends the landing there with what the push said. A failure after it leaves
+before the Set moves leaves every branch as it was: a branch push the scrub would refuse ends the landing before
+its checks run (`--dry` says so too), and one that the pre-push hook or the remote would refuse for another
+reason is found by a rehearsal after them, with what the push said. A failure after it leaves
 "landed, branch behind", which the next `land` or `work sync` finishes from its record: run that, and do not
 push the branch by hand. While the branch still cannot move, each `land` says what its push said; report that
 to the person, since nothing built on that line reaches the branch until it does.

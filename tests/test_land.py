@@ -668,6 +668,35 @@ class Land(unittest.TestCase):
         self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
         self.assertEqual(self.set_json()["projects"]["two"]["commit"], ahead)
 
+    def test_9n_a_push_the_scrub_would_refuse_ends_the_landing_before_any_check_runs(self):
+        import os
+        from unittest import mock
+        from wb import hooks
+        hook = self.two / ".git" / "hooks" / "pre-push"  # as wb setup writes it: pushes from here are scrubbed
+        hook.write_text(hooks.stub("pre-push"), encoding="utf-8")
+        self.addCleanup(hook.unlink, missing_ok=True)
+        rules = self.root / "rules.toml"
+        rules.write_text("", encoding="utf-8")
+        clean = git(self.two, "rev-parse", "HEAD")
+        self.addCleanup(git, self.two, "reset", "-q", "--hard", clean)
+        for text in ("a forbiddenword here\n", "nothing here\n"):  # the second commit takes the word out again
+            (self.two / "notes.txt").write_text(text, encoding="utf-8")
+            git(self.two, "add", "-A")
+            git(self.two, "commit", "-q", "-m", "notes")
+        before = git(self.home, "rev-parse", "main"), len(self.c.jobs(limit=500))
+        with mock.patch.dict(os.environ, {"ORTHRUS_SCRUB_RULES_FILE": str(rules),
+                                          "ORTHRUS_SCRUB_TERMS_FILE": str(self.root / "terms.txt")}):
+            self.assertEqual(hooks.push_would_find(self.two, clean, "refs/heads/main", clean), [])
+            for dry in (True, False):  # a dry landing is refused as early: it never reaches the rehearsal
+                with self.assertRaises(WorkspaceError) as raised:
+                    self.lander().land({"two": "HEAD"}, dry=dry)
+                self.assertIn("nothing was checked or landed", str(raised.exception))
+                self.assertIn("two main: ", str(raised.exception))
+                self.assertNotIn("forbiddenword", str(raised.exception))  # a personal term is never printed
+        self.assertEqual((git(self.home, "rev-parse", "main"), len(self.c.jobs(limit=500))), before)  # no check ran
+        hook.unlink()
+        self.assertEqual(hooks.push_would_find(self.two, "HEAD", "refs/heads/main", clean), [])  # not scrubbed here
+
     def test_y_the_backup_keeps_the_set_and_the_seeded_bytes(self):
         from wb import backup
         folder = Path(tempfile.mkdtemp(prefix="wb-backup-"))

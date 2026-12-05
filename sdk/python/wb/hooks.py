@@ -74,12 +74,7 @@ def run(name: str, args: list[str], stdin: str | None = None) -> int:
     if name == "pre-commit":
         return _verdict(None, root, name, scrub.check_staged(root, rules) + scrub.check_identities(root, rules), [])
     lines = [line for line in (stdin if stdin is not None else sys.stdin.read()).splitlines() if line.strip()]
-    findings = scrub.pre_push(root, "\n".join(lines), rules)
-    for line in lines:
-        fields = line.split()
-        if len(fields) == 4:
-            for ref in (fields[0], fields[2]):
-                findings += list(scrub.check_line(ref, f"ref name {ref}", rules))
+    findings = _push_findings(scrub, root, lines, rules)
     refused: list[dict] = []
     workspace = None
     # git runs a hook with GIT_DIR (and others) naming the pushing worktree's own repository. The gate reads other
@@ -105,6 +100,45 @@ def run(name: str, args: list[str], stdin: str | None = None) -> int:
     if any("moves only by landing" not in item["reason"] for item in refused):  # a landing refusal names its own fix
         _say("run `wb check` in the worktree of that commit, then push again")
     return _verdict(workspace, root, name, findings, refused)
+
+
+def _push_findings(scrub, root: Path, lines: list[str], rules) -> list:
+    """The scrub's findings for a push, from git's ``<local ref> <sha> <remote ref> <sha>`` lines: the commits each
+    ref would gain, and the ref names."""
+    findings = scrub.pre_push(root, "\n".join(lines), rules)
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 4:
+            for ref in (fields[0], fields[2]):
+                findings += list(scrub.check_line(ref, f"ref name {ref}", rules))
+    return findings
+
+
+def scrubs_pushes(repo: Path) -> bool:
+    """Whether a push from ``repo`` runs Workbench's pre-push hook (wb setup wrote it)."""
+    folder = git(repo, "rev-parse", "--git-path", "hooks", check=False)
+    if not folder:
+        return False
+    hook = (repo / folder / "pre-push") if not Path(folder).is_absolute() else Path(folder) / "pre-push"
+    try:
+        return MARKER in hook.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def push_would_find(repo: Path, commit: str, remote_ref: str, there: str | None) -> list[str]:
+    """What the scrub would say of pushing ``commit`` to ``remote_ref``, whose remote copy is at ``there`` (None: the
+    remote has no such ref), asked here and not of git: no hook runs and nothing is sent. Empty when a push from
+    ``repo`` is not scrubbed by Workbench's hook, or the rules cannot be loaded (the push itself will say so)."""
+    if not scrubs_pushes(repo):
+        return []
+    scrub = _scrub()
+    try:
+        rules = scrub.Rules.load(repo)
+    except scrub.ToolError:
+        return []
+    line = f"{commit} {commit} {remote_ref} {there or '0' * 40}"
+    return [str(finding) for finding in _push_findings(scrub, repo, [line], rules)]
 
 
 def _verdict(workspace, root: Path, name: str, findings: list, refused: list) -> int:

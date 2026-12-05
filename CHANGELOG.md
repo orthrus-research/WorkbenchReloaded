@@ -13,6 +13,10 @@
   names the config folder's parent. The container always carries `WB_INSTANCE` and the label
   `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
   `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- `wb land` scrubs the commits each set-named branch would gain before any check runs. The rehearsal finds a
+  push the hook would refuse, but only after the checks, and a dry landing never reached it, so `wb land --dry`
+  could pass a landing whose push was sure to be refused. Where pushes are scrubbed (the hook `wb setup` writes),
+  the same commits are now scrubbed at the start, and a finding ends the landing, dry or not, with nothing checked.
 - A landing rehearses each branch push before the Set moves. The publish pushed each commit to a landing ref
   first, which a pre-push hook reads as the commits no remote branch holds yet; the push of the set-named branch
   itself adds every commit that branch lacks, which may be more (a commit that reached the remote on a work branch
