@@ -40,6 +40,9 @@ Branches are `<type>/<topic>`: `feat/...`, `fix/...`, `docs/...`. Members of one
 lines in every verb, so a change across two projects is checked together before either lands. Make worktrees
 with these verbs and not by hand: nothing here moves a main checkout or touches another worktree's files.
 
+A project with no remote is worked in its own repository: a member is cut from the branch its checkout is on,
+and `finish` removes the member's branch once another branch there holds it.
+
 ## Landing
 
 Landing publishes: it pushes to remotes and moves set-named branches. Land only when the person asked for it.

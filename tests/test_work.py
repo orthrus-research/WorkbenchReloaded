@@ -323,6 +323,41 @@ class Work(unittest.TestCase):
         for kept in ("fix-moved/demo", "fix-loose/demo", "fix-loose/other", "fix-other/demo", "fix-other/zeta"):
             self.assertTrue((works / kept).is_dir(), kept)
 
+    def test_a_project_with_no_remote_is_worked_in_its_own_repository(self):
+        local = self.root / "Local"
+        git(self.root, "init", "-q", "-b", "main", str(local))
+        (local / "a.txt").write_text("a\n", encoding="utf-8")
+        git(local, "add", "-A")
+        git(local, "commit", "-q", "-m", "one")
+        self.values["modules"]["ci"]["projects"]["local"] = {"repo": "Local"}
+        code, out, err = self.wb("start", "fix/solo", "local")
+        self.assertEqual(code, 0, out + err)
+        topic = self.root / "work" / "fix-solo"
+        member = topic / "local"
+        self.assertEqual(git(member, "rev-parse", "HEAD"), git(local, "rev-parse", "main"))
+        self.assertIn("from main of its own checkout (it has no remote)", out)
+        (member / "b.txt").write_text("b\n", encoding="utf-8")
+        git(member, "add", "-A")
+        git(member, "commit", "-q", "-m", "two")
+        code, out, err = self.wb("sweep")
+        self.assertIn("fix-solo: kept: local's branch fix/solo has commits no other branch holds", out + err)
+        code, out, err = self.wb("finish", where=topic)  # nothing else holds it: the branch stays
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("branch fix/solo has commits main lacks, so it was kept", out)
+        self.assertTrue(git(local, "rev-parse", "--verify", "fix/solo"))
+        git(local, "merge", "-q", "--ff-only", "fix/solo")  # its checkout's branch takes it
+        git(local, "worktree", "add", "-q", str(member), "fix/solo")
+        code, out, err = self.wb("finish", where=topic)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("branch fix/solo is in main, so it was deleted here", out)
+        self.assertEqual(git(local, "branch", "--list", "fix/solo"), "")
+        self.assertFalse(topic.exists())
+        git(local, "checkout", "-q", "--detach")  # no remote and no branch: nothing to cut from
+        code, _, err = self.wb("start", "fix/next", "local")
+        self.assertEqual(code, 2)
+        self.assertIn("has no remote named origin, and its checkout", err)
+        self.assertNotIn("set-head", err)
+
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"
         git(self.repo, "worktree", "add", "-q", "-b", "topic/x", str(hand), "origin/main")
