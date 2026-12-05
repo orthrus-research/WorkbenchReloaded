@@ -77,6 +77,9 @@ if os.environ.get("FAKE_CRASH"):
     print('Exception in thread "main" java.lang.IllegalStateException: no GL', flush=True)
     sys.exit(3)
 connection = socket.create_connection(("127.0.0.1", int(args[args.index("--port") + 1])))
+if os.environ.get("FAKE_DEAF"):  # a client that does not end when it is asked to
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if os.environ.get("FAKE_WINDOW"):  # a window on the display the client was given, open while the client runs
     import ctypes, ctypes.util
     x = ctypes.CDLL(ctypes.util.find_library("X11"))
@@ -91,6 +94,11 @@ if os.environ.get("FAKE_WINDOW"):  # a window on the display the client was give
     x.XMapWindow(display, x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 320, 200, 0, 0, 0))
     x.XFlush(display)
     print("window on", os.environ.get("WAYLAND_DISPLAY"), os.environ.get("DISPLAY"), flush=True)
+    if os.environ.get("FAKE_WINDOW") == "closes":  # as a game does: the program ends when its window is closed
+        def watch():
+            x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            x.XNextEvent(display, ctypes.create_string_buffer(256))  # Xlib exits the process when the window goes
+        threading.Thread(target=watch, daemon=True).start()
 if os.environ.get("FAKE_FIXTURE"):  # a fixture mod: answers the requests of the session's client channel
     channel = Path(next(a.split("=", 1)[1] for a in sys.argv if a.startswith("-Dfixture.channel=")))
     (channel / "fixture-ready.json").write_text("{}")
@@ -159,7 +167,7 @@ class Sessions(unittest.TestCase):
         os.environ["WB_TURN_TOKEN"] = "a-token"
         self.addCleanup(os.environ.pop, "WB_TURN_TOKEN", None)
         for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD", "FAKE_AGENT",
-                     "FAKE_WINDOW"):
+                     "FAKE_WINDOW", "FAKE_DEAF"):
             self.addCleanup(os.environ.pop, name, None)
         self.system = "linux"
         self.store = self.root / "store"
@@ -456,6 +464,31 @@ class Sessions(unittest.TestCase):
         self.assertIn("say hello", (self.instance() / "server" / "commands.log").read_text().splitlines())
         self.assertEqual(record["exit"]["client"], 0)
 
+    def test_session_close_ends_an_open_session_as_a_closed_game(self):
+        os.environ["FAKE_OPEN_SECONDS"] = "600"  # nobody closes this game
+        session = "20261124-100000-c105ed"
+        self.write_commands(session, ["say hello", "session nonsense", "session close"], fixture=False)
+        began = time.monotonic()
+        ctx, _, record = self.play(kind="open", session=session)
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual(record["close"]["how"], "signal")             # no desktop of its own: its processes were asked
+        self.assertEqual(record["stop"]["how"], "stop")                # and the server stopped by itself, as after any
+        sent = (self.instance() / "server" / "commands.log").read_text().splitlines()
+        self.assertEqual(sent, ["say hello", "stop"])                  # the session's own lines never reach the server
+        self.assertIn("closed", record["timings"])
+
+    def test_a_client_that_does_not_end_when_asked_is_killed_and_the_session_still_closes(self):
+        os.environ.update(FAKE_OPEN_SECONDS="600", FAKE_DEAF="1")
+        saved = runs.CLOSE_GRACE
+        runs.CLOSE_GRACE = 1.0
+        self.addCleanup(setattr, runs, "CLOSE_GRACE", saved)
+        session = "20261124-100000-c105ee"
+        self.write_commands(session, ["session close"], fixture=False)
+        ctx, _, record = self.play(kind="open", session=session)
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual((record["close"]["how"], record["stop"]["how"]), ("killed", "stop"))
+
     # -- the client channel and the hidden desktop -----------------------------------------------------------------
     def fixture_instance(self, name: str = "fixture"):
         """An instance whose launch names the session's channel and folder to its client, as a fixture mod reads them."""
@@ -466,12 +499,15 @@ class Sessions(unittest.TestCase):
         path.write_text(json.dumps(receipt), encoding="utf-8")
         os.environ["FAKE_FIXTURE"] = "1"
 
-    def write_commands(self, session: str, lines: list[str]):
+    def write_commands(self, session: str, lines: list[str], fixture: bool = True):
+        """Appends ``lines`` to the session's commands file once its fixture is ready (or, with no fixture, once the
+        session made the file)."""
         folder = self.root / "sessions" / session
+        ready = folder / "channel" / "fixture-ready.json" if fixture else folder / "commands.txt"
 
         def write():
             deadline = time.monotonic() + 30
-            while not (folder / "channel" / "fixture-ready.json").exists() and time.monotonic() < deadline:
+            while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             with (folder / "commands.txt").open("a", encoding="utf-8") as stream:
                 for line in lines:
@@ -622,6 +658,22 @@ class Sessions(unittest.TestCase):
         self.assertFalse((desktops._folder(desktop["name"])).exists())  # the desktop ended with the session
         with self.assertRaisesRegex(ParamError, "none of hidden"):
             self.play(kind="open", desktop="elsewhere", label="other")
+
+    @unittest.skipUnless(HIDDEN, "a hidden desktop needs sway, and the stand-in client's window libX11")
+    def test_session_close_on_a_hidden_desktop_closes_the_window_once_the_requests_are_answered(self):
+        self.fixture_instance("hidden")
+        os.environ["FAKE_WINDOW"] = "closes"
+        session = "20261124-100000-d0d0d2"
+        self.write_commands(session, ["client status", "session close"])
+        ctx, result, record = self.play(instance="hidden", kind="open", session=session, desktop="hidden",
+                                        window="640x360")
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual(record["close"]["how"], "window")             # as a person closing the game would
+        self.assertEqual([(r["action"], r["state"]) for r in record["channel"]["requests"]],
+                         [("status", "answered")])                     # asked before the close, answered before it
+        self.assertEqual(record["stop"]["how"], "stop")
+        self.assertEqual([window["shell"] for window in record["desktop"]["windows"]], ["xwayland"])
+        self.assertFalse((desktops._folder(record["desktop"]["name"])).exists())
 
     @unittest.skipUnless(desktops.available(), "a hidden desktop needs sway")
     def test_a_client_that_shows_no_window_on_its_hidden_desktop_is_a_finding(self):

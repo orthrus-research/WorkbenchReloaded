@@ -23,6 +23,14 @@
   whose client showed no window there is a finding, as is a desktop that had an input device. The output is the
   size of the session's window. A machine without sway is refused with what to install, and `wb play` refuses
   before anything is built or the GPU is taken. It was a Windows desktop object, refused everywhere else.
+- An open session can be closed without anybody at the game. The line `session close` in its `commands.txt` closes
+  the client once the client's requests are answered: on a hidden desktop its windows are asked to close, as a
+  person closing the game would, and anywhere else (or when that does not end it) its processes are asked to end;
+  a client that outlives both for 30 s each is killed. The server then stops as after any closed game, the session
+  ends `ok` with its world kept, and `session.json` records how the game ended (`close.how`: `window`, `signal` or
+  `killed`). A hidden desktop has no one to close the game, so such a session could only run to its limit, be
+  cancelled, or have its server stopped under it, which is a failure. Any other line that starts with `session `
+  is not sent to the server.
 - A gate may list a host check. `gate = [...]` in project.toml takes an `on = "host"` check (one with `gpu = true` is
   still refused: a push cannot wait for the GPU). Its pass is needed wherever a container check's is: the push hook,
   `ci.gate` and `ci.status`, a landing (before the lock and again under it) and a deploy. `ci.host-run` now writes

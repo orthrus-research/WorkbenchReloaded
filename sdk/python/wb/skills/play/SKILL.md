@@ -38,6 +38,9 @@ A session through `cli` must end on its own, so choose a kind that does:
 An open session, where a person plays, lasts until they close the game: ask them to run `wb play` in a
 terminal. `--desktop hidden` runs the client on a desktop of its own that no screen shows and that never takes
 the person's input (it needs sway on the machine, and is refused without it); use it for sessions nobody watches.
+Nobody can close the game there, so end such a session by appending the line `session close` to its
+`commands.txt` (the path the verb prints): the game is closed and the session ends `ok`, its world kept. Do not
+send the server `stop` to end a session; a server that stops under an open game is a failure.
 
 More options, as `describe("lab.run")` and the verb's help explain them: `@<ref>`, `@set` or `@head` after
 the project, `--from <launch.json>` (replay a launch file's exact bytes), `--name`, `--param k=v`, `--jvm`,

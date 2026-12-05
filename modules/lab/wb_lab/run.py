@@ -4,7 +4,10 @@ Kinds:
 
 - ``open``: a person plays. The server starts, the client joins, and lines appended to the session's
   ``commands.txt`` are sent to the server's console until the client is closed (or the limit); a line that starts
-  with ``client `` is a request to the client's fixture instead (the client channel, below).
+  with ``client `` is a request to the client's fixture instead (the client channel, below), and the line
+  ``session close`` closes the game for whoever cannot (a hidden desktop has nobody at it): once the client's
+  requests are answered, the client's windows are asked to close, or its processes to end, and the session ends as
+  it does when a person closes the game.
 - ``tour``: the views of a tour file, each captured by the game, then filed as ``tour/NN-<label>.png``. How the game
   is driven through them is the launch's ``tour`` rules (from its ``[launch.<name>.tour]``): the server commands
   that set the world up, the client's JVM properties that turn its capture on, and the client console line that says
@@ -66,6 +69,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -95,6 +99,7 @@ READY = re.compile(r"Done \(")
 READY_TIMEOUT = 600.0
 JOIN_TIMEOUT = 120.0
 STOP_GRACE = 180.0  # the least a server is given to stop by itself before its tree is killed
+CLOSE_GRACE = 30.0  # what a client asked to close (session close) is given, each way it is asked, to end by itself
 TOUR_LIMIT = 90 * 60.0
 DEBUG_PORTS = {"client": 5005, "server": 5006}
 SESSION_VALUE = re.compile(r"\{(port|channel|session)\}")  # what a session fills in a receipt's command lines
@@ -725,13 +730,15 @@ class Session:
     def open_session(self):
         commands = self.folder / "commands.txt"
         commands.write_text("", encoding="utf-8")
-        self.ctx.log.info(f"open session: close the game to end it; console commands go in {commands}, and lines "
-                          f"'client <action> [<JSON>]' to the client's fixture through {self.channel}")
+        self.ctx.log.info(f"open session: close the game to end it, or append the line 'session close'; console "
+                          f"commands go in {commands}, and lines 'client <action> [<JSON>]' to the client's fixture "
+                          f"through {self.channel}")
         self.relay = channels.Relay(self.channel, log=self.ctx.log.info)
         limit = float(self.p.get("limit") or 4 * 3600)
         deadline = time.monotonic() + limit
         observed = time.monotonic()
         pending = ""  # a line still being written: the file's end, with no newline yet
+        closing = False  # session close was read: the game is closed once the client's requests are answered
         with commands.open(encoding="utf-8") as stream:
             while all(side.alive() for side in self.sides.values()):
                 self.ctx.check_cancel()
@@ -740,7 +747,12 @@ class Session:
                         pending += chunk  # read while it was written: the rest comes on a later pass
                         continue
                     line, pending = (pending + chunk).strip(), ""
-                    if line == "client" or line.startswith("client "):
+                    if line == "session close":
+                        closing = True
+                    elif line == "session" or line.startswith("session "):
+                        self.ctx.log.warning(f"{line!r} is no line of the session's ('session close' ends it); it "
+                                             "was not sent to the server")
+                    elif line == "client" or line.startswith("client "):
                         self.relay.add(line[len("client"):])
                     elif line:
                         self.send(line)
@@ -751,6 +763,9 @@ class Session:
                     self.desktop.observe()
                     self.record["desktop"] = self.desktop.record()
                     observed = time.monotonic()
+                if closing and self.relay.current is None and not self.relay.queue:
+                    self.close_client()
+                    break
                 if time.monotonic() > deadline:
                     self.ctx.finding(f"the open session reached its limit ({processes.span(limit)}); stopped")
                     break
@@ -764,6 +779,43 @@ class Session:
         if not server.alive():
             raise Failed(f"the server exited {server.process.returncode} while the game was open", "server")
         self.mark("closed")
+
+    def close_client(self):
+        """Closes the game for a ``session close``. On a hidden desktop its windows are asked to close, which is what
+        a person closing the game does; anywhere else, or when that does not end it, its processes are asked to end.
+        Each way gets CLOSE_GRACE; a client that outlives both is killed. ``session.json`` keeps how it ended."""
+        client = self.sides["client"]
+        began = time.monotonic()
+
+        def signalled():
+            try:
+                os.killpg(client.process.pid, signal.SIGTERM)  # the client's own session: a launch script's JVM too
+            except OSError:
+                client.process.terminate()
+            return True
+
+        ways = [("signal", signalled)]
+        if self.desktop is not None:
+            ways.insert(0, ("window", self.desktop.close_windows))
+        how = None
+        for name, ask in ways:
+            if not client.alive():
+                break
+            if not ask():  # no window to ask, or a compositor that does not answer: the next way
+                continue
+            how = name
+            self.ctx.log.info("session close: " + ("asked the client's windows to close" if name == "window"
+                                                   else "asked the client's processes to end"))
+            until = time.monotonic() + CLOSE_GRACE
+            while client.alive() and time.monotonic() < until:
+                self.ctx.check_cancel()
+                time.sleep(0.2)
+        if client.alive():
+            self.ctx.log.warning(f"session close: the client did not end within {processes.span(CLOSE_GRACE)} of "
+                                 "being asked; killed")
+            processes.kill_tree(client.process)
+            how = "killed"
+        self.record["close"] = {"how": how or "ended", "seconds": round(time.monotonic() - began, 3)}
 
     def tour_views(self):
         rules, views = self.tour["rules"], self.tour["views"]

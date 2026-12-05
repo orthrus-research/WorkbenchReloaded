@@ -50,7 +50,7 @@ READY = 20.0  # seconds a compositor gets to say where its displays are
 THEIRS = ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "XAUTHORITY", "SWAYSOCK", "I3SOCK",
           "HYPRLAND_INSTANCE_SIGNATURE", "HYPRLAND_CMD", "NIRI_SOCKET", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN")
 MAGIC = b"i3-ipc"
-SUBSCRIBE, GET_OUTPUTS, GET_TREE, GET_VERSION, GET_INPUTS, GET_SEATS = 2, 3, 4, 7, 100, 101
+RUN_COMMAND, SUBSCRIBE, GET_OUTPUTS, GET_TREE, GET_VERSION, GET_INPUTS, GET_SEATS = 0, 2, 3, 4, 7, 100, 101
 PR_SET_PDEATHSIG = 1
 
 try:
@@ -346,6 +346,27 @@ class HiddenDesktop:
                 **({"input_unknown": True} if self.input_unknown else {}),
                 "windows": self.windows(), "compositor": self.compositor, "output": dict(self.output),
                 "displays": {"wayland": self._found.get("wayland"), "x": self._found.get("x")}}
+
+    def close_windows(self) -> int | None:
+        """Asks every window on this desktop to close, as a person closing it would: the compositor sends each its
+        close request, and the program ends itself. The number of windows asked; None when the compositor could not
+        be asked."""
+        if not self._found:
+            return None
+        try:
+            tree = _ask(self._found["ipc"], GET_TREE)
+            found, stack = [], [tree] if isinstance(tree, dict) else []
+            while stack:
+                node = stack.pop()
+                if node.get("pid") and node.get("id") is not None:
+                    found.append(int(node["id"]))
+                stack += list(node.get("nodes") or []) + list(node.get("floating_nodes") or [])
+            if found:
+                command = "; ".join(f"[con_id={one}] kill" for one in found)
+                _connect(self._found["ipc"], RUN_COMMAND, command.encode())[0].close()
+        except (OSError, ValueError):
+            return None
+        return len(found)
 
     # -- using it -------------------------------------------------------------------------------------------------
     def environment(self, env: dict) -> dict:

@@ -29,7 +29,8 @@ with no screen and no keyboard or mouse, the GPU drawing the game as on the pers
 open one included, never takes the person's focus or input (a driver starts its client there by the desktop's name
 and launcher, which it gets in WB_DESKTOP and WB_DESKTOP_LAUNCHER), and session.json records the windows seen on the
 desktop; a machine that cannot make one is refused before anything is built. An open session's commands.txt then
-reaches the client's fixture by its 'client <action> [<JSON>]' lines.
+reaches the client's fixture by its 'client <action> [<JSON>]' lines, and its line 'session close' closes the game
+there, where nobody can: the session ends as it does when a person closes the game.
 """
 
 from __future__ import annotations
@@ -427,7 +428,7 @@ def main(args) -> int:
           flush=True)
     if kind == "open":
         print(f"commands  {sessions / session / 'commands.txt'}  (server console lines; 'client <action> [<JSON>]' "
-              "for the client's fixture)", flush=True)
+              "for the client's fixture; 'session close' closes the game and ends the session)", flush=True)
     try:
         built = instances.build(host.context(job, "lab.build", {}, folder / "build"), str(launch), name,
                                 params=params, configure=str(Path(args.configure).resolve()) if args.configure else None,
