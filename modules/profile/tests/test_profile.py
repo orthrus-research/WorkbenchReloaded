@@ -650,8 +650,7 @@ def find_jdk(minimum: int = 25) -> Path | None:
     except Exception:  # noqa: BLE001 - no JDK registry: JAVA_HOME alone
         pass
     for home in candidates:
-        if java_of(home).exists() and (home / "bin" / ("javac.exe" if os.name == "nt" else "javac")).exists() \
-                and _major(home) >= minimum:
+        if java_of(home).exists() and (home / "bin" / "javac").exists() and _major(home) >= minimum:
             return home
     return None
 
@@ -674,7 +673,7 @@ def demo_recording() -> Path:
     source = folder / "src" / "demo" / "app" / "Busy.java"
     source.parent.mkdir(parents=True)
     source.write_text(DEMO, encoding="utf-8")
-    javac = JDK_HOME / "bin" / ("javac.exe" if os.name == "nt" else "javac")
+    javac = JDK_HOME / "bin" / "javac"
     subprocess.run([str(javac), "-d", str(folder / "classes"), str(source)], check=True, capture_output=True)
     settings = folder / "demo.jfc"
     jfc.write(settings, jfc.settings(StageMap.load(DEMO_STAGES).methods(), sample_period=0.01, threshold=0.001,
@@ -1019,7 +1018,7 @@ class Telemetry(unittest.TestCase):
 
 
 class FakeSmi:
-    """fake_nvidia_smi.py first on PATH as nvidia-smi (a .cmd shim on Windows), with its knobs set."""
+    """fake_nvidia_smi.py first on PATH as nvidia-smi, with its knobs set."""
 
     def __init__(self, **knobs):
         self.knobs = {f"FAKE_GPU_{name.upper()}": str(value) for name, value in knobs.items()}
@@ -1027,12 +1026,9 @@ class FakeSmi:
     def __enter__(self) -> "FakeSmi":
         self.folder = Path(tempfile.mkdtemp(prefix="wb-fake-smi-"))
         script = HERE / "fake_nvidia_smi.py"
-        if os.name == "nt":
-            (self.folder / "nvidia-smi.cmd").write_text(f'@"{sys.executable}" -I "{script}" %*\r\n', encoding="utf-8")
-        else:
-            shim = self.folder / "nvidia-smi"
-            shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n', encoding="utf-8")
-            shim.chmod(0o755)
+        shim = self.folder / "nvidia-smi"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
         self.saved = {name: os.environ.get(name) for name in ("PATH", "FAKE_GPU_REFUSE", "FAKE_GPU_ROUNDS")}
         for name in ("FAKE_GPU_REFUSE", "FAKE_GPU_ROUNDS"):
             os.environ.pop(name, None)

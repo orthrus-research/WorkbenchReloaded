@@ -94,16 +94,10 @@ def nest(ctx: Context, text: str, hold: float, inline: bool, sleep: float):
 
 
 def orphan(ctx: Context, seconds: float):
-    import os
     import subprocess
     import sys
-    flags = {}
-    if os.name == "nt":
-        flags["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000008  # DETACHED_PROCESS
-    else:
-        flags["start_new_session"] = True
-    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({seconds})"], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ctx.summary(f"left process {child.pid} running")
     return {"pid": child.pid}
 

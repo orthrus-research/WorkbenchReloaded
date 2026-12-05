@@ -13,6 +13,11 @@
   names the config folder's parent. The container always carries `WB_INSTANCE` and the label
   `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
   `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- The code that only ran with Workbench itself on Windows is gone from the SDK, the core, the host runner and
+  the modules: junction links for the release in service, `cmd.exe` hook commands, drive-letter project roots,
+  `msvcrt` file locks, `taskkill`, `.exe`/`.bat` launcher names, the `py` launcher in `ci.matrix`, the WMI
+  GPU query, and the tests of each. Nothing changes on Linux. What describes other machines stays: the Set's
+  Windows JDK entries, instances and packs built for Windows, the client SDKs.
 - `wb land` scrubs the commits each set-named branch would gain before any check runs. The rehearsal finds a
   push the hook would refuse, but only after the checks, and a dry landing never reached it, so `wb land --dry`
   could pass a landing whose push was sure to be refused. Where pushes are scrubbed (the hook `wb setup` writes),

@@ -143,7 +143,7 @@ class Sessions(unittest.TestCase):
         self.addCleanup(os.environ.pop, "WB_TURN_TOKEN", None)
         for name in ("FAKE_CRASH", "FAKE_IGNORE_STOP", "FAKE_OPEN_SECONDS", "FAKE_FIXTURE", "FAKE_WORLD", "FAKE_AGENT"):
             self.addCleanup(os.environ.pop, name, None)
-        self.system = "windows" if os.name == "nt" else "linux"
+        self.system = "linux"
         self.store = self.root / "store"
         self.cache = self.root / "cache"
         self.jdk = self.store / "jdks" / BUILD / self.system / f"jdk-{BUILD}"
@@ -175,7 +175,7 @@ class Sessions(unittest.TestCase):
 
     def make_jdk(self, home: Path, build: str):
         (home / "bin").mkdir(parents=True)
-        (home / "bin" / ("java.exe" if self.system == "windows" else "java")).write_bytes(b"a java")
+        (home / "bin" / "java").write_bytes(b"a java")
         (home / "release").write_text(f'JAVA_RUNTIME_VERSION="{build}"\n', encoding="utf-8")
 
     def make_instance(self, name: str):
@@ -189,7 +189,7 @@ class Sessions(unittest.TestCase):
         (staging / "server" / "server.properties").write_text("server-port=25565\nview-distance=12\n", encoding="utf-8")
         (staging / "client" / "options.txt").write_text("renderDistance:12\nmaxFps:120\n", encoding="utf-8")
         (staging / "launch.json").write_bytes(launch)
-        java = "{jdk:26}/bin/" + ("java.exe" if self.system == "windows" else "java")
+        java = "{jdk:26}/bin/java"
         files = {"{jdk:26}/release": self.jdk / "release", java: self.jdk / "bin" / Path(java).name,
                  "{cache}/libraries/lib.jar": self.cache / "libraries" / "lib.jar"}
         receipt = {
@@ -748,7 +748,7 @@ class Sessions(unittest.TestCase):
 
 
 JAVA = shutil.which("java")
-JDB = shutil.which("jdb") or (str(Path(JAVA).with_name("jdb.exe" if os.name == "nt" else "jdb")) if JAVA else None)
+JDB = shutil.which("jdb") or (str(Path(JAVA).with_name("jdb")) if JAVA else None)
 
 
 @unittest.skipUnless(JAVA and JDB and Path(JDB).is_file(), "needs a JDK with java and jdb")
@@ -764,8 +764,8 @@ class Debugger(unittest.TestCase):
             "  public static void main(String[] a) throws Exception {\n"
             "    for (int i = 0; i < 600; i++) { tick(i); Thread.sleep(100); }\n"
             "  }\n}\n", encoding="utf-8")
-        subprocess.run([str(Path(JAVA).with_name("javac.exe" if os.name == "nt" else "javac")), "-d", str(root),
-                        str(root / "Tick.java")], check=True, capture_output=True)
+        subprocess.run([str(Path(JAVA).with_name("javac")), "-d", str(root), str(root / "Tick.java")], check=True,
+                       capture_output=True)
         port = runs.free_port(runs.DEBUG_PORTS["client"])
         agent = f"-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{port}"
         game = subprocess.Popen([JAVA, agent, "-cp", str(root), "Tick"], stdout=subprocess.PIPE,

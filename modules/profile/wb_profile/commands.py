@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 import shutil
 import signal
@@ -232,7 +231,7 @@ def memory(ctx: Context, pid: int | None = None, nmt: str | None = None, system_
         raise ParamError("system_map goes with nmt: with pid the map is read from the JVM")
     notes = []
     if pid is not None:
-        jcmd = ctx.jdk(jdk) / "bin" / ("jcmd.exe" if os.name == "nt" else "jcmd")
+        jcmd = ctx.jdk(jdk) / "bin" / "jcmd"
         nmt_text = _jcmd(ctx, jcmd, pid, "VM.native_memory", "summary")
         (ctx.out / "native-memory.txt").write_text(nmt_text, encoding="utf-8")
         ctx.output("native-memory", ctx.out / "native-memory.txt", "text/plain")

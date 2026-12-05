@@ -80,15 +80,14 @@ def merged(existing: str, values: dict[str, str], jdks: list[str]) -> tuple[str,
 
 
 def values_for(workspace) -> tuple[dict[str, str], list[str]]:
-    """The set block's values on this machine, and the JDK homes: the platform's builds in the Store for this
-    operating system, then the machine's own ([runner] jdks)."""
+    """The set block's values on this machine, and the JDK homes: the platform's Linux builds in the Store, then the
+    machine's own ([runner] jdks)."""
     store = workspace.store_root()
     if store is None:
         return {}, []
     values = {"set.home": (store.parent / "sets").as_posix(), "set.store": store.as_posix(),
               "set.plugins": (store / "plugins").resolve().as_uri()}
-    system = "windows" if os.name == "nt" else "linux"
-    jdks = [p for p in sorted((store / "jdks").glob(f"*/{system}/*")) if p.is_dir()]
+    jdks = [p for p in sorted((store / "jdks").glob("*/linux/*")) if p.is_dir()]
     runner = (workspace.values.get("runner") or {}).get("jdks") or {}
     jdks += [Path(str(runner[k])) for k in sorted((k for k in runner if str(k).isdigit()), key=int)]
     return values, [str(p) for p in jdks]

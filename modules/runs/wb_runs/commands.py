@@ -52,9 +52,7 @@ def at_commit(ctx: Context, repo: str, commit: str, steps: list, keep: bool):
         for index, line in enumerate(steps, start=1):
             ctx.check_cancel()
             ctx.progress(f"step {index}", msg=line)
-            args = shlex.split(line, posix=sys.platform != "win32")
-            if sys.platform == "win32":  # non-POSIX splitting keeps the quotes around a token
-                args = [a[1:-1] if len(a) > 1 and a[0] == a[-1] and a[0] in "\"'" else a for a in args]
+            args = shlex.split(line)
             if step is None:
                 done = ctx.run(args, cwd=tree)
             else:

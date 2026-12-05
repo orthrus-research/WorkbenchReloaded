@@ -6,7 +6,6 @@ server JAR compiled here when this machine has a JDK."""
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import unittest
@@ -132,10 +131,6 @@ LAUNCH = [sys.executable, "-u", "fake_server.py", "{jvm_args}"]
 
 
 def alive(pid: int) -> bool:
-    if os.name == "nt":
-        listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True,
-                                text=True).stdout
-        return f'"{pid}"' in listed
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

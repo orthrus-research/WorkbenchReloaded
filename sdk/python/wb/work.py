@@ -15,8 +15,6 @@ moves a main checkout or touches another worktree's files."""
 
 from __future__ import annotations
 
-import ntpath
-import posixpath
 import shutil
 import subprocess
 import sys
@@ -38,7 +36,7 @@ def work_root(workspace: Workspace) -> Path:
     root = workspace.projects_root()
     if not root:
         raise WorkspaceError("no work root: set [workspace] work or [workspace] root in machine config")
-    return Path(ntpath.join(root, "work") if len(root) > 1 and root[1] == ":" else posixpath.join(root, "work"))
+    return Path(root) / "work"
 
 
 def topic_folder(branch: str) -> str:

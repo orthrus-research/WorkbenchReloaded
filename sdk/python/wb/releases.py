@@ -87,22 +87,13 @@ def make(config, repo: Path, commit: str, record: dict) -> Path:
     return target
 
 
-def _is_link(path: Path) -> bool:
-    return path.is_symlink() or bool(getattr(os.path, "isjunction", lambda _: False)(path))
-
-
 def point(config, release: Path) -> Path | None:
     """Moves ``current`` to ``release``; returns the release it named before."""
     link = current(config)
     before = Path(os.path.realpath(link)) if link.exists() else None
     if link.exists() or link.is_symlink():
-        if not _is_link(link):
+        if not link.is_symlink():
             raise RuntimeError(f"{link} is a folder, not a link; move it away before deploying")
-        os.rmdir(link) if os.name == "nt" else link.unlink()  # removes the link, never what it points at
-    if os.name == "nt":
-        done = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(link), str(release)], capture_output=True, text=True)
-        if done.returncode != 0:
-            raise RuntimeError(f"could not link {link} to {release}: {(done.stderr or done.stdout).strip()}")
-    else:
-        os.symlink(release, link, target_is_directory=True)
+        link.unlink()  # removes the link, never what it points at
+    os.symlink(release, link, target_is_directory=True)
     return before

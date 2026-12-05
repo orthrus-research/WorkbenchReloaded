@@ -61,8 +61,7 @@ class StepUser(unittest.TestCase):
             self.assertIsNone(ci._step_user())
         with mock.patch.dict(os.environ, {"WB_STEP_UID": "1100", "WB_STEP_GID": "1100", "WB_STEPS_DIR": "/s"}):
             os.environ.pop("WB_STEP_UIDS", None)
-            expected = None if os.name != "posix" else steps.StepUser(1100, 1100, Path("/s"), 1100)
-            self.assertEqual(ci._step_user(), expected)
+            self.assertEqual(ci._step_user(), steps.StepUser(1100, 1100, Path("/s"), 1100))
 
 
 def _store_gradle() -> Path | None:

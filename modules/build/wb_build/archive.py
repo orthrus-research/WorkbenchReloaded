@@ -78,8 +78,7 @@ def _matches(path: str, patterns: list[re.Pattern]) -> bool:
 
 
 def _linked(path: Path) -> bool:
-    info = path.lstat()
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)  # a reparse point
+    return stat.S_ISLNK(path.lstat().st_mode)
 
 
 def _collect(root: Path, include: list[re.Pattern], exclude: list[re.Pattern]) -> tuple[list[str], list[str]]:

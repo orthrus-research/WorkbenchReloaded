@@ -52,13 +52,7 @@ KIND = "legacy"
 
 
 def is_link(path) -> bool:
-    path = Path(path)
-    if path.is_symlink() or os.path.isjunction(path):
-        return True
-    try:
-        return bool(getattr(os.lstat(path), "st_reparse_tag", 0))
-    except OSError:
-        return False
+    return Path(path).is_symlink()
 
 
 def _under_link(path: Path) -> Path | None:
@@ -79,7 +73,7 @@ def walk(root: Path):
             for entry in sorted(entries, key=lambda e: e.name):
                 path = Path(entry.path)
                 rel = path.relative_to(root).as_posix()
-                if entry.is_symlink() or entry.is_junction() or is_link(path):
+                if entry.is_symlink():
                     yield path, rel, None
                 elif entry.is_dir(follow_symlinks=False):
                     stack.append(path)

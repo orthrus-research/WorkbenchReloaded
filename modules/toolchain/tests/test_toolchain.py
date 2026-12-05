@@ -69,7 +69,7 @@ def find_jdk() -> tuple[int, Path] | None:
     best = None
     for home in homes:
         major = _major(home)
-        javac = home / "bin" / ("javac.exe" if os.name == "nt" else "javac")
+        javac = home / "bin" / "javac"
         if major and major >= 9 and javac.is_file() and (best is None or major > best[0]):
             best = (major, home)
     return best
@@ -88,7 +88,7 @@ STAMP = (2020, 5, 17, 10, 30, 0)
 
 def javac(home: Path, sources: Path, out: Path) -> None:
     files = [str(p) for p in sources.rglob("*.java")]
-    compiler = home / "bin" / ("javac.exe" if os.name == "nt" else "javac")
+    compiler = home / "bin" / "javac"
     for release in ("8", "17"):
         done = subprocess.run([str(compiler), "--release", release, "-Xlint:-options", "-d", str(out), *files],
                               capture_output=True, text=True)
@@ -187,7 +187,7 @@ class Patch(unittest.TestCase):
         receipt = json.loads((out / "dep-1.0-patched.json").read_text(encoding="utf-8"))
         self.assertEqual((receipt["input"]["sha256"], receipt["output"]["sha256"]), (self.digest, result.data.sha256))
         self.assertEqual([r["entry"] for r in receipt["replaced"]], ["demo/Greeter.class"])
-        java = JDK[1] / "bin" / ("java.exe" if os.name == "nt" else "java")
+        java = JDK[1] / "bin" / "java"
         said = subprocess.run([str(java), "-cp", str(patched), "demo.Greeter"], capture_output=True, text=True)
         self.assertEqual(said.stdout.strip(), "patched", said.stderr)
         qualified, _ = self.patch(expect=result.data.sha256)  # the same inputs make the same bytes
@@ -296,7 +296,7 @@ def find_gradle(scratch_home: Path) -> tuple[Path, Path] | None:
     unpacked = [p for p in dists.glob("gradle-*/*/gradle-*") if p.is_dir()]
     homes += sorted(unpacked, key=lambda p: functools.cmp_to_key(maven.compare)(p.name.removeprefix("gradle-")),
                     reverse=True)
-    launchers = [h / "bin" / ("gradle.bat" if os.name == "nt" else "gradle") for h in homes]
+    launchers = [h / "bin" / "gradle" for h in homes]
     launchers += [Path(found)] if (found := shutil.which("gradle")) else []
     for index, launcher in enumerate(launchers):
         if not launcher.is_file():
@@ -730,9 +730,6 @@ class GradleHome(unittest.TestCase):
         again = (self.home / "gradle.properties").read_text(encoding="utf-8")
         self.assertEqual(again.count(gradle_home.BEGIN), 1)  # replaced, not appended
         self.assertIn("paths=/jdk26,/jdk27", again)
-        if os.name == "nt":  # a backslash escapes in a properties file: Windows paths are written with slashes
-            drive = "X" + ":"  # synthetic: built in parts, as the other path tests do
-            self.assertIn(f"paths={drive}/jdk26", gradle_home.block([drive + "\\jdk26"], False, False))
         self.assertNotIn("jdk8", again)
         self.assertFalse(commands.gradle_home(ctx, gradle_home=str(self.home), write=True)["written"])  # no change
 

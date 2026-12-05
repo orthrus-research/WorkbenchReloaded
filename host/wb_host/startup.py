@@ -127,7 +127,7 @@ def install_plan(repo: Path, platform: str, home: Path | None = None) -> Plan:
             "</plist>",
             "",
         ])
-        uid = str(os.getuid()) if hasattr(os, "getuid") else "$UID"
+        uid = str(os.getuid())
         return Plan(platform, files={plist: text},
                     commands=[["launchctl", "bootstrap", f"gui/{uid}", str(plist)]],
                     summary=f"Install the LaunchAgent {LABEL}, started in the GUI session at login")
@@ -142,7 +142,7 @@ def uninstall_plan(repo: Path, platform: str, home: Path | None = None) -> Plan:
                     files={unit_file(home): ""})
     if platform == "macos":
         plist = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-        uid = str(os.getuid()) if hasattr(os, "getuid") else "$UID"
+        uid = str(os.getuid())
         return Plan(platform, commands=[["launchctl", "bootout", f"gui/{uid}", str(plist)]],
                     summary=f"Remove the LaunchAgent {LABEL}", files={plist: ""})
     raise ValueError(f"unknown platform {platform}")

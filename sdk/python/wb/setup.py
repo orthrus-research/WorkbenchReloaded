@@ -37,11 +37,7 @@ def cli_command(config=None) -> str:
     """How a hook started by git's sh runs Workbench's CLI (a value for git config wb.cli): the release in service,
     <releases>/current, which ``bootstrap`` makes on a machine that has none."""
     from . import releases
-    command = releases.cli_command(_config(config))
-    if os.name == "nt" and " " in command.removeprefix("cmd.exe //c "):
-        raise WorkspaceError(f"{command} has a space in its path, which a hook cannot pass to cmd.exe; set "
-                             "[paths] releases to a folder without one")
-    return command
+    return releases.cli_command(_config(config))
 
 
 def bootstrap(config=None) -> dict | None:

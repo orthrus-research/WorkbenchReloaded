@@ -9,7 +9,6 @@ daemon cannot read) the manifest's ``mem_gb`` stands."""
 
 from __future__ import annotations
 
-import ntpath
 import posixpath
 import subprocess
 import tomllib
@@ -67,12 +66,12 @@ def _show(repo: Path, commit: str, name: str) -> str | None:
 
 def _host_repo(config: dict, repo: str) -> str:
     """As ci's own lookup: a relative repo is under ``projects_root``."""
-    if (len(repo) > 2 and repo[1] == ":" and repo[2] in "\\/") or repo.startswith(("/", "\\\\")):
+    if repo.startswith("/"):
         return repo
     root = str(config.get("projects_root") or "")
     if not root:
         return repo
-    return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
+    return posixpath.join(root, repo)
 
 
 def _local(roots: list, value: str) -> Path:

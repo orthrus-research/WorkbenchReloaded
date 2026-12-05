@@ -492,7 +492,7 @@ class Links(unittest.TestCase):
         link = root / "riven" / ".local" / "frozen"
         link.parent.mkdir(parents=True)
         kind = platform.make_link(link, target)
-        self.assertEqual(kind, "junction" if os.name == "nt" else "symlink")
+        self.assertEqual(kind, "symlink")
         self.assertTrue(platform.is_link(link))
         self.assertTrue((link / "manifest.json").exists())
         self.assertTrue(platform.same_volume(target, link.parent))
@@ -609,10 +609,9 @@ class JdkLock(unittest.TestCase):
         from types import SimpleNamespace
         from wb_core.requirements import find_jdks
         root = Path(tempfile.mkdtemp())
-        java = "java.exe" if os.name == "nt" else "java"
         for name in ("corretto-26.0.2.11.1", "temurin-26.0.2.1+1", "corretto-8.472.08.1"):
             (root / name / "bin").mkdir(parents=True)
-            (root / name / "bin" / java).write_text("")
+            (root / name / "bin" / "java").write_text("")
         found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
         self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
         self.assertEqual(found["8"], str(root / "corretto-8.472.08.1"))  # the only 8: Corretto's
@@ -623,7 +622,6 @@ class JdkLock(unittest.TestCase):
         from types import SimpleNamespace
         from wb_core.requirements import find_jdks
         root = Path(tempfile.mkdtemp())
-        java = "java.exe" if os.name == "nt" else "java"
         builds = [self.build("8", "linux-x64", version="1.8.0_514-b01"), self.build("26", "linux-x64",
                                                                                   version="26.0.2.1+1"),
                   self.build("28-ea", "linux-x64", version="28-beta+25-ea"),
@@ -632,7 +630,7 @@ class JdkLock(unittest.TestCase):
                                                       "temurin-28-beta+25-ea", "corretto-8.472.08.1"])
         for build in builds:
             (root / build.folder / "bin").mkdir(parents=True)
-            (root / build.folder / "bin" / java).write_text("")
+            (root / build.folder / "bin" / "java").write_text("")
         found = find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
         self.assertEqual(found["8"], str(root / "temurin-8-1.8.0_514-b01"))  # Temurin's, before Corretto's
         self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))

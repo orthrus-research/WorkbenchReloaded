@@ -526,7 +526,7 @@ def _walk_files(root: Path):
             for entry in entries:
                 child = Path(entry.path)
                 rel = child.relative_to(root).as_posix()
-                if entry.is_symlink() or entry.is_junction() or is_link(child):
+                if entry.is_symlink():
                     yield rel, None
                 elif entry.is_dir(follow_symlinks=False):
                     stack.append(child)

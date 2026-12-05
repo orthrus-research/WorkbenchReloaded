@@ -202,7 +202,7 @@ class Keys(unittest.TestCase):
     def test_a_key_from_the_home_folder_is_made_there_and_read_from_there(self):
         ctx = Ctx()
         ctx.config = {"key": "~/private/runner.pem"}
-        with mock.patch.dict("os.environ", {"HOME": str(self.folder), "USERPROFILE": str(self.folder)}), \
+        with mock.patch.dict("os.environ", {"HOME": str(self.folder)}), \
                 mock.patch.object(runner, "mounted_folders", return_value=[self.folder / "projects"]):
             made = commands.runner_key(ctx, bits=2048)
             self.assertEqual(commands._key_path(ctx), self.folder / "private" / "runner.pem")

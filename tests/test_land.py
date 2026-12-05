@@ -356,14 +356,13 @@ class Land(unittest.TestCase):
         self.assertIn("wb land set=", refused)
 
     def test_9d_gradle_in_a_step_is_the_sets_gradle_with_the_sets_arguments(self):
-        import os
         from wb_core import setfile
         revision = "b" * 40
         setfile.export(self.store.parent / "sets", revision, setfile.dump(
             {**EMPTY_SET, "platform": {"java": 26, "gradle": {"version": "9.8.1"}}}))
-        binary = self.store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin" / ("gradle.bat" if os.name == "nt" else "gradle")
+        binary = self.store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin" / "gradle"
         binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_text("@echo gradle %*\r\n" if os.name == "nt" else '#!/bin/sh\necho gradle "$@"\n', encoding="utf-8")
+        binary.write_text('#!/bin/sh\necho gradle "$@"\n', encoding="utf-8")
         binary.chmod(0o755)
         envelope = self.c.submit("ci.run", {"project": "gradled", "set": revision}).result(timeout=300)
         self.assertEqual(envelope.outcome, "ok", envelope.summary)
@@ -767,7 +766,6 @@ class Reach(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import os
         root = Path(tempfile.mkdtemp(prefix="wb-reach-"))
         cls.root = root
         cls.lib, cls.lib_remote = project(root, "lib")
@@ -786,9 +784,9 @@ class Reach(unittest.TestCase):
         out = root / "out"
         cls.store = out / "store"
         # The set's Gradle in the Store, so a run hands its steps -Pset.dir and -Pset.store (never run here).
-        binary = cls.store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin" / ("gradle.bat" if os.name == "nt" else "gradle")
+        binary = cls.store / "gradle" / "9.8.1" / "gradle-9.8.1" / "bin" / "gradle"
         binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_text("@echo gradle %*\r\n" if os.name == "nt" else '#!/bin/sh\necho gradle "$@"\n', encoding="utf-8")
+        binary.write_text('#!/bin/sh\necho gradle "$@"\n', encoding="utf-8")
         binary.chmod(0o755)
         cls.d = Daemon(f"""
             [workspace]

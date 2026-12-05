@@ -150,16 +150,16 @@ is the lease file and that each checkout's old in-tree route to it, and to the l
 landing: `wb land --doctor-exempt <project>:<glob> --reason <why>` (repeatable; the project has a line or is
 registered, the glob is relative to its top), and `--doctor-unexempt <project>:<glob>` removes one.
 
-`ci.matrix` is a portability lane: on a host (Windows, macOS or Linux, no GPU needed, so it runs beside a game) it
+`ci.matrix` is a portability lane: on the host (no GPU needed, so it runs beside a game) it
 clones a checkout's commit clean and runs one command per Python, `{python}` standing for each interpreter:
 
 ```sh
 wb run ci.matrix checkout=. 'command=["{python}","-m","unittest","discover"]' 'pythons=["3.12","3.14"]'
 ```
 
-A version is looked for where hosts keep them: the `py` launcher and every interpreter it lists on Windows (uv's and
-conda's too), `python3.12` on PATH elsewhere, and uv's wherever uv is installed, each asked its version before it is
-used. An interpreter path is used as given. `requirements=[...]` gives each version an environment of its own;
+A version is looked for where the host keeps them: `python3.12` on PATH, and uv's where uv is installed, each asked
+its version before it is used. An interpreter path is used as given. `requirements=[...]` gives each version an
+environment of its own;
 `folder=` runs the command in a folder of the checkout and `env=` adds variables (`'env={"PYTHONPATH":"src"}'`).
 Each version's exit, time and output are kept, with `matrix.json` over all of them; a failure, or a Python the host
 lacks, is a finding.

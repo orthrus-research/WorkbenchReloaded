@@ -19,7 +19,6 @@ from pathlib import Path
 from wb_core import steps as step_users
 from wb_core.module import Cancelled, Context, EnvironmentProblem, ParamError
 
-EXE = ".exe" if os.name == "nt" else ""
 _PACKAGE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.M)
 _MAIN = re.compile(r"\bvoid\s+main\s*\(")
 _COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
@@ -99,7 +98,7 @@ def run(ctx: Context, args: list, *, timeout: float, cwd=None, env: dict | None 
 
 
 def tool(home: Path, name: str) -> Path:
-    path = Path(home) / "bin" / f"{name}{EXE}"
+    path = Path(home) / "bin" / name
     if not path.is_file():
         raise EnvironmentProblem(f"{name} is not in {home}: a JDK, not a JRE, is needed")
     return path

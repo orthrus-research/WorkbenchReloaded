@@ -89,27 +89,21 @@ def _folder(ctx: Context, key: str, default: Path) -> Path:
     value = ctx.config.get(key)
     if ctx.machine != "host":
         return Path(value) if value else default
-    found = _host_form(str(value)) if value else None
-    if found is not None:
-        return found
+    if value:
+        return _host_form(str(value))
     if key == "records":
-        where = f"{str(value)!r} is under no root this host has" if value else "are nowhere"
-        raise EnvironmentProblem(f"CI's records {where}, so a host check's pass would be kept where ci.run never "
+        raise EnvironmentProblem("CI's records are nowhere, so a host check's pass would be kept where ci.run never "
                                  "looks; set [paths] out, the read-write root they are kept in (<out>/ci/records)")
     return _host_state(ctx) / default.relative_to(_state())
 
 
-def _host_form(value: str) -> Path | None:
-    """A configured path as this host names it: a container path under a root is translated back; a container path
-    under no root (the daemon's own state) has no host form here."""
+def _host_form(value: str) -> Path:
+    """A configured path as this host names it: a container path under a root is translated back."""
     try:
         from wb.workspace import Workspace
-        path = Workspace().host_path(value)
+        return Workspace().host_path(value)
     except Exception:  # noqa: BLE001 - no machine config (a test, a bare checkout): the path as given
-        path = Path(value)
-    if os.name == "nt" and str(path) == str(Path(value)) and value.startswith("/"):
-        return None
-    return path
+        return Path(value)
 
 
 def _host_state(ctx: Context) -> Path:
@@ -155,17 +149,14 @@ def _project(ctx: Context, name: str) -> dict:
 def _host_repo(ctx: Context, name: str, repo: str) -> str:
     """A project's checkout as the host names it. A relative ``repo`` (as a shared config writes it) is under the
     machine's ``[modules.ci] projects_root``."""
-    import ntpath
     import posixpath
-    windows = len(repo) > 2 and repo[1] == ":" and repo[2] in "\\/"
-    if windows or repo.startswith(("/", "\\\\")):
+    if repo.startswith("/"):
         return repo
     root = ctx.config.get("projects_root")
     if not root:
         raise EnvironmentProblem(f"modules.ci.projects.{name}.repo = {repo!r} is relative, and [modules.ci] "
                                  "projects_root is not set")
-    root = str(root)
-    return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
+    return posixpath.join(str(root), repo)
 
 
 # The signals whose numbers Linux and macOS share, for naming one where this Python's own table lacks it.
@@ -742,19 +733,17 @@ def _gradle_launcher(ctx: Context, work: Path, revision: str, extra: list | None
     except setfile.SetError:
         platform = {}
     version = str((platform.get("gradle") or {}).get("version") or "")
-    found = sorted((root / "gradle" / version).glob("*/bin/" + ("gradle.bat" if os.name == "nt" else "gradle"))) \
-        if version else []
+    found = sorted((root / "gradle" / version).glob("*/bin/gradle")) if version else []
     if not found:
         why = (f"no Gradle {version} in the Store for set {revision[:12]}: wb run store.platform" if version
                else "no set revision for this run: wb work sync, or name one with set=<revision>")
         launcher.write_text(f"import sys\nsys.exit('{{gradle}}: {why}')\n", encoding="utf-8")
         return launcher, "", ""
-    system = "windows" if os.name == "nt" else "linux"
     jdks = []
     for major, jdk in sorted((platform.get("jdk") or {}).items()):
-        jdks += [str(p) for p in sorted((root / "jdks" / str(jdk.get("build")) / system).glob("*")) if p.is_dir()]
-    # Through sh off Windows: a distribution unpacked from a zip may carry no execute bit on bin/gradle.
-    args = [*([] if os.name == "nt" else ["sh"]), str(found[0]), f"-Pset.dir={sets / revision}", f"-Pset.store={root}",
+        jdks += [str(p) for p in sorted((root / "jdks" / str(jdk.get("build")) / "linux").glob("*")) if p.is_dir()]
+    # Through sh: a distribution unpacked from a zip may carry no execute bit on bin/gradle.
+    args = ["sh", str(found[0]), f"-Pset.dir={sets / revision}", f"-Pset.store={root}",
             f"-Pset.plugins={(root / 'plugins').resolve().as_uri()}",
             "-Pset.exact=true", "-Porg.gradle.java.installations.auto-detect=false",
             "-Porg.gradle.java.installations.auto-download=false"]

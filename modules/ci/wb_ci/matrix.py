@@ -3,10 +3,9 @@
 The checkout's commit (``commit``, by default its HEAD) is cloned clean once, and for each of ``pythons`` the
 command runs in that clone with ``{python}`` naming the interpreter: in ``folder`` inside it, with ``env`` added to
 its environment (the record keeps the variables' names, not their values). A Python is named by its path or by
-version (``3.12``): the ``py`` launcher's own and every interpreter it lists on Windows, ``python3.12`` on PATH
-elsewhere, and uv's where uv is installed, each asked its version before it is used. With ``requirements``, each
-version gets an environment of its own, made from those files (relative to the checkout's top), so the run tests
-the packages that version resolves.
+version (``3.12``): ``python3.12`` on PATH, and uv's where uv is installed, each asked its version before it is
+used. With ``requirements``, each version gets an environment of its own, made from those files (relative to the
+checkout's top), so the run tests the packages that version resolves.
 Each version's exit code, time and last lines are kept; a failing version, or one the host lacks, is a finding.
 Host routines without a GPU run beside a lease holder, so the matrix never waits for a game.
 """
@@ -29,7 +28,6 @@ SCHEMA = "wb.ci.matrix/1"
 
 
 VERSION = re.compile(r"\d+(?:\.\d+){1,2}")
-LISTED = re.compile(r"^\s*-V:(?P<tag>\S+)\s+(?:\*\s+)?(?P<path>\S.*?)\s*$")  # a line of py -0p
 
 
 def _quiet(argv: list[str]) -> subprocess.CompletedProcess | None:
@@ -47,17 +45,9 @@ def _ask(argv: list[str]) -> tuple[str, str] | None:
 
 
 def _candidates(spec: str) -> list[list[str]]:
-    """Where a version may be on this host, most usual first: the py launcher's own and every interpreter it lists
-    (any company's: uv's, conda's) on Windows, pythonX.Y on PATH elsewhere, and uv's where uv is installed."""
+    """Where a version may be on this host, most usual first: pythonX.Y on PATH, and uv's where uv is installed."""
     found = []
-    if os.name == "nt" and shutil.which("py"):
-        found.append(["py", f"-{spec}"])
-        listed = _quiet(["py", "-0p"])
-        for line in (listed.stdout.splitlines() if listed and listed.returncode == 0 else []):
-            named = LISTED.match(line)
-            if named and any(v == spec or v.startswith(spec + ".") for v in VERSION.findall(named["tag"])):
-                found.append([named["path"]])
-    elif shutil.which(f"python{spec}"):
+    if shutil.which(f"python{spec}"):
         found.append([shutil.which(f"python{spec}")])
     if shutil.which("uv"):
         located = _quiet(["uv", "python", "find", "--no-project", spec])
@@ -93,7 +83,7 @@ def python_version(python: str) -> str:
 def inside(name: str, what: str) -> str:
     """A path relative to the checkout's top that stays inside it, as POSIX; else a usage error."""
     path = Path(name)
-    if path.is_absolute() or path.drive or ".." in path.parts:
+    if path.is_absolute() or ".." in path.parts:
         raise ParamError(f"{what}: {name} must be relative to the checkout's top, inside it")
     return path.as_posix()
 
@@ -144,7 +134,7 @@ def _lanes(ctx: Context, root: Path, tree: Path, full: str, command: list, pytho
             ctx.progress("environment", msg=f"Python {spec}")
             venv = ctx.work / "venvs" / str(index)
             made = processes.run(ctx, [interpreter, "-m", "venv", str(venv)], cwd=tree, timeout=600)
-            python = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+            python = str(venv / "bin" / "python")
             pip = [python, "-m", "pip", "install", "-q", *[a for r in requirements for a in ("-r", str(tree / r))]]
             installed = processes.run(ctx, pip, cwd=tree, timeout=1800) if made.code == 0 else made
             if installed.code != 0:

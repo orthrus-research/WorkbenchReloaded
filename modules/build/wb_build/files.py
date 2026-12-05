@@ -4,6 +4,7 @@ at all, ``.sha256`` sidecars, and the lock that concurrent writers of one folder
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import os
 import shutil
@@ -81,34 +82,22 @@ def write_sidecar(path: Path, digest: str) -> Path:
 
 
 def _try_lock(handle) -> bool:
-    handle.seek(0)
     try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError:
         return False
 
 
 def _unlock(handle) -> None:
-    handle.seek(0)
-    if os.name == "nt":
-        import msvcrt
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
 def locked(path: Path, ctx: Context | None = None, patience: float = 120.0):
-    """Holds an exclusive lock on the first byte of ``path`` (created when missing). Every process that locks the same
-    file this way waits for the others, so a read-modify-write of a shared file never loses another writer's change.
-    Waits up to ``patience`` seconds; cancelling the job stops the wait."""
+    """Holds an exclusive lock on ``path`` (created when missing). Every process that locks the same file this way
+    waits for the others, so a read-modify-write of a shared file never loses another writer's change. Waits up to
+    ``patience`` seconds; cancelling the job stops the wait."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as handle:
         deadline = time.monotonic() + patience

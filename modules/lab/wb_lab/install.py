@@ -60,7 +60,7 @@ def install_server(ctx: Context, installer: str, sha256: str, jdk: str, launch: 
     env = {}
     if jdk:
         home = ctx.jdk(jdk)
-        values["java"] = str(home / "bin" / ("java.exe" if os.name == "nt" else "java"))
+        values["java"] = str(home / "bin" / "java")
         env = {"JAVA_HOME": str(home), "PATH": str(home / "bin") + os.pathsep + os.environ.get("PATH", "")}
     elif any("{java}" in str(item) for item in launch):
         raise ParamError("launch uses {java}, so it needs a jdk")

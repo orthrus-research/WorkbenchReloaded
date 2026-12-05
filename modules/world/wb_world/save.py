@@ -3,7 +3,7 @@ selection takes, and the rule that refuses a world a game may still have open.""
 
 from __future__ import annotations
 
-import os
+import fcntl
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -267,12 +267,8 @@ def _held(lock: Path) -> bool:
     """Whether another program holds an OS lock on the file, as newer games do while a world is open."""
     try:
         with open(lock, "rb") as handle:
-            if os.name == "nt":
-                handle.read(1)  # a range another process has locked cannot be read
-            else:
-                import fcntl
-                fcntl.lockf(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.lockf(handle, fcntl.LOCK_UN)
+            fcntl.lockf(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.lockf(handle, fcntl.LOCK_UN)
     except (BlockingIOError, PermissionError):
         return True
     return False

@@ -521,8 +521,8 @@ class LaunchBundles(unittest.TestCase):
         playing on a display that is not there."""
         import subprocess
         bash = shutil.which("bash")
-        if not bash or os.name == "nt":
-            self.skipTest("needs bash and a POSIX shell's tools")
+        if not bash:
+            self.skipTest("needs bash")
         _, _, out = self.make(gpu=False)
         files = out / "files"
         jdk = files / "store" / "jdks" / self.BUILD / "linux"

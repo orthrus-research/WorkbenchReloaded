@@ -128,13 +128,13 @@ def release(step: StepUser):
 
 
 def user() -> StepUser | None:
-    """This job's step user, or None where there is none (only a POSIX container has one). With a pool, the first call
+    """This job's step user, or None where there is none (only a container has one). With a pool, the first call
     takes a user of it for this process, and every later call answers the same user."""
     global _taken
     if _taken is not None:
         return _taken
     group, area = os.environ.get("WB_STEP_GID"), os.environ.get("WB_STEPS_DIR")
-    if os.name != "posix" or not (group and area):
+    if not (group and area):
         return None
     uids = pool()
     if uids is None:

@@ -264,7 +264,7 @@ class Stubs(unittest.TestCase):
     def test_the_cli_command_names_the_release_in_service(self):
         command = setup.cli_command()
         self.assertIn("current", command)  # never a working tree: a hook runs what wb deploy put in service
-        self.assertTrue(command.endswith(("wb.cmd", "wb")), command)
+        self.assertTrue(command.endswith("/bin/wb"), command)
 
 
 class Rules(unittest.TestCase):

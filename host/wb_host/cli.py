@@ -98,7 +98,7 @@ def _carry_out(plan, yes: bool, removing: bool = False, root: bool = False) -> i
     if not yes:
         print("Nothing changed. Run again with --yes to do it.")
         return 0
-    if root and hasattr(os, "geteuid") and os.geteuid() != 0:
+    if root and os.geteuid() != 0:
         print("A server's units are the system's: run it as root (sudo wb host install --yes).", file=sys.stderr)
         return 2
     return startup.apply(plan, removing=removing)

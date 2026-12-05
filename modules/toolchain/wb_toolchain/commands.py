@@ -145,7 +145,7 @@ def patch(ctx: Context, jar: str, sha256: str, sources: str, classes: list, clas
     if not java_sources:
         raise ParamError(f"{ctx.host_path(sources)} holds no .java sources")
     home = ctx.jdk(jdk)
-    javac = home / "bin" / ("javac.exe" if os.name == "nt" else "javac")
+    javac = home / "bin" / "javac"
     if not javac.is_file():
         raise EnvironmentProblem(f"JDK {jdk} has no javac ({javac})")
     compiled_dir = ctx.work / "classes"

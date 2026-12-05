@@ -82,8 +82,7 @@ def runner_key(ctx: Context, bits: int = 3072):
     # Written new, never over another file: the folder is the user's own, under their profile.
     with open(path, "x", encoding="ascii") as handle:
         handle.write(app.private_pem(key))
-    if os.name != "nt":
-        os.chmod(path, 0o600)
+    os.chmod(path, 0o600)
     public = app.public_pem(key)
     ctx.summary(f"made a {bits}-bit runner key at {path}; add the public key to the gate's runners table")
     return {"key": str(path), "public_key": public}

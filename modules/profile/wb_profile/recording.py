@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import collections
 import json
-import os
 import struct
 import subprocess
 import threading
@@ -137,7 +136,7 @@ class Stream:
 
 
 def java_of(home: Path) -> Path:
-    return Path(home) / "bin" / ("java.exe" if os.name == "nt" else "java")
+    return Path(home) / "bin" / "java"
 
 
 def export(java: Path, recording: Path, start: int, end: int, types: Iterable[str],

@@ -1,7 +1,7 @@
 """wb-host (spec 12): runs declared host routines natively on the host for the container, one worker process
 per run, holding the GPU lease for routines that need the GPU.
 
-A host routine is a command whose ``runs_on`` includes ``host``. The container sends it with Windows paths;
+A host routine is a command whose ``runs_on`` includes ``host``. The container sends it with the host's paths;
 the runner never runs anything a manifest does not declare.
 """
 

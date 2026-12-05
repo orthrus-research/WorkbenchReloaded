@@ -424,7 +424,7 @@ class Session:
         java = None
         if o.jdk:
             home = ctx.jdk(o.jdk)
-            java = home / "bin" / ("java.exe" if os.name == "nt" else "java")
+            java = home / "bin" / "java"
             if not java.is_file():
                 raise EnvironmentProblem(f"JDK {o.jdk} at {home} has no {java.name}")
             release = _release(home)

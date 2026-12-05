@@ -416,7 +416,7 @@ class Ci(unittest.TestCase):
         commands.hook(Ctx(), "demo", True)
         text = (hooks / "pre-push").read_text(encoding="utf-8")
         self.assertIn("ci.gate project=demo", text)
-        self.assertIn("wb.cmd" if os.name == "nt" else "/bin/wb", text)
+        self.assertIn("/bin/wb", text)
         self.assertTrue((hooks / "pre-push.before-workbench").exists())
         commands.hook(Ctx(), "demo", False)
         self.assertEqual((hooks / "pre-push").read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n")
@@ -761,13 +761,6 @@ class PythonLookup(unittest.TestCase):
             sys.path.insert(0, str(REPO / "modules" / module))
         from wb_ci import matrix
         cls.matrix = matrix
-
-    def test_the_py_launchers_list_is_read_with_any_company(self):
-        drive = "X" + ":"  # an install folder as the launcher prints it, spaces and all
-        own, other = f"{drive}\\Python314\\python.exe", f"{drive}\\Program Files\\uv python\\python.exe"
-        listed = [f" -V:3.14 *        {own}", f" -V:Astral/CPython3.11.15 {other}"]
-        named = [self.matrix.LISTED.match(line) for line in listed]
-        self.assertEqual([(n["tag"], n["path"]) for n in named], [("3.14", own), ("Astral/CPython3.11.15", other)])
 
     def test_a_version_is_taken_only_from_an_interpreter_that_is_it(self):
         from unittest import mock

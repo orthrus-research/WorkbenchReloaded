@@ -14,7 +14,6 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-EXE = ".exe" if os.name == "nt" else ""
 
 # Declarations with the names and retention of the Mixin, Forge and loader annotations the commands
 # read, so javac writes class files shaped as real mods' are. Only their shape matters.
@@ -99,10 +98,10 @@ def find_jdks() -> dict[str, str]:
         candidates += list(json.loads(os.environ.get("WB_JDKS") or "{}").values())
     candidates += [v for k, v in sorted(os.environ.items()) if k == "JAVA_HOME" or re.fullmatch(r"JAVA_HOME_\d+_X64", k)]
     candidates += [Path(f).parent for f in os.environ.get("PATH", "").split(os.pathsep)
-                   if f and (Path(f) / f"javac{EXE}").is_file()]
+                   if f and (Path(f) / "javac").is_file()]
     found: dict[str, str] = {}
     for home in map(Path, candidates):
-        major = _major(home) if (home / "bin" / f"javac{EXE}").is_file() else None
+        major = _major(home) if (home / "bin" / "javac").is_file() else None
         if major:
             found.setdefault(major, str(home))
     return dict(sorted(found.items(), key=lambda item: int(item[0])))
@@ -134,7 +133,7 @@ def compile_java(home: str, sources: dict[str, str], out: Path, *, classpath=(),
     """Compiles ``{relative path: source}`` into the folder ``out``; fails the test on an error."""
     files = write_sources(out.parent / (out.name + "-src"), sources)
     out.mkdir(parents=True, exist_ok=True)
-    args = [str(Path(home) / "bin" / f"javac{EXE}"), "-encoding", "UTF-8", "-nowarn", "-Xlint:-options", "-d", str(out)]
+    args = [str(Path(home) / "bin" / "javac"), "-encoding", "UTF-8", "-nowarn", "-Xlint:-options", "-d", str(out)]
     if release:
         args += ["--release", str(release)]
     if classpath:

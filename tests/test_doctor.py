@@ -73,12 +73,9 @@ def temporary(test) -> Path:
 
 
 def link(target: Path, at: Path):
-    """A folder link as the old route made them: a junction on Windows, a symlink elsewhere."""
+    """A folder link as the old route made them: a symlink."""
     at.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(target)], check=True, capture_output=True)
-    else:
-        os.symlink(target, at, target_is_directory=True)
+    os.symlink(target, at, target_is_directory=True)
 
 
 class PreConversion(unittest.TestCase):

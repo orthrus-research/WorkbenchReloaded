@@ -126,8 +126,7 @@ def old_commands(old: Path, manifest: dict, tools: Path) -> dict[str, list[str]]
             (Path(scratch) / side).mkdir()
         # argv looks for the installer's argument file in the server folder: the mirror has it where the old one does
         version = manifest.get("runtimeVersion") or manifest["release"]["tag_name"]
-        relative = Path("libraries/com/cleanroommc/cleanroom") / version / ("win_args.txt" if os.name == "nt"
-                                                                           else "unix_args.txt")
+        relative = Path("libraries/com/cleanroommc/cleanroom") / version / "unix_args.txt"
         if (Path(manifest["server"]) / relative).is_file():
             (Path(scratch) / "server" / relative).parent.mkdir(parents=True)
             (Path(scratch) / "server" / relative).write_text("")

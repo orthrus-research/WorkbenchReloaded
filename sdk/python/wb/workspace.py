@@ -7,7 +7,6 @@ git common dir, so a parked main checkout stops mattering."""
 
 from __future__ import annotations
 
-import ntpath
 import json
 import os
 import posixpath
@@ -103,9 +102,8 @@ class Workspace:
                 repo = str(entry.get("repo") or "")
                 if not repo:
                     continue
-                absolute = (len(repo) > 2 and repo[1] == ":") or repo.startswith(("/", "\\\\"))
-                if not absolute and root:
-                    repo = ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
+                if root and not repo.startswith("/"):
+                    repo = posixpath.join(root, repo)
                 path = Path(repo)
                 found[name] = Project(name, dict(entry), path, common_dir(path) if path.is_dir() else None)
             self._projects = found

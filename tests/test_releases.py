@@ -4,6 +4,7 @@ stays."""
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,7 @@ class Releases(unittest.TestCase):
     def tearDown(self):
         link = releases.current(self.config)
         if link.exists() or link.is_symlink():
-            os.rmdir(link) if os.name == "nt" else link.unlink()
+            link.unlink()
         if self.saved is None:
             os.environ.pop("WB_RELEASES", None)
         else:
@@ -187,20 +188,7 @@ class ImageInputs(unittest.TestCase):
 
 
 # -- image/code.sh: which code the container runs -------------------------------------------------------------------
-def _sh() -> str | None:
-    import shutil
-    found = shutil.which("sh")
-    if found:
-        return found
-    exec_path = subprocess.run(["git", "--exec-path"], capture_output=True, text=True).stdout.strip()
-    for parent in Path(exec_path).parents:  # Git for Windows: <git>/mingw64/libexec/git-core
-        for candidate in (parent / "usr" / "bin" / "sh.exe", parent / "bin" / "sh.exe"):
-            if candidate.is_file():
-                return str(candidate)
-    return None
-
-
-SH = _sh()
+SH = shutil.which("sh")
 CODE_SCRIPT = (Path(harness.REPO) / "image" / "code.sh").as_posix()
 ENTRYPOINT = (Path(harness.REPO) / "image" / "entrypoint.sh").as_posix()
 
@@ -235,7 +223,7 @@ class CodeScript(unittest.TestCase):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
         clean.update({"WB_STATE_DIR": self.state.as_posix(), "WB_RELEASE_MOUNT": self.mount.as_posix(),
                       "WB_BAKED_CODE": self.baked.as_posix(), "WB_PYTHON": Path(sys.executable).as_posix(),
-                      "WB_CODE_SCRIPT": CODE_SCRIPT, "MSYS_NO_PATHCONV": "1"})
+                      "WB_CODE_SCRIPT": CODE_SCRIPT})
         clean.update(env)
         return subprocess.run([SH, "-c", script], env=clean, capture_output=True, text=True)
 
@@ -257,13 +245,11 @@ class CodeScript(unittest.TestCase):
         self.assertTrue((copy / "core" / "wb_core" / "__init__.py").is_file())
         self.assertEqual((self.state / "releases" / "last").read_text(encoding="utf-8").strip(), self.name)
         # Later starts run the copy even with nothing mounted: nothing on the host reaches it.
-        import shutil
         shutil.rmtree(self.mount)
         self.mount.mkdir()
         self.assertEqual(self.pick(WB_RELEASE=self.name)[0], copy.as_posix())
 
     def test_the_volume_keeps_the_release_it_runs_and_the_one_before(self):
-        import shutil
         names = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"]
         for name in names:
             shutil.rmtree(self.mount)
@@ -296,7 +282,6 @@ class CodeScript(unittest.TestCase):
         code_tree(self.baked)
         code, _, commit = self.pick(WB_COMMIT="baked-commit")
         self.assertEqual((code, commit), (self.baked.as_posix(), "baked-commit"))  # an older image keeps its own
-        import shutil
         shutil.rmtree(self.baked)
         done = self.run_script(f'. "{CODE_SCRIPT}"; wb_pick_code copy')
         self.assertEqual(done.returncode, 1)
@@ -309,7 +294,7 @@ class CodeScript(unittest.TestCase):
         self.assertEqual(done.stdout, self.mount.as_posix())  # read in place, nothing written outside releases/
         self.assertFalse((self.state / "x").exists())
 
-    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "as root the entrypoint drops privileges")
+    @unittest.skipIf(os.geteuid() == 0, "as root the entrypoint drops privileges")
     def test_the_entrypoint_starts_its_command_on_the_chosen_code(self):
         code_tree(self.mount, self.commit)
         done = self.run_script(f'exec sh "{ENTRYPOINT}" sh -c \'printf "%s %s" "$WB_CODE" "$WB_COMMIT"\'',
@@ -345,7 +330,7 @@ class ComposeCode(unittest.TestCase):
     def tearDown(self):
         link = releases.current(self.config)
         if link.exists() or link.is_symlink():
-            os.rmdir(link) if os.name == "nt" else link.unlink()
+            link.unlink()
         if self.saved is None:
             os.environ.pop("WB_RELEASES", None)
         else:
@@ -539,7 +524,7 @@ class Deploy(unittest.TestCase):
             patch.stop()
         link = releases.current(self.config)
         if link.exists() or link.is_symlink():
-            os.rmdir(link) if os.name == "nt" else link.unlink()
+            link.unlink()
         self.env.stop()
         self.folder.cleanup()
 
@@ -642,7 +627,7 @@ class Setup(unittest.TestCase):
     def tearDown(self):
         link = releases.current(self.config)
         if link.exists() or link.is_symlink():
-            os.rmdir(link) if os.name == "nt" else link.unlink()
+            link.unlink()
         self.env.stop()
         self.folder.cleanup()
 
@@ -701,8 +686,8 @@ class Setup(unittest.TestCase):
 
 
 class Nightly(unittest.TestCase):
-    """Retention and the backup run each night from the release in service: setup installs them on Windows and
-    prints them elsewhere, and the backup keeps only its newest runs, touching nothing else."""
+    """Retention and the backup run each night from the release in service: setup installs a timer for each, and the
+    backup keeps only its newest runs, touching nothing else."""
 
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

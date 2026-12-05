@@ -232,14 +232,9 @@ def overflow(path: Path, index: int, count: int = 1) -> None:
 
 
 HOLD_LOCK = """
-import os, sys, time
+import fcntl, sys, time
 handle = open(sys.argv[1], "r+b")
-if os.name == "nt":
-    import msvcrt
-    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 3)
-else:
-    import fcntl
-    fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 print("locked", flush=True)
 time.sleep(60)
 """

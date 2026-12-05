@@ -41,18 +41,15 @@ class TheStepUser(unittest.TestCase):
         steps._taken = None  # a job takes its user once; each test is a job of its own
         self.addCleanup(setattr, steps, "_taken", None)
 
-    def test_only_a_posix_container_with_the_entrypoints_variables_has_one(self):
+    def test_only_a_container_with_the_entrypoints_variables_has_one(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             for key in (*STEP_ENV, "WB_STEP_UIDS"):
                 os.environ.pop(key, None)
             self.assertIsNone(steps.user())
         # an older image's one user, for every run, as it was
-        with mock.patch.dict(os.environ, STEP_ENV), mock.patch.object(steps.os, "name", "posix"):
+        with mock.patch.dict(os.environ, STEP_ENV):
             os.environ.pop("WB_STEP_UIDS", None)
             self.assertEqual(steps.user(), steps.StepUser(1100, 1100, Path("/var/lib/wb-steps"), 1100))
-        steps._taken = None
-        with mock.patch.dict(os.environ, STEP_ENV), mock.patch.object(steps.os, "name", "nt"):
-            self.assertIsNone(steps.user())
 
     def test_a_pool_hands_each_job_a_user_and_a_group_of_its_own(self):
         self.assertEqual(steps.pool({"WB_STEP_UIDS": "1101-1104"}), [1101, 1102, 1103, 1104])
@@ -83,7 +80,6 @@ class TheStepUser(unittest.TestCase):
         self.assertEqual(sorted(steps.processes_of(1101, proc)), [10, 12])
         self.assertEqual(steps.processes_of(1200, proc), [])
 
-    @unittest.skipUnless(os.name == "posix", "the pool's locks are POSIX file locks")
     def test_a_taken_user_is_not_taken_again_and_its_leftovers_are_stopped(self):
         area = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, area, True)

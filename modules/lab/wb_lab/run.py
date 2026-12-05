@@ -229,8 +229,7 @@ def verify(receipt: dict, roots: dict[str, Path]) -> list[str]:
 
 
 def gpu() -> dict:
-    """The GPU's name and driver version: nvidia-smi where it is on PATH, else the system's display adapter (WMI on
-    Windows), else unknown."""
+    """The GPU's name and driver version: nvidia-smi where it is on PATH, else unknown."""
     if shutil.which("nvidia-smi"):
         try:
             done = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
@@ -240,19 +239,6 @@ def gpu() -> dict:
                 return {"name": name, "driver": driver, "source": "nvidia-smi"}
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    if os.name == "nt":
-        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
-        if shell:
-            query = ("Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | "
-                     "Select-Object -First 1 Name,DriverVersion | ConvertTo-Json -Compress")
-            try:
-                done = subprocess.run([shell, "-NoProfile", "-Command", query], capture_output=True, text=True,
-                                      timeout=30)
-                value = json.loads(done.stdout) if done.returncode == 0 and done.stdout.strip() else None
-                if isinstance(value, dict) and value.get("Name"):
-                    return {"name": value["Name"], "driver": value.get("DriverVersion") or "unknown", "source": "wmi"}
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                pass
     return {"name": "unknown", "driver": "unknown", "source": None}
 
 

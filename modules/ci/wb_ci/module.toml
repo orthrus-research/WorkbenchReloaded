@@ -167,7 +167,7 @@ params.cwd = { type = "path.in", optional = true, digest = "git", summary = "run
 
 [[command]]
 name = "matrix"
-summary = "Run a project's command once per Python on the host (a portability lane that needs no GPU): a clean clone of its commit, each interpreter by version (py launcher on Windows, pythonX.Y elsewhere) or path, an environment per version from requirements when given, and each version's result kept."
+summary = "Run a project's command once per Python on the host (a portability lane that needs no GPU): a clean clone of its commit, each interpreter by version (pythonX.Y on PATH, or uv's) or path, an environment per version from requirements when given, and each version's result kept."
 handler = "wb_ci.matrix:matrix"
 runs_on = ["host"]
 resources = { cpu = 1 }

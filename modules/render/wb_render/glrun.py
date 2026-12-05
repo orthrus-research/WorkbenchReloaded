@@ -73,8 +73,6 @@ def gl_run(ctx: Context, checkout: str, task: str, project: str, gradle: list, a
             raise ParamError(str(error)) from None
     if gradle:
         wrapper = [str(item).replace("{checkout}", str(root)) for item in gradle]
-    elif os.name == "nt":
-        wrapper = [str(root / "gradlew.bat")]
     else:
         wrapper = ["sh", str(root / "gradlew")]
     env = {}

@@ -1,38 +1,24 @@
-"""A tool's looping query run in the background, its lines turned into samples as they come.
-
-The tool runs without a console window (on Windows a console program started from a windowless host would open
-one, over the game it watches), and stopping it ends its whole process tree, so a wrapper on PATH goes with it.
-"""
+"""A tool's looping query run in the background, its lines turned into samples as they come."""
 
 from __future__ import annotations
 
 import collections
-import os
 import subprocess
 import threading
-
-HIDDEN = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
 def run(args: list[str], timeout: float = 30) -> tuple[int, str]:
     """A short query: (exit code, output with errors)."""
     done = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout, **HIDDEN)
+                          errors="replace", timeout=timeout)
     return done.returncode, done.stdout + done.stderr
 
 
 def end(process: subprocess.Popen):
-    """Ends a process and what it started."""
+    """Ends a process: terminated, then killed when it has not ended within five seconds."""
     if process.poll() is not None:
         return
-    if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=10,
-                           **HIDDEN)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    else:
-        process.terminate()
+    process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -57,8 +43,7 @@ class Sampler:
 
     def start(self) -> "Sampler":
         self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                        **HIDDEN)
+                                        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         self._threads = [threading.Thread(target=self._read, name="gpu-sampler", daemon=True),
                          threading.Thread(target=self._drain, name="gpu-sampler-errors", daemon=True)]
         for thread in self._threads:
