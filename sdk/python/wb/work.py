@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .workspace import Project, Workspace, WorkspaceError, common_dir, git
 
-SCRATCH = ("build/", ".gradle/", "out/")  # what finish may throw away with a member
+SCRATCH = ("build/", ".gradle/", "out/", "__pycache__/")  # what finish may throw away with a member
 
 
 def _say(text: str):
@@ -230,7 +230,14 @@ def finish(workspace: Workspace) -> int:
             continue
         repo = project.repo if project else member
         base = _default_branch(project) if project else "main"
-        merged = not git(repo, "rev-list", f"origin/{base}..{branch}", check=False)  # nothing the remote lacks
+        # Judged against the remote as it is now, and against every branch there: a pull request may have merged
+        # since the last fetch, and into a branch other than the default (a set line).
+        git(repo, "fetch", "--quiet", "--prune", "origin", check=False)
+        holders = [ref.strip() for ref in (git(repo, "branch", "-r", "--contains", branch, check=False) or "").splitlines()
+                   if "->" not in ref and ref.strip() != f"origin/{branch}"]
+        merged = bool(holders)
+        if merged:
+            base = (f"origin/{base}" if f"origin/{base}" in holders else holders[0]).split("/", 1)[1]
         git(repo, "worktree", "remove", "--force", str(member))  # only scratch is left: checked just above
         _say(f"{member.name}: removed {member}")
         if merged:

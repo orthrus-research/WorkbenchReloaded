@@ -538,6 +538,36 @@ class ToolsWithADaemon(unittest.TestCase):
         self.assertIn("wb up", result["content"][0]["text"])
 
 
+class ReplacedByADeploy(unittest.TestCase):
+    """A server whose release a deploy replaced says to reconnect it, where the daemon's refusal said to deploy."""
+
+    NOTE = "this server runs release aaa and a deploy has put bbb in service: reconnect the wb MCP server"
+
+    def test_a_refused_request_and_a_verb_both_say_to_reconnect(self):
+        from wb.client import WbError
+
+        class Refused:
+            def __getattr__(self, name):
+                def refuse(*args, **kwargs):
+                    raise WbError("this CLI runs Workbench aaa and the daemon bbb: run wb deploy", 409)
+                return refuse
+
+        stale = mcp.Server(tools=mcp.Tools(client=Refused, runner=lambda *a, **k: (0, "done"), replaced=lambda: self.NOTE))
+        result = stale.handle(request("tools/call", {"name": "status", "arguments": {}}))["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn(self.NOTE, result["content"][0]["text"])
+        self.assertNotIn("run wb deploy", result["content"][0]["text"])
+        result = stale.handle(request("tools/call", {"name": "cli", "arguments": {"args": ["work"]}}))["result"]
+        self.assertIn("done", result["content"][0]["text"])
+        self.assertIn(self.NOTE, result["content"][0]["text"])
+
+    def test_a_server_in_service_adds_nothing(self):
+        fresh = mcp.Server(tools=mcp.Tools(client=lambda: None, runner=lambda *a, **k: (0, "done"), replaced=lambda: None))
+        result = fresh.handle(request("tools/call", {"name": "cli", "arguments": {"args": ["work"]}}))["result"]
+        self.assertEqual(result["content"][0]["text"], "exit 0  wb work\ndone")
+        self.assertIsNone(mcp.replaced_by_a_deploy())  # a checkout is no release
+
+
 class OverPipes(unittest.TestCase):
     """The verb as a client starts it: one message per line each way, nothing else on stdout, gone when stdin closes."""
 

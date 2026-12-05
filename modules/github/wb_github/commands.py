@@ -119,6 +119,10 @@ def runner_round(ctx: Context):
             raise EnvironmentProblem(str(error)) from None
         # superseded or expired after the last renewal: the gate completed the check itself
         done = {"conclusion": "superseded", "sent": False}
-    ctx.summary(f"{lease['repo']} #{lease['pull']} {lease['head'][:12]}: "
-                + (f"the gate concluded {done['conclusion']}" if done["sent"] else "superseded while it ran"))
+    text = (f"{lease['repo']} #{lease['pull']} {lease['head'][:12]}: "
+            + (f"the gate concluded {done['conclusion']}" if done["sent"] else "superseded while it ran"))
+    if done["sent"] and done["conclusion"] != "success":
+        ctx.finding(text)  # the round did its work, and what it examined did not pass: a finding, not ok
+    else:
+        ctx.summary(text)
     return {"leased": lease["run"], "conclusion": done["conclusion"]}
