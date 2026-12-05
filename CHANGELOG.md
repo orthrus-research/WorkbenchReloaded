@@ -34,6 +34,9 @@
 - `wb jobs` and the `jobs` tool show a run of jobs that ended alike as one row with its count and since when.
   A schedule's rounds (a runner that asks its gate every two minutes) filled the list, so the jobs a person ran
   were not on it. `--all` (`all` for the tool) lists every job on its own row, and `--json` is unchanged.
+- `wb work adopt` takes a worktree from inside it, and answers "in its Work already" for one that is. It refused
+  the folder you stood in, for a platform that could not move a folder in use, and reported a worktree already in
+  its Work as "exists already". A move git refuses is reported with git's own words.
 - Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
   `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
   every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own

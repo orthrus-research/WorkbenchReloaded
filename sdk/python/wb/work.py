@@ -16,6 +16,7 @@ from __future__ import annotations
 import ntpath
 import posixpath
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -184,20 +185,22 @@ def adopt(workspace: Workspace, path: str) -> int:
     if (source / ".git").is_dir():
         raise WorkspaceError(f"{source} is a main checkout, which stays where it is; make a Work instead: "
                              f"`wb work start <branch> {project.name}`")
-    if Path.cwd().resolve() == source or source in Path.cwd().resolve().parents:
-        raise WorkspaceError(f"you stand in {source}, which git cannot move while a shell uses it: "
-                             f"`cd ..; wb work adopt {source}`")
     branch = git(source, "rev-parse", "--abbrev-ref", "HEAD")
     if branch == "HEAD":
         raise WorkspaceError(f"{source} is detached; check out a branch in it first")
     folder = work_root(workspace) / topic_folder(branch)
     target = folder / project.name
+    if target.resolve() == source:
+        _say(f"{project.name}: {source} is in its Work already")
+        return 0
     if target.exists():
-        raise WorkspaceError(f"{target} exists already")
+        raise WorkspaceError(f"{target} exists already: another worktree of {project.name} is on {branch}'s Work "
+                             "folder; finish that one, or rename this branch")
     folder.mkdir(parents=True, exist_ok=True)
-    done = git(project.repo, "worktree", "move", str(source), str(target), check=False)
-    if done is None or not target.exists():
-        raise WorkspaceError(f"git could not move {source}: close any shell or editor that uses it, then retry")
+    moved = subprocess.run(["git", "worktree", "move", str(source), str(target)], cwd=project.repo,
+                           capture_output=True, text=True)
+    if moved.returncode != 0 or not target.exists():
+        raise WorkspaceError(f"git could not move {source}: {(moved.stderr or moved.stdout).strip()[-300:]}")
     _say(f"{project.name}: moved {source} to {target}")
     _say(f"cd {target}")
     return 0

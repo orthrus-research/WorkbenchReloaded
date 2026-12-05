@@ -124,12 +124,14 @@ class Work(unittest.TestCase):
     def test_a_hand_made_worktree_is_adopted_and_a_main_checkout_is_not(self):
         hand = self.root / "hand-wt"
         git(self.repo, "worktree", "add", "-q", "-b", "topic/x", str(hand), "origin/main")
-        code, _, err = self.wb("adopt", str(hand), where=hand)
-        self.assertEqual(code, 2)
-        self.assertIn("cd ..", err)
-        code, out, _ = self.wb("adopt", str(hand))
-        self.assertEqual(code, 0, out)
-        self.assertTrue((self.root / "work" / "topic-x" / "demo" / "a.txt").is_file())
+        code, out, err = self.wb("adopt", str(hand), where=hand)  # from inside it too: the folder moves under you
+        self.assertEqual(code, 0, out + err)
+        adopted = self.root / "work" / "topic-x" / "demo"
+        self.assertTrue((adopted / "a.txt").is_file())
+        self.assertFalse(hand.exists())
+        code, out, err = self.wb("adopt", str(adopted), where=adopted)  # asked again: it is where it belongs
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("in its Work already", out + err)
         code, _, err = self.wb("adopt", str(self.repo))
         self.assertEqual(code, 2)
         self.assertIn("main checkout", err)
