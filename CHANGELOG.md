@@ -2,6 +2,13 @@
 
 ## 0.1.0 (unreleased)
 
+- `wb work finish` judges a branch by the remote as it is now, and by every branch there: it fetches first, and a
+  branch that a remote branch other than the default holds (a pull request merged into a set line) is deleted as
+  merged. Python's `__pycache__` folders are scratch, like build output, and no longer keep a member.
+- A `github.runner` round whose verdict was not success settles as a finding, not ok, so a failed gate shows in
+  the job list by its outcome.
+- The MCP server says when a deploy has replaced the release it started from. The daemon refused its requests with
+  "run wb deploy" while its verbs still ran on the old code; both now say to reconnect the server.
 - `[modules.github] key` may start with `~`: `github.runner-key` and `github.runner` expand it to the user's home.
   They took it as written before, and since a host job runs in a run folder of its own, the key was made inside that
   folder and the next round found none. A key path that is still relative is refused.
