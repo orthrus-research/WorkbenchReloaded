@@ -5,6 +5,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from unittest import mock
 
@@ -636,6 +637,40 @@ class JdkLock(unittest.TestCase):
         self.assertEqual(found["8"], str(root / "temurin-8-1.8.0_514-b01"))  # Temurin's, before Corretto's
         self.assertEqual(found["26"], str(root / "temurin-26.0.2.1+1"))
         self.assertEqual(found["28-ea"], str(root / "temurin-28-beta+25-ea"))
+
+    def test_a_distributions_jdks_are_found_after_the_machines_own(self):
+        """/usr/lib/jvm, where a Linux distribution's packages put JDKs: its folders read by their major, Java 8's
+        1.8.0 too, its aliases and runtime-only packages left out, and a JDK of the machine's own taking a key."""
+        from types import SimpleNamespace
+        from wb_core import requirements
+        own, system, home = (Path(tempfile.mkdtemp()) for _ in range(3))
+
+        def jdk(root: Path, name: str, javac: bool = True):
+            (root / name / "bin").mkdir(parents=True)
+            (root / name / "bin" / "java").write_text("")
+            if javac:
+                (root / name / "bin" / "javac").write_text("")
+        jdk(own, "temurin-26.0.2.1+1")
+        eight = "java-1.8.0-openjdk-1.8.0.392.b08-4.fc41.x86_64"
+        for name in ("java-26-openjdk", "java-26-temurin", "java-21-openjdk-amd64", eight):
+            jdk(system, name)
+        jdk(system, "java-17-openjdk", javac=False)  # the runtime alone
+        (system / "default").symlink_to(system / "java-26-temurin")
+
+        def find(root: Path) -> dict:
+            with mock.patch.object(requirements, "SYSTEM_JDKS", system), \
+                    mock.patch.object(requirements, "_in_container", return_value=False), \
+                    mock.patch("pathlib.Path.home", return_value=home):
+                return requirements.find_jdks(SimpleNamespace(core={"jdks": {"root": str(root)}}))
+        found = find(own)
+        self.assertEqual(found["26"], str(own / "temurin-26.0.2.1+1"))  # the machine's own first
+        self.assertEqual(found["21"], str(system / "java-21-openjdk-amd64"))
+        self.assertEqual(found["8"], str(system / eight))
+        self.assertNotIn("17", found)
+        self.assertNotIn("default", found)
+        self.assertEqual(find(Path(tempfile.mkdtemp()))["26"], str(system / "java-26-temurin"))  # before OpenJDK's
+        with mock.patch.object(requirements, "_in_container", return_value=True):
+            self.assertNotIn("21", requirements.find_jdks(SimpleNamespace(core={"jdks": {"root": str(own)}})))
 
     def test_the_repositorys_lock_matches_its_policy_and_rentals_take_the_x64_build(self):
         pins = self.pins.load()

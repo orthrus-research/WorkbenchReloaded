@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 
 from .owners import Owners
 from .recording import ANYTIME, Event, Span, Stream
-from .stages import OUTSIDE, StageMap, split_tick, stage_of
+from .stages import OUTSIDE, StageMap, StageSpans, split_tick, stage_of
 from .timeline import Timeline
 from .windows import Index, Window, overlap, union
 
@@ -293,8 +293,10 @@ class Profile:
         if not spans and not boundary:
             return None
         parts, lengths = Counter(), sorted(end - start for _, start, end in spans)
+        nested = {thread: StageSpans(found) for thread, found in children.items()}
         for thread, start, end in spans:
-            parts.update(split_tick(start, end, children[thread]))
+            found = nested.get(thread)
+            parts.update(split_tick(start, end, found.near(start, end) if found else []))
         count = len(spans)
         return {"count": count, "boundary": boundary,
                 "meanMs": _ms(sum(lengths) / count) if count else None,

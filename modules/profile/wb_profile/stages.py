@@ -16,6 +16,8 @@ tick's wall time is split once: every instant goes to the innermost stage span c
 
 from __future__ import annotations
 
+import bisect
+import itertools
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -81,6 +83,22 @@ def stage_of(frames, stages: dict[str, str], tick: str | None) -> str:
     if tick is None or tick in frames:
         return OTHER
     return OUTSIDE
+
+
+class StageSpans:
+    """One thread's stage spans, (start, end, stage), found by the interval they may overlap without a look at
+    every span: sorted by start, beside the running maximum of their ends. A span before the first whose reach
+    passes ``start`` ends by then, and one from the first that starts at ``end`` or later begins after, so a tick
+    reads only the spans near it, and a recording's ticks are split in time near their number, not its square."""
+
+    def __init__(self, spans):
+        self.spans = sorted(spans)
+        self.starts = [a for a, _, _ in self.spans]
+        self.reach = list(itertools.accumulate((b for _, b, _ in self.spans), max))
+
+    def near(self, start: int, end: int) -> list:
+        """Every span overlapping [start, end), and perhaps some beside it that split_tick leaves out."""
+        return self.spans[bisect.bisect_right(self.reach, start):bisect.bisect_left(self.starts, end)]
 
 
 def split_tick(start: int, end: int, spans) -> Counter:
