@@ -30,7 +30,7 @@ still builds what it built before.
 
 | Args | Does |
 |---|---|
-| `["work", "start", "<branch>", "<project>", ...]` | a Work: `<work root>/<branch as a folder>/<project>`, one worktree per project, each on `<branch>`, cut from its remote's default branch |
+| `["work", "start", "<branch>", "<project>", ...]` | a Work: `<work root>/<branch as a folder>/<project>`, one worktree per project, each on `<branch>`, cut from its remote's default branch (from its set line while that branch is behind it) |
 | `["work", "add", "<project>"]` | another member in the Work of `cwd` |
 | `["work", "adopt", "<path>"]` | moves a worktree made by hand into a Work |
 | `["work", "finish"]` | removes the Work's members that hold nothing unsaved |

@@ -71,6 +71,38 @@ class Work(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("exists already", err)
 
+    def test_start_cuts_from_the_line_while_the_branch_is_behind_it(self):
+        import json
+        home = self.root / "set.git"  # a Set whose line for demo is one commit ahead of the remote's main
+        git(self.root, "init", "-q", "--bare", "-b", "main", str(home))
+        (self.repo / "a.txt").write_text("landed\n", encoding="utf-8")
+        git(self.repo, "commit", "-q", "-am", "landed, branch behind")
+        line = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "reset", "-q", "--hard", "origin/main")
+
+        def set_names(commit):
+            seed = self.root / "set-seed"
+            if not seed.is_dir():
+                git(self.root, "clone", "-q", str(home), str(seed))
+            (seed / "set.json").write_text(json.dumps({"projects": {"demo": {"commit": commit, "branch": "main"}}}),
+                                           encoding="utf-8")
+            git(seed, "add", "-A")
+            git(seed, "commit", "-q", "-m", "set")
+            git(seed, "push", "-q", "origin", "HEAD:main")
+        set_names(line)
+        self.values["workspace"]["set"] = str(home)
+        code, out, err = self.wb("start", "feat/next", "demo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(git(self.root / "work" / "feat-next" / "demo", "rev-parse", "HEAD"), line)
+        self.assertIn("its line in the Set (origin/main is behind it", out + err)
+        # The branch at its line, or past it: the remote's branch, as ever.
+        set_names(git(self.repo, "rev-parse", "origin/main"))
+        code, out, err = self.wb("start", "feat/after", "demo")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(git(self.root / "work" / "feat-after" / "demo", "rev-parse", "HEAD"),
+                         git(self.repo, "rev-parse", "origin/main"))
+        self.assertIn("from origin/main at", out + err)
+
     def test_finish_removes_what_holds_nothing_and_keeps_unsaved_work(self):
         self.wb("start", "fix/one", "demo")
         topic = self.root / "work" / "fix-one"

@@ -7,9 +7,10 @@
     wb work adopt <path>                    move a worktree made by hand into a Work (git worktree move)
     wb work finish                          remove the Work's members that hold nothing unsaved
 
-A member is cut from the project's default branch on its remote (origin/HEAD), fetched first. The work root is
-[workspace] work in machine config, else a folder named work under the projects root. Nothing here moves a main
-checkout or touches another worktree's files."""
+A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
+line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
+work root is [workspace] work in machine config, else a folder named work under the projects root. Nothing here
+moves a main checkout or touches another worktree's files."""
 
 from __future__ import annotations
 
@@ -125,11 +126,27 @@ def _member(workspace: Workspace, project: Project, folder: Path, branch: str) -
     if exists:
         raise WorkspaceError(f"{project.name} has a branch {branch} already (git checks a branch out in one worktree "
                              f"only): choose another name, or adopt the worktree that has it")
-    git(project.repo, "worktree", "add", "-q", "-b", branch, str(target), f"origin/{base}")
+    start, said = _cut_from(workspace, project, base)
+    git(project.repo, "worktree", "add", "-q", "-b", branch, str(target), start)
     git(target, "branch", "--quiet", "--unset-upstream", check=False)
-    _say(f"{project.name}: {target} on {branch}, from origin/{base} at "
+    _say(f"{project.name}: {target} on {branch}, from {said} at "
          f"{git(target, 'rev-parse', '--short=12', 'HEAD')}")
     return target
+
+
+def _cut_from(workspace: Workspace, project: Project, base: str) -> tuple[str, str]:
+    """What a new member is cut from, and the words for it: the remote's default branch, or the project's line in
+    the Set while that branch is behind it (a landing has not moved the branch yet). Only a commit that descends
+    from the line can land, so work cut from the branch then would have to be rebased before it could."""
+    line = workspace.set_line(project.name) or {}
+    commit = str(line.get("commit") or "")
+    if commit and (line.get("branch") or base) == base:
+        tip = git(project.repo, "rev-parse", "--verify", "--quiet", f"origin/{base}^{{commit}}", check=False)
+        held = git(project.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
+        if tip and held and tip != held and subprocess.run(
+                ["git", "merge-base", "--is-ancestor", tip, held], cwd=project.repo, capture_output=True).returncode == 0:
+            return held, f"its line in the Set (origin/{base} is behind it: a landing has not moved the branch yet)"
+    return f"origin/{base}", f"origin/{base}"
 
 
 def start(workspace: Workspace, branch: str, names: list[str]) -> int:

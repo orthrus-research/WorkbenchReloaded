@@ -41,6 +41,9 @@
   detached processes that had ended on their own and waited to be reaped (git's background maintenance after each
   commit leaves one), and counted a process again on each sweep until it was gone. They are now reaped without a
   word, and each process that still ran is counted once.
+- `wb work start` and `wb work add` cut a member from the project's line in the Set while its branch is behind
+  that line (a landing whose branch has not moved yet). A member cut from the branch could not land ("does not
+  descend from its line") until it was rebased by hand.
 - Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
   `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
   every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own
