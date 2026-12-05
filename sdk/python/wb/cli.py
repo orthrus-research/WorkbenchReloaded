@@ -208,15 +208,19 @@ def cmd_show(args) -> int:
 
 
 def cmd_jobs(args) -> int:
-    listed = _client().jobs(state=args.state, command=args.command, limit=args.limit,
+    from .client import ALIKE_FETCH, alike, folded
+    fold = not (args.json or args.all)  # as rows for a person: like jobs in a run are one row
+    listed = _client().jobs(state=args.state, command=args.command,
+                            limit=min(args.limit * ALIKE_FETCH, 1000) if fold else args.limit,
                             caller=caller() if args.mine else None)
     if args.json:
         print(json.dumps(listed, indent=1, default=str))
         return 0
-    for env in listed:
+    rows = folded(listed)[:args.limit] if fold else [(env, 1, "") for env in listed]
+    for env, count, since in rows:
         state = env["state"] + (f" ({env['phase']})" if env.get("phase") and env["state"] == "queued" else "")
         print(f"{env['job']}  {state:<21} {str(env.get('outcome') or ''):<11} {env['command']:<24} "
-              f"{env.get('summary') or ''}"[:160])
+              f"{env.get('summary') or ''}"[:160] + alike(count, since))
     return 0
 
 
@@ -633,6 +637,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("--mine", action="store_true",
                    help="only the jobs submitted from this worktree (or with this WB_CALLER, when it is set)")
+    p.add_argument("--all", action="store_true",
+                   help="every job on its own row: a run of jobs that ended alike (a schedule's rounds) is otherwise "
+                        "one row with its count")
     p = add("ls", cmd_ls, "list commands")
     p.add_argument("module", nargs="?")
     p = add("help", cmd_help, "describe a command")
