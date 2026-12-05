@@ -4,5 +4,7 @@
 *.psd1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# Every change adds an entry at the top of the changelog: keep both sides' entries instead of a conflict.
+CHANGELOG.md merge=union
 *.png binary
 *.jar binary
