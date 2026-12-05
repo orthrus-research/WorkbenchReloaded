@@ -207,7 +207,7 @@ def submit(h: Handler, query):
     _same_code(h)
     envelope = h.server.workbench.submit(body["command"], body.get("params") or {}, out=body.get("out"),
                                          fresh=bool(body.get("fresh")),
-                                         path_style=body.get("path_style", "windows"),
+                                         path_style=body.get("path_style", "posix"),
                                          idempotency_key=h.headers.get("Idempotency-Key"),
                                          parent=h.headers.get("X-Wb-Parent"), caller=h.headers.get("X-Wb-Caller"),
                                          locks=body.get("locks"))

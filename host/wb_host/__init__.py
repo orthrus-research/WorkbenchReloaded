@@ -1,1 +1,1 @@
-"""wb-host: the Windows host runner (spec 12)."""
+"""wb-host: the host runner (spec 12)."""

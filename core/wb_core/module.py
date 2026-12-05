@@ -212,7 +212,8 @@ class Context:
     def jdk(self, version: str | int) -> Path:
         key = str(version)
         if key not in self._jdks:
-            raise EnvironmentProblem(f"JDK {key} is not available (have: {', '.join(sorted(self._jdks)) or 'none'})")
+            from .requirements import jdk_missing
+            raise EnvironmentProblem(jdk_missing(key, self._jdks))
         home = Path(self._jdks[key])
         release = home / "release"
         build = key
@@ -225,7 +226,7 @@ class Context:
 
     def java(self, version: str | int) -> Path:
         home = self.jdk(version)
-        exe = home / "bin" / ("java.exe" if os.name == "nt" else "java")
+        exe = home / "bin" / "java"
         return exe
 
     def secret(self, name: str) -> str:
@@ -245,7 +246,7 @@ class Context:
         from .paths import PathMap
         from .settings import Root
         roots = [Root(**r) for r in self.spec.get("roots", [])]
-        return PathMap(roots).to_host(str(container_path), self.spec.get("path_style", "windows"))
+        return PathMap(roots).to_host(str(container_path))
 
     def requote(self, quote: dict, reason: str):
         raise QuoteChanged(quote, reason)

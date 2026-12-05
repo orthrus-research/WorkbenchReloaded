@@ -7,6 +7,7 @@ from __future__ import annotations
 import _thread
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from wb_profile.owners import (  # noqa: E402
     thread_group,
 )
 from wb_profile.recording import HEADER, Span, Stream, export, java_of, span  # noqa: E402
-from wb_profile.stages import OTHER, OUTSIDE, StageMap, split_tick, stage_of  # noqa: E402
+from wb_profile.stages import OTHER, OUTSIDE, StageMap, StageSpans, split_tick, stage_of  # noqa: E402
 from wb_profile.timeline import Timeline  # noqa: E402
 from wb_profile.windows import Index, Window, iso, offset, resolve, timestamp, union  # noqa: E402
 
@@ -171,6 +172,20 @@ class Stages(unittest.TestCase):
         parts = split_tick(0, 100, [(10, 50, "world"), (20, 30, "network"), (40, 120, "save"), (200, 300, "x")])
         self.assertEqual(dict(parts), {"other": 10, "world": 30, "network": 10, "save": 50})
         self.assertEqual(sum(parts.values()), 100)
+
+    def test_a_tick_is_split_by_the_spans_near_it_as_by_them_all(self):
+        rng = random.Random(7)
+        spans = [(a, a + rng.choice((1, 5, 40, 900)), rng.choice("abc")) for a in (rng.randrange(10_000)
+                                                                                    for _ in range(600))]
+        spans += [(0, 10_000, "long"), (5_000, 5_100, "edge"), (5_100, 5_200, "edge")]
+        index = StageSpans(spans)
+        for start in [*range(0, 10_000, 97), 4_900, 5_000, 5_100, 5_200, 9_999]:
+            end = start + rng.choice((1, 50, 100, 400))
+            self.assertEqual(split_tick(start, end, index.near(start, end)), split_tick(start, end, spans),
+                             (start, end))
+        ticks = StageSpans((t, t + 3, "stage") for t in range(0, 300_000, 10))  # nested, as a game's are
+        self.assertEqual(index.near(20_000, 30_000), [])
+        self.assertEqual(len(ticks.near(150_000, 150_010)), 1)
 
     def test_map_and_sample_stages(self):
         stages = StageMap.load({"tick": "net.game.Server::tick", "stages": {"net.game.World::update": "world"}},
@@ -591,8 +606,10 @@ DEMO = textwrap.dedent("""\
 
         public static void main(String[] args) throws Exception {
             long end = System.nanoTime() + (long) (Double.parseDouble(args[0]) * 1e9);
+            // The worker takes the lock only briefly between spins of its own: re-taken in a tight loop, an unfair
+            // monitor stays with the worker and main waits on it the whole recording, with no execution sample.
             Thread worker = new Thread(() -> {
-                while (System.nanoTime() < end) { synchronized (LOCK) { spin(20_000); } }
+                while (System.nanoTime() < end) { spin(40_000); synchronized (LOCK) { spin(2_000); } }
             }, "worker-1");
             worker.start();
             while (System.nanoTime() < end) tick();

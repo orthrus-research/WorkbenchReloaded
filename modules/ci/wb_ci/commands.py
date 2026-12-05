@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 import wb_tools.adapter  # noqa: F401  (puts the absorbed orthrus engine on sys.path)
-from wb_core import filelock  # noqa: E402
+from wb_core import filelock, requirements  # noqa: E402
 from orthrus_tools import actions as engine
 from wb_build.files import write_atomic
 from wb_core.module import Context, EnvironmentProblem, ParamError
@@ -168,9 +168,6 @@ def _host_repo(ctx: Context, name: str, repo: str) -> str:
     return ntpath.join(root, repo) if len(root) > 1 and root[1] == ":" else posixpath.join(root, repo)
 
 
-# Whether the processes this module starts are Windows processes. A Windows exit code may be an NTSTATUS; on Linux
-# and macOS a negative return code is the signal that ended the process (subprocess's -N), never a status.
-WINDOWS = os.name == "nt"
 # The signals whose numbers Linux and macOS share, for naming one where this Python's own table lacks it.
 POSIX_SIGNALS = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 13: "SIGPIPE",
                  14: "SIGALRM", 15: "SIGTERM"}
@@ -184,36 +181,18 @@ def _signal_name(number: int) -> str | None:
 
 
 def exit_text(code: int | None) -> str:
-    """An exit code as a person reads it: a Windows NTSTATUS (a process that could not start or was ended, such as
-    0xC0000142 when a DLL could not initialise) in hex; elsewhere a process ended by a signal by the signal's name;
-    any other in decimal."""
+    """An exit code as a person reads it: a process ended by a signal (subprocess's -N) by the signal's name, any
+    other in decimal."""
     if code is None:
         return "no exit code"
-    if code < 0 and not WINDOWS:
+    if code < 0:
         name = _signal_name(-code)
         return f"ended by {name}" if name else f"ended by signal {-code}"
-    if code < 0:
-        code &= 0xFFFFFFFF
-    return f"exit 0x{code:08X}" if WINDOWS and code >= 0xC0000000 else f"exit {code}"
-
-
-def silent_start_failure(code: int | None, output: str) -> bool:
-    """Whether a tool died without a word with a Windows NTSTATUS: a start that failed (a session out of resources
-    does this to a process now and then), worth one more try, unlike anything the tool itself reported. Only a
-    Windows process can: elsewhere a silent negative code is a signal (a kill, the out-of-memory killer), which
-    another try would not mend."""
-    if not WINDOWS or code is None or output.strip():
-        return False
-    return (code & 0xFFFFFFFF) >= 0xC0000000
+    return f"exit {code}"
 
 
 def _git(ctx: Context, args: list[str], cwd: Path | None = None, check: bool = True) -> str:
     done = ctx.run(["git", *args], cwd=cwd, env=GIT_SAFE, log_output=False)
-    if done.returncode != 0 and silent_start_failure(done.returncode, done.stdout):
-        ctx.log.warning(f"git {' '.join(args[:4])} ended at once with {exit_text(done.returncode)} and no output; "
-                        "trying it once more")
-        time.sleep(2)
-        done = ctx.run(["git", *args], cwd=cwd, env=GIT_SAFE, log_output=False)
     if check and done.returncode != 0:
         said = done.stdout.strip()[-400:] or "no output"
         raise EnvironmentProblem(f"git {' '.join(args[:4])} failed ({exit_text(done.returncode)}): {said}")
@@ -311,7 +290,7 @@ def _jdk_env(ctx: Context, major: str) -> dict:
             env[f"JAVA_HOME_{key}_X64"] = home
     if major:
         if major not in jdks:
-            raise EnvironmentProblem(f"JDK {major} is not available (have: {', '.join(sorted(jdks)) or 'none'})")
+            raise EnvironmentProblem(requirements.jdk_missing(major, jdks))
         env["JAVA_HOME"] = jdks[major]
         env["PATH"] = os.pathsep.join([str(Path(jdks[major]) / "bin"), os.environ.get("PATH", "")])
     return env
@@ -1303,12 +1282,7 @@ exit 1
 
 
 def _wb_command(repo_root: Path) -> str:
-    """How a hook (run by git's sh) starts the wb CLI on this platform."""
-    if os.name == "nt":
-        cmd = repo_root / "bin" / "wb.cmd"
-        if " " in str(cmd):
-            raise EnvironmentProblem(f"{cmd} has a space in its path, which a hook cannot pass to cmd.exe")
-        return "cmd.exe //c " + str(cmd).replace("\\", "\\\\")
+    """How a hook (run by git's sh) starts the wb CLI."""
     return '"' + (repo_root / "bin" / "wb").as_posix() + '"'
 
 

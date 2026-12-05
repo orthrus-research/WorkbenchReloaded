@@ -241,7 +241,7 @@ Exercises the core: echo, sleep, fail, a zero-cost approval, and a call into ano
 | `selftest.checkout` | container | Name a checkout's HEAD commit (an input recorded by git, not by hashing its files). |
 | `selftest.count` | container | Count a folder's files itself (an input recorded by its path only, not hashed before the job). |
 | `selftest.chain` | container | Call selftest.echo through the daemon (as plans do). |
-| `selftest.host-echo` | host | Run on the Windows host under the GPU lease and report the turn token's presence. |
+| `selftest.host-echo` | host | Run on the host under the GPU lease and report the turn token's presence. |
 | `selftest.quiet-echo` | container | Like echo, but a measurement: needs a quiet machine. |
 | `selftest.nest` | container | Hold a CPU reservation, then call selftest.echo as a child job and wait for it (the shape of ci.run calling a helper). |
 | `selftest.inline-echo` | container | Like echo, but called inline by a running job, in that job's reservation. |

@@ -2,6 +2,61 @@
 
 ## 0.1.0 (unreleased)
 
+- **Breaking: Workbench runs on Linux only.** Windows and WSL are no longer supported: their branches left the
+  deployment, the host runner, the nightly runs and the sandbox, and `engine = "docker-wsl"` is refused (a config
+  that names it no longer loads; name `docker`, `docker-rootless`, `docker-desktop`, `podman`, `podman-rootless`
+  or `auto`). A server is installed as systemd units (`wb host install`: the core, a headless display and the
+  host runner), `wb deploy` restarts the host runner through systemctl, and the nightly `wb gc` and `wb backup`
+  are systemd timers. What a config leaves empty now comes from the deployment: a workstation's lab home is
+  `~/.local/share/wb/lab` (it was `../Lab` beside the checkout; a lab that already stands there is kept, so an
+  update never moves one), the host token is `host.token` in the config folder's `run/`, and `XDG_CONFIG_HOME`
+  names the config folder's parent. The container always carries `WB_INSTANCE` and the label
+  `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
+  `auto`, `docker` and `podman` ask the engine whether it runs rootless.
+- A landing rehearses each branch push before the Set moves. The publish pushed each commit to a landing ref
+  first, which a pre-push hook reads as the commits no remote branch holds yet; the push of the set-named branch
+  itself adds every commit that branch lacks, which may be more (a commit that reached the remote on a work branch
+  long ago). A hook could so take the landing ref and refuse the branch after the Set had moved, which left the
+  line ahead of its branch and every later landing of the project refused the same way. `wb land` now sends the
+  branch push with `git push --dry-run` before the Set commit is made: the hook judges the same commits, the
+  remote says whether the update is a fast-forward, and a refusal ends the landing with the Set and every branch
+  as they were and with what the push said.
+- A landing whose branch stays behind says so and no longer waits. Its job gave lock `set` back only at its
+  deadline; it now ends as soon as its publisher has tried every branch, and the record names the branches that
+  did not move (never what a hook said about them). The next `wb land` reported such a landing as finished when
+  its push was refused again; it now says "still behind" with the push's words. A branch that already holds its
+  line by another route (a pull request merged the landed commit) counts as moved, so the landing is finished.
+- A job that lacks a JDK says what brings one. "JDK 26 is not available (have: none)" named no fix, and the
+  requirement check named the image's policy even on the host. The words now fit the side that lacks it: the
+  image's `image/jdks.toml` in the container; on the host the folders its JDKs are found in and `[runner] jdks`.
+  The host runner also looks for JDKs again at each job, so one installed since it started needs no restart
+  (it read them again only when a config file changed).
+- `wb jobs` and the `jobs` tool show a run of jobs that ended alike as one row with its count and since when.
+  A schedule's rounds (a runner that asks its gate every two minutes) filled the list, so the jobs a person ran
+  were not on it. `--all` (`all` for the tool) lists every job on its own row, and `--json` is unchanged.
+- `wb work adopt` takes a worktree from inside it, and answers "in its Work already" for one that is. It refused
+  the folder you stood in, for a platform that could not move a folder in use, and reported a worktree already in
+  its Work as "exists already". A move git refuses is reported with git's own words.
+- A job's end counts only the processes that still ran. "stopped 406 process(es) the job left running" counted
+  detached processes that had ended on their own and waited to be reaped (git's background maintenance after each
+  commit leaves one), and counted a process again on each sweep until it was gone. They are now reaped without a
+  word, and each process that still ran is counted once.
+- `wb work start` and `wb work add` cut a member from the project's line in the Set while its branch is behind
+  that line (a landing whose branch has not moved yet). A member cut from the branch could not land ("does not
+  descend from its line") until it was rebased by hand.
+- Host checks find the JDKs a Linux distribution installs. JDKs were looked for in `[core.jdks] root`, `WB_JDKS` and
+  `~/.jdks` only, so a machine whose JDKs came from its packages (`/usr/lib/jvm/java-26-temurin`) had none, and
+  every host check stopped at "JDK 26 is not available". `/usr/lib/jvm` is now searched after the machine's own
+  folders; its aliases (`default`) and runtime-only packages are left out, its folders are read by their major
+  (`java-21-openjdk-amd64`, Java 8's `java-1.8.0-openjdk-...`), and Temurin still takes a major first.
+- `profile.jfr` splits a recording's ticks into stages in time near their number. Each tick read every stage span
+  of its thread, so the split grew with the square of the ticks: a 1.5 s recording of 62,000 traced ticks took
+  three minutes, and an hour of a game's ticks would have taken far longer. Each thread's spans are now indexed by
+  start and reach, and a tick reads only those that can overlap it (`stages.StageSpans`).
+- The profile tests' demo no longer starves its main thread. Its worker took the shared lock again at once in a
+  tight loop, and an unfair monitor stays with the thread that just left it, so main waited on the lock for most
+  of the recording and often had no execution sample at all; `test_profile_of_a_real_recording` failed when it had
+  none. The worker now holds the lock briefly between spins of its own.
 - A test holds what Workbench ships to deciding nothing for the person who runs it: the example config and the
   code's defaults accept no EULA, trust no project, name no share key and run no schedule.
 - The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
@@ -52,9 +107,9 @@
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
-  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root, Desktop or in
-  WSL, rootless Docker, or Podman, rootless or not). A machine that sets none is generated exactly as before: same
-  project, volume, labels, environment and host-runner places. The host runner's address in the compose file now
+  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root or Desktop, rootless Docker, or Podman,
+  rootless or not). A machine that sets none keeps its compose project, volume and ports (see the
+  Linux-only entry above for what moved since). The host runner's address in the compose file now
   takes `[runner] port`; wb-host accepts rootless Docker's `10.0.2.2` as a Host name and hands a routine the
   deployment's instance and engine, so `ci.sandbox-run` finds that instance's image with that engine's CLI. Only
   Docker as root has run; the rootless engines and Podman follow their documentation.

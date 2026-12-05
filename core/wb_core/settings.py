@@ -37,16 +37,15 @@ CORE = {
     },
     "deployment": {
         "kind": {"type": "enum", "values": ["workstation", "server"], "default": "workstation",
-                 "summary": "workstation: one developer's desktop (the config folder's run/, the user's releases); "
-                            "server: a shared or headless Linux machine (/var/lib/wb-<instance>/run, /opt/wb/releases, "
-                            "/var/lib/wb-host/<instance>/lab, one GPU lease in /var/lib/wb-gpu)"},
+                 "summary": "workstation: one developer's desktop (the user's folders and units); server: a shared or "
+                            "headless machine (/etc/wb, /var/lib/wb-<instance>, system units, a headless display)"},
         "instance": {"type": "string", "default": "wb",
-                     "summary": "the name that keeps two Workbenches on one machine apart: the compose project, the "
-                                "state volume (<instance>-state) and a server's folders"},
-        "engine": {"type": "enum", "values": ["auto", "docker", "docker-rootless", "docker-desktop", "docker-wsl",
-                                              "podman", "podman-rootless"], "default": "auto",
-                   "summary": "the container engine; auto: the one this machine has (rootless and Podman are not yet "
-                              "run)"},
+                     "summary": "the name that keeps two Workbenches on one machine apart: compose project, state "
+                                "volume, units and folders"},
+        "engine": {"type": "enum", "values": ["auto", "docker", "docker-rootless", "docker-desktop", "podman",
+                                              "podman-rootless"], "default": "auto",
+                   "summary": "the container engine; auto asks docker, then podman, and each whether it runs "
+                              "rootless; a -rootless name says so itself"},
     },
     "modules": {
         "park": {"type": "list", "items": "string", "default": [],
@@ -118,17 +117,22 @@ SCHEDULE_FIELDS = {"command": {"type": "string"}, "every": {"type": "duration", 
 HOST_RUNNER = {
     "port": {"type": "int", "default": 7378},
     "lab_home": {"type": "string", "default": "",
-                 "summary": "the host's lab home; relative paths are from the Workbench checkout; empty: ../Lab, "
-                            "a server's /var/lib/wb-host/<instance>/lab"},
+                 "summary": "the host's lab home; relative paths are from the Workbench checkout; empty: the "
+                            "deployment's (~/.local/share/wb/lab, a server's /var/lib/wb-host/<instance>/lab)"},
     "lease_file": {"type": "string", "optional": True,
                    "summary": "the GPU lease file; defaults to <lab_home>/lease/gpu.lock, a server's "
                               "/var/lib/wb-gpu/gpu.lock (one for every GPU user)"},
     "token_file": {"type": "string", "default": "",
-                   "summary": "the host runner's token; empty: ~/.config/wb/run/host.token, a server's run folder's"},
+                   "summary": "the host runner's token; empty: host.token in the deployment's run folder"},
     "coordination_dir": {"type": "string", "optional": True,
                          "summary": "the folder where every GPU user publishes its lane; defaults to "
                                     "<lab_home>/coordination, a server's /var/lib/wb-gpu/coordination"},
     "lane": {"type": "string", "default": "workbench", "summary": "Workbench's lane name in the coordination folder"},
+    "display": {"type": "int", "default": 90, "min": 1, "max": 999,
+                "summary": "a server's headless X display (:<n>) that wb-host runs game sessions on"},
+    "headless": {"type": "enum", "values": ["xorg", "xvfb"], "default": "xorg",
+                 "summary": "a server's headless display: xorg on the GPU (no monitor), or xvfb (software GL, for "
+                            "sessions that measure nothing on the GPU)"},
     "abandon_after": {"type": "duration", "default": "10m",
                       "summary": "a run the daemon has not asked about for this long is cancelled: the daemon that "
                                  "started it is gone, and nobody would see its result"},
@@ -264,37 +268,42 @@ DEFAULT_STATE = "/var/lib/wb"  # the container's state volume
 
 
 def native_state_dir() -> Path:
-    """A daemon run outside the container keeps its state in the user's own folder: LOCALAPPDATA on Windows,
-    XDG_STATE_HOME (or ~/.local/state) elsewhere."""
-    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        return Path(os.environ["LOCALAPPDATA"]) / "wb" / "state"
+    """A daemon run outside the container keeps its state in the user's own folder: XDG_STATE_HOME, else
+    ~/.local/state."""
     base = os.environ.get("XDG_STATE_HOME")
     return (Path(base) if base else Path.home() / ".local" / "state") / "wb"
 
 
-WORKSTATION_LAB_HOME = "../Lab"
-WORKSTATION_HOST_TOKEN = "~/.config/wb/run/host.token"
+LEGACY_LAB_HOME = "../Lab"  # beside the checkout: where a workstation's lab was before the deployment named one
+
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+
+
+def _lab_home(found) -> str:
+    """The lab home of a config that names none: the deployment's. A workstation whose lab already stands in the
+    earlier place, and has none in the new one, keeps it: an update never moves a lab."""
+    home = found.lab_home()
+    if not found.server and not home.exists() and (CHECKOUT / LEGACY_LAB_HOME).is_dir():
+        return LEGACY_LAB_HOME
+    return str(home)
 
 
 def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
-    """Fills the host runner's places the config leaves empty. A workstation keeps what every machine had before
-    ([runner] lab_home ../Lab, the token in ~/.config/wb/run); a server takes its own and, beside them, the one GPU
-    lease and lanes every GPU user shares."""
+    """Fills the host runner's places the config leaves to the deployment (wb.deployment): the lab home, the run
+    folder's host token and, on a server, the one GPU lease and lanes every GPU user shares."""
     from wb.deployment import DeploymentError, named
     try:
         found = named(deployment["kind"], deployment["instance"])
     except DeploymentError as error:
         raise SettingsError(f"{_where(config, 'core.deployment.instance')}{error}") from None
     if not runner["lab_home"]:
-        runner["lab_home"] = str(found.lab_home() or WORKSTATION_LAB_HOME)
+        runner["lab_home"] = _lab_home(found)
     if not runner["token_file"]:
-        # Where `wb up` makes the host token: the run folder of this config folder. Spelled as before when that is
-        # the same file (the config folder is ~/.config/wb); a config folder elsewhere (WB_CONFIG) had its runner
-        # read ~/.config/wb's token while the core mounted its own, and every host routine was refused with 401.
+        # Where `wb up` makes the host token: the run folder of this config folder, wherever that is (WB_CONFIG), so
+        # the runner reads the token the core mounts and never another folder's.
         folder = Path(config.folder) if config.folder else wbconfig.default_folder()
-        token = found.run_folder(folder) / "host.token"
-        same = not found.server and Path(os.path.expanduser(WORKSTATION_HOST_TOKEN)) == token
-        runner["token_file"] = WORKSTATION_HOST_TOKEN if same else str(token)
+        runner["token_file"] = str(found.run_folder(folder) / "host.token")
     gpu = found.gpu_folder()
     if gpu is not None:
         runner["lease_file"] = runner.get("lease_file") or str(gpu / "gpu.lock")

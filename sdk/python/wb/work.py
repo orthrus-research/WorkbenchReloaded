@@ -7,15 +7,17 @@
     wb work adopt <path>                    move a worktree made by hand into a Work (git worktree move)
     wb work finish                          remove the Work's members that hold nothing unsaved
 
-A member is cut from the project's default branch on its remote (origin/HEAD), fetched first. The work root is
-[workspace] work in machine config, else a folder named work under the projects root. Nothing here moves a main
-checkout or touches another worktree's files."""
+A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
+line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
+work root is [workspace] work in machine config, else a folder named work under the projects root. Nothing here
+moves a main checkout or touches another worktree's files."""
 
 from __future__ import annotations
 
 import ntpath
 import posixpath
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -124,11 +126,27 @@ def _member(workspace: Workspace, project: Project, folder: Path, branch: str) -
     if exists:
         raise WorkspaceError(f"{project.name} has a branch {branch} already (git checks a branch out in one worktree "
                              f"only): choose another name, or adopt the worktree that has it")
-    git(project.repo, "worktree", "add", "-q", "-b", branch, str(target), f"origin/{base}")
+    start, said = _cut_from(workspace, project, base)
+    git(project.repo, "worktree", "add", "-q", "-b", branch, str(target), start)
     git(target, "branch", "--quiet", "--unset-upstream", check=False)
-    _say(f"{project.name}: {target} on {branch}, from origin/{base} at "
+    _say(f"{project.name}: {target} on {branch}, from {said} at "
          f"{git(target, 'rev-parse', '--short=12', 'HEAD')}")
     return target
+
+
+def _cut_from(workspace: Workspace, project: Project, base: str) -> tuple[str, str]:
+    """What a new member is cut from, and the words for it: the remote's default branch, or the project's line in
+    the Set while that branch is behind it (a landing has not moved the branch yet). Only a commit that descends
+    from the line can land, so work cut from the branch then would have to be rebased before it could."""
+    line = workspace.set_line(project.name) or {}
+    commit = str(line.get("commit") or "")
+    if commit and (line.get("branch") or base) == base:
+        tip = git(project.repo, "rev-parse", "--verify", "--quiet", f"origin/{base}^{{commit}}", check=False)
+        held = git(project.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
+        if tip and held and tip != held and subprocess.run(
+                ["git", "merge-base", "--is-ancestor", tip, held], cwd=project.repo, capture_output=True).returncode == 0:
+            return held, f"its line in the Set (origin/{base} is behind it: a landing has not moved the branch yet)"
+    return f"origin/{base}", f"origin/{base}"
 
 
 def start(workspace: Workspace, branch: str, names: list[str]) -> int:
@@ -184,20 +202,22 @@ def adopt(workspace: Workspace, path: str) -> int:
     if (source / ".git").is_dir():
         raise WorkspaceError(f"{source} is a main checkout, which stays where it is; make a Work instead: "
                              f"`wb work start <branch> {project.name}`")
-    if Path.cwd().resolve() == source or source in Path.cwd().resolve().parents:
-        raise WorkspaceError(f"you stand in {source}, which git cannot move while a shell uses it: "
-                             f"`cd ..; wb work adopt {source}`")
     branch = git(source, "rev-parse", "--abbrev-ref", "HEAD")
     if branch == "HEAD":
         raise WorkspaceError(f"{source} is detached; check out a branch in it first")
     folder = work_root(workspace) / topic_folder(branch)
     target = folder / project.name
+    if target.resolve() == source:
+        _say(f"{project.name}: {source} is in its Work already")
+        return 0
     if target.exists():
-        raise WorkspaceError(f"{target} exists already")
+        raise WorkspaceError(f"{target} exists already: another worktree of {project.name} is on {branch}'s Work "
+                             "folder; finish that one, or rename this branch")
     folder.mkdir(parents=True, exist_ok=True)
-    done = git(project.repo, "worktree", "move", str(source), str(target), check=False)
-    if done is None or not target.exists():
-        raise WorkspaceError(f"git could not move {source}: close any shell or editor that uses it, then retry")
+    moved = subprocess.run(["git", "worktree", "move", str(source), str(target)], cwd=project.repo,
+                           capture_output=True, text=True)
+    if moved.returncode != 0 or not target.exists():
+        raise WorkspaceError(f"git could not move {source}: {(moved.stderr or moved.stdout).strip()[-300:]}")
     _say(f"{project.name}: moved {source} to {target}")
     _say(f"cd {target}")
     return 0

@@ -95,7 +95,7 @@ summary = "Check a commit from a source Workbench does not trust (a pull request
 handler = "wb_ci.sandbox:sandbox_run"
 runs_on = ["host"]
 # docker is not named here: a binary requirement is looked for in the daemon's container, which never has the host's
-# docker (and on Windows the engine's CLI may be in WSL). The command checks the machine's docker when it runs.
+# docker or podman. The command checks the machine's docker when it runs.
 requires = { binary = ["git"] }
 # One run of a project at a time: they share its mirror. The container's own limits are the params below.
 resources = { cpu = 1, mem_gb = 1, locks = ["ci-sandbox:{project}"] }

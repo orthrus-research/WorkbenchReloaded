@@ -9,7 +9,7 @@ printed. Most verbs take `--json`. Give `cwd` whenever the verb reads the folder
 |---|---|
 | `check [name ...]` | runs the checks of the worktree in `cwd`, its uncommitted changes included; no names: the gate list. `--with project=<ref or folder>` builds against another project's files (no pass is recorded); `--timeout 30m` |
 | `work` | this folder: its project, branch, changes, and whether its tree passed. `--all`: every project's worktrees |
-| `work start <branch> <project> ...` | a Work: one worktree per project on one branch, cut from each remote's default branch |
+| `work start <branch> <project> ...` | a Work: one worktree per project on one branch, cut from each remote's default branch (from its set line while that branch is behind it) |
 | `work add <project>`, `work adopt <path>`, `work sync`, `work finish` | another member; take in a worktree made by hand; move the folder's `.set` to the head; remove members that hold nothing unsaved |
 | `land [project=<ref> ...]` | lands HEAD of the worktree in `cwd` (or the named refs) in the Set. `--dry` validates and publishes nothing |
 | `store [project] [ref]` | what the Store holds for a project at a commit. `store path <project> <ref> <artifact>` gives a kept file's path |

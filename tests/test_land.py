@@ -1,8 +1,9 @@
 """wb land end to end, against an in-process daemon and bare remotes on disk: a landing moves the Set and then the
 set-named branch; one stopped before the Set moves leaves every branch as it was and the next landing removes its
 landing refs; one stopped after it is finished by the next landing without a check; two landings started together
-both land, the second waiting on lock set; a scrub refusal on a ref name publishes nothing; and the push gate takes
-a set-named branch only from a landing. With [modules.release.landing] set, a landing copies the moved line's listed
+both land, the second waiting on lock set; a scrub refusal on a ref name publishes nothing; a branch push that a
+hook would refuse ends the landing before the Set moves, and one refused after it is said so and finished once the
+branch holds its line; and the push gate takes a set-named branch only from a landing. With [modules.release.landing] set, a landing copies the moved line's listed
 files into a store channel after its branches move, and a copy that fails leaves the landing standing and is run
 again by the next landing."""
 
@@ -582,6 +583,90 @@ class Land(unittest.TestCase):
                                               "--doctor-unexempt", "*:evidence/**", "--reason", "recorded"])
         self.assertEqual((args.doctor_exempt, args.doctor_unexempt, args.reason),
                          (["lib:a.md", "two:b/*.md"], ["*:evidence/**"], "recorded"))
+
+    def close_main(self, repo: Path) -> Path:
+        """A pre-push hook in ``repo`` that refuses a push to main while the file it returns exists, and takes
+        every other ref (a landing ref among them)."""
+        hook = repo / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\nwhile read local sha remote there; do\n"
+                        "  if [ \"$remote\" = refs/heads/main ] && [ -e .git/closed ]; then\n"
+                        "    echo 'hook: main is closed' >&2; exit 1\n  fi\ndone\nexit 0\n", encoding="utf-8")
+        hook.chmod(0o755)
+        closed = repo / ".git" / "closed"
+        self.addCleanup(closed.unlink, missing_ok=True)
+        return closed
+
+    def test_9l_a_branch_push_that_would_be_refused_ends_the_landing_before_the_set_moves(self):
+        closed = self.close_main(self.two)
+        closed.touch()
+        before = git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")
+        advance(self.two, "v9l")
+        with self.assertRaises(WorkspaceError) as raised:
+            self.lander().land({"two": "HEAD"})  # its landing ref is taken: only the branch's own push is refused
+        self.assertIn("hook: main is closed", str(raised.exception))
+        self.assertIn("nothing was landed", str(raised.exception))
+        self.assertEqual((git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")), before)
+        self.assertFalse([r for r in self.remote_refs(self.two_remote) if "refs/landed/" in r])
+        record = max(landings._every(self.store), key=lambda found: found.get("created", 0))
+        self.assertEqual((record["state"], list(record["projects"])), ("abandoned", ["two"]))
+        self.assertIn("would be refused", record["why"])
+        self.assertNotIn("closed", json.dumps(record))  # what a hook said is shown, never kept
+        self.wait_settled(record["job"], timeout=20)
+        closed.unlink()
+        self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
+
+    def test_9l2_a_branch_the_remote_would_not_fast_forward_ends_the_landing_before_the_set_moves(self):
+        other = self.root / "two-elsewhere"  # another clone moves the remote's main where this one has not been
+        git(self.root, "clone", "-q", str(self.two_remote), str(other))
+        (other / "elsewhere.txt").write_text("elsewhere", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "elsewhere")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        before = git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")
+        local = advance(self.two, "v9l2")  # it descends from the line, and not from what the remote's main holds now
+        with self.assertRaises(WorkspaceError) as raised:
+            self.lander().land({"two": "HEAD"})
+        self.assertIn("nothing was landed", str(raised.exception))
+        self.assertIn("two main", str(raised.exception))
+        self.assertEqual((git(self.home, "rev-parse", "main"), git(self.two_remote, "rev-parse", "main")), before)
+        self.assertFalse([r for r in self.remote_refs(self.two_remote) if "refs/landed/" in r])
+        git(self.two, "fetch", "-q", "origin")
+        git(self.two, "merge", "-q", "--no-edit", "origin/main")  # both histories: the push is a fast-forward now
+        self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
+        git(self.two_remote, "merge-base", "--is-ancestor", local, "main")  # raises unless main holds it
+
+    def test_9m_a_branch_refused_after_the_set_moved_is_said_so_and_is_finished_once_it_holds_its_line(self):
+        closed = self.close_main(self.two)
+        commit = advance(self.two, "v9m")
+        lander = self.lander()
+        made = lander._commit
+
+        def closes_after_the_rehearsal(record):
+            closed.touch()
+            return made(record)
+        lander._commit = closes_after_the_rehearsal
+        started = time.time()
+        result = lander.land({"two": "HEAD"}, deadline=300)
+        self.assertEqual(result["state"], "set-pushed", self.said)
+        self.assertIn("hook: main is closed", result["behind"][0])
+        self.assertEqual(self.set_json()["projects"]["two"]["commit"], commit)
+        self.assertNotEqual(git(self.two_remote, "rev-parse", "main"), commit)
+        record = landings.read(self.store, result["landing"])
+        self.assertEqual(record["behind"], ["two main"])
+        self.assertNotIn("closed", json.dumps(record))
+        self.wait_settled(record["job"], timeout=30)  # the job gives lock set back now, not at its deadline
+        self.assertLess(time.time() - started, 120)
+        self.assertEqual(self.c.job(record["job"]).refresh().get("outcome"), "finding")
+        self.assertIn(f"{result['landing']} still behind", self.lander().reconcile())
+        # The branch comes to hold the line by another route (a merge on the remote): the landing is finished.
+        ahead = advance(self.two, "v9m and more")
+        git(self.two, "push", "-q", "--no-verify", "origin", f"{ahead}:refs/heads/main")
+        self.assertIn(f"{result['landing']} finished", self.lander().reconcile())
+        self.assertEqual(landings.read(self.store, result["landing"])["state"], "landed")
+        self.assertFalse([r for r in self.remote_refs(self.two_remote) if "refs/landed/" in r])
+        closed.unlink()
+        self.assertEqual(self.lander().land({"two": "HEAD"})["state"], "landed", self.said)
+        self.assertEqual(self.set_json()["projects"]["two"]["commit"], ahead)
 
     def test_y_the_backup_keeps_the_set_and_the_seeded_bytes(self):
         from wb import backup

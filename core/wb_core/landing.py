@@ -6,11 +6,13 @@ publishes it:
     prepared     composed and scrubbed; nothing pushed
     refs-pushed  each member commit is on its remote under refs/landed/<id>; no branch moved
     set-pushed   the Set holds the new revision (the commit point); set-named branches may still be behind
+                 (``behind`` names those a finished publish could not move)
     landed       every set-named branch is at its line and the landing refs are gone
     abandoned    stopped before the Set moved; any landing refs it left are deleted by the next wb land
 
-The job holds lock ``set`` until the record says landed or abandoned, or until its deadline passes. A record left at
-set-pushed is finished by the next wb land without running a check; one left before it is cleaned up.
+The job holds lock ``set`` until the record says landed or abandoned, names the branches its publisher could not
+move, or until its deadline passes. A record left at set-pushed is finished by the next wb land without running a
+check; one left before it is cleaned up.
 
 A landing whose Set moved may also owe a store copy (``copy``: pending, running, done or failed; see
 ``release.land-copy``). The CLI runs it after the branches move, and every wb land runs again each copy still due,

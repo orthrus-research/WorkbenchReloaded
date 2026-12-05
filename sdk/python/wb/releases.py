@@ -10,8 +10,8 @@ The container runs a copy of the release in its state volume (image/code.sh), so
 
 Old releases are wb gc's class ``releases``: every release but the one in service and the one deployed before it.
 
-<releases> is WB_RELEASES, else [paths] releases in machine config, else ~/.local/share/wb/releases (never the config
-folder, whose folders are all read as config, and not AppData, which a packaged app redirects). git config
+<releases> is WB_RELEASES, else [paths] releases in machine config, else the deployment's: ~/.local/share/wb/releases,
+a server's /opt/wb/releases (never the config folder, whose folders are all read as config). git config
 wb.cli names <releases>/current/bin/wb, so a hook always runs the deployed release, never a working tree; a working
 tree runs only when started as such: `wb dev <verb>` (WB_DEV=1)."""
 
@@ -31,14 +31,12 @@ from . import config as wbconfig
 
 
 def root(config) -> Path:
-    """Where releases live: WB_RELEASES, else [paths] releases, else the user's local application data. Never inside
-    the config folder, where every folder is read as config (a release carries example config files)."""
-    named = os.environ.get("WB_RELEASES") or os.path.expanduser(str(config.get("paths.releases") or "")) or None
-    # The home folder, not AppData: a packaged app's writes to AppData are redirected into its own package folder,
-    # which no process outside it (a terminal's git, the scheduled host runner) can see.
+    """Where releases live: WB_RELEASES, else [paths] releases, else the deployment's (~/.local/share/wb/releases, a
+    server's /opt/wb/releases). Never inside the config folder, where every folder is read as config (a release
+    carries example config files)."""
     from . import deployment
-    server = deployment.describe(config).releases()  # a server's /opt/wb/releases; None on a workstation
-    folder = Path(named) if named else server or Path.home() / ".local" / "share" / "wb" / "releases"
+    named = os.environ.get("WB_RELEASES") or os.path.expanduser(str(config.get("paths.releases") or "")) or None
+    folder = Path(named) if named else deployment.describe(config).releases()
     settings = Path(config.folder or wbconfig.default_folder()).resolve()
     if settings == folder.resolve() or settings in folder.resolve().parents:
         raise RuntimeError(f"releases may not live in the config folder {settings}: every folder there is read as "
@@ -69,8 +67,6 @@ def info(release: Path) -> dict:
 
 
 def cli_command(config) -> str:
-    if os.name == "nt":
-        return f"cmd.exe //c {current(config) / 'bin' / 'wb.cmd'}"
     return str(current(config) / "bin" / "wb")
 
 

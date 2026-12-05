@@ -2,7 +2,7 @@
 
 The core reads manifests without importing module code, so it can decide at startup which commands are
 active, and the SDK schemas come from manifests alone. A command whose ``runs_on`` includes ``host`` is
-also a host routine: the Windows host runner runs the same handler natively.
+also a host routine: the host runner runs the same handler natively.
 """
 
 from __future__ import annotations

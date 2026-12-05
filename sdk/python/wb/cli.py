@@ -208,15 +208,19 @@ def cmd_show(args) -> int:
 
 
 def cmd_jobs(args) -> int:
-    listed = _client().jobs(state=args.state, command=args.command, limit=args.limit,
+    from .client import ALIKE_FETCH, alike, folded
+    fold = not (args.json or args.all)  # as rows for a person: like jobs in a run are one row
+    listed = _client().jobs(state=args.state, command=args.command,
+                            limit=min(args.limit * ALIKE_FETCH, 1000) if fold else args.limit,
                             caller=caller() if args.mine else None)
     if args.json:
         print(json.dumps(listed, indent=1, default=str))
         return 0
-    for env in listed:
+    rows = folded(listed)[:args.limit] if fold else [(env, 1, "") for env in listed]
+    for env, count, since in rows:
         state = env["state"] + (f" ({env['phase']})" if env.get("phase") and env["state"] == "queued" else "")
         print(f"{env['job']}  {state:<21} {str(env.get('outcome') or ''):<11} {env['command']:<24} "
-              f"{env.get('summary') or ''}"[:160])
+              f"{env.get('summary') or ''}"[:160] + alike(count, since))
     return 0
 
 
@@ -519,7 +523,7 @@ def cmd_schema(args) -> int:
 
 def cmd_up(args) -> int:
     try:
-        health = compose.up(wbconfig.load())
+        health = compose.up(wbconfig.load(), foreground=getattr(args, "foreground", False))
     except (compose.ComposeError, wbconfig.ConfigError) as error:
         print(f"wb: {error}", file=sys.stderr)
         return 3
@@ -597,7 +601,7 @@ def cmd_host(args) -> int:
     try:
         from wb_host import cli as host_cli
     except ImportError:
-        print("wb: the host runner is not installed here (install the Workbench checkout on Windows)", file=sys.stderr)
+        print("wb: the host runner is not in this Workbench (its host/ folder is missing)", file=sys.stderr)
         return 3
     return host_cli.main([args.action] + args.rest)
 
@@ -633,6 +637,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("--mine", action="store_true",
                    help="only the jobs submitted from this worktree (or with this WB_CALLER, when it is set)")
+    p.add_argument("--all", action="store_true",
+                   help="every job on its own row: a run of jobs that ended alike (a schedule's rounds) is otherwise "
+                        "one row with its count")
     p = add("ls", cmd_ls, "list commands")
     p.add_argument("module", nargs="?")
     p = add("help", cmd_help, "describe a command")
@@ -659,7 +666,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--schedule", action="store_true",
                    help="print the lines that run --nightly and wb backup each night (wb setup --yes installs them)")
     add("schema", cmd_schema, "print the API schema")
-    add("up", cmd_up, "start the container")
+    p = add("up", cmd_up, "start the container")
+    p.add_argument("--foreground", action="store_true",
+                   help="run the container attached, in place of wb (a server's unit, which supervises it)")
     add("down", cmd_down, "stop the container")
     add("restart", cmd_restart, "restart the container (new token)")
     p = add("status", cmd_status, "health of the daemon")
@@ -777,7 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true", help="print the tools and skills it serves, then exit")
     p.add_argument("--config", action="store_true",
                    help="print the entry an MCP client's config takes to start this machine's release, as JSON")
-    p = add("host", cmd_host, "the Windows host runner")
+    p = add("host", cmd_host, "the host runner")
     p.add_argument("action", choices=["serve", "install", "uninstall", "status"])
     p.add_argument("rest", nargs=argparse.REMAINDER)
     return parser

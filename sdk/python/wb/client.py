@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -50,6 +49,30 @@ class ApprovalRequired(Exception):
         self.quote = approval.get("quote") or {}
         self.prompt = approval.get("prompt") or {}
         super().__init__(self.prompt.get("question") or f"job {job.id} is awaiting approval")
+
+
+ALIKE_FETCH = 20  # how many jobs are asked for per row wanted, when rows of like jobs are folded
+
+
+def folded(listed: list) -> list[tuple[dict, int, str]]:
+    """A job list, newest first, as rows: a run of settled jobs next to each other that have one command, outcome,
+    summary and caller is one row, (the newest of them, how many, when the oldest was submitted). A schedule's
+    rounds (a runner that asks its gate every two minutes) otherwise fill the list and bury what a person ran."""
+    rows: list[list] = []
+    for envelope in listed:
+        key = tuple(envelope.get(name) for name in ("command", "state", "outcome", "summary", "caller"))
+        if rows and envelope.get("state") == "settled" and rows[-1][3] == key:
+            rows[-1][1] += 1
+            rows[-1][2] = envelope
+        else:
+            rows.append([envelope, 1, envelope, key])
+    return [(newest, count, str((oldest.get("timings") or {}).get("submitted") or "")[:16].replace("T", " "))
+            for newest, count, oldest, _ in rows]
+
+
+def alike(count: int, since: str) -> str:
+    """What a folded row says after its summary: how many jobs it stands for, and since when."""
+    return f"  [{count} alike{f', since {since}Z' if since else ''}]" if count > 1 else ""
 
 
 class Envelope(dict):
@@ -131,7 +154,7 @@ class Client:
         self.url = (url or found.url).rstrip("/")
         self.token = token if token is not None else found.token
         self.timeout = timeout
-        self.path_style = "windows" if sys.platform == "win32" else "posix"
+        self.path_style = "posix"
 
     # -- transport -------------------------------------------------------------------------------
     def request(self, method: str, path: str, body=None, headers: dict | None = None,

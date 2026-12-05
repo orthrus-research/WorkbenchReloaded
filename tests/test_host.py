@@ -92,6 +92,14 @@ class HostRunner(unittest.TestCase):
         self.assertFalse(lease.occupied(self.lock))
         self.assertIn("releasedUtc", lease.owner(self.lock))
 
+    def test_a_jdk_installed_since_the_runner_started_reaches_the_next_run(self):
+        from unittest import mock
+        self.assertNotIn("99", self.runner.jdks)
+        with mock.patch("wb_host.runner.find_jdks", return_value={"99": "/opt/jdk-99"}):  # no config file changed
+            result = self.c.submit("selftest.host-echo", {"text": "jdk"}).result(timeout=120)
+        self.assertEqual(result.outcome, "ok", result.summary)
+        self.assertEqual(self.runner.jdks.get("99"), "/opt/jdk-99")
+
     def test_waits_while_another_lane_holds_the_lease(self):
         other = lease.Lease(self.lock, {"pid": os.getpid(), "name": "someone", "lane": "quadrature"})
         job = self.c.submit("selftest.host-echo", {"text": "wait"})
@@ -186,29 +194,14 @@ class HostRunner(unittest.TestCase):
 
 REPO = Path(__file__).resolve().parents[1]
 SHELL = r"""
-import ctypes, os, subprocess, sys
-from ctypes import wintypes
-kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel.CreateJobObjectW.restype = wintypes.HANDLE
-kernel.GetCurrentProcess.restype = wintypes.HANDLE
-class BASIC(ctypes.Structure):
-    _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", wintypes.DWORD),
-                ("c", ctypes.c_size_t), ("d", ctypes.c_size_t), ("e", wintypes.DWORD), ("f", ctypes.c_size_t),
-                ("g", wintypes.DWORD), ("h", wintypes.DWORD)]
-class EXTENDED(ctypes.Structure):
-    _fields_ = [("basic", BASIC), ("io", ctypes.c_uint64 * 6), ("i", ctypes.c_size_t), ("j", ctypes.c_size_t),
-                ("k", ctypes.c_size_t), ("l", ctypes.c_size_t)]
-job = kernel.CreateJobObjectW(None, None)
-info = EXTENDED()
-info.basic.LimitFlags = 0x2000 | 0x800  # kill on close, breakaway allowed: a terminal's job
-kernel.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info))
-kernel.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(kernel.GetCurrentProcess()))
-# a plain child of the shell, which the job's end must kill, and the detached turn, which must outlive it
-plain = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30); open(sys.argv[1], 'w')", sys.argv[2]])
+import os, signal, subprocess, sys
+# a plain child of the shell, which the terminal's hangup must end, and the detached turn, which must outlive it
+plain = subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(30); open(sys.argv[1], 'w')", sys.argv[2]])
 done = subprocess.run([sys.executable, "-m", "wb", "gpu", "run", "--detach", "--lane", "detached", "--", sys.executable,
                        "-c", "import pathlib, sys, time; time.sleep(4); pathlib.Path(sys.argv[1]).write_text('ran')",
                        sys.argv[1]], capture_output=True, text=True)
 print(done.stdout, done.stderr, flush=True)
+os.killpg(0, signal.SIGHUP)  # the terminal closes: every process of its group is hung up
 """
 
 
@@ -346,7 +339,6 @@ class Lanes(unittest.TestCase):
         self.assertIn("idle lane(s) with no live process not shown (wb gpu --all)", shown)
         self.assertIn("new-idle", gpu.show(lease.status(self.lock, self.lanes), every=True))
 
-    @unittest.skipUnless(os.name == "nt", "a terminal's Job Object is Windows'")
     def test_a_detached_turn_survives_its_shell(self):
         config = self.root / "config"
         config.mkdir()
@@ -357,9 +349,9 @@ class Lanes(unittest.TestCase):
         env = dict(os.environ, WB_CONFIG=str(config),
                    PYTHONPATH=os.pathsep.join(str(REPO / p) for p in ("sdk/python", "core", "host")))
         shell = subprocess.run([sys.executable, "-c", SHELL, str(marker), str(plain)], env=env, capture_output=True,
-                               text=True, timeout=60)
-        self.assertIn('"left_job": true', shell.stdout, shell.stdout + shell.stderr)
-        # the shell has exited and its job has killed what it started; the detached turn goes on
+                               text=True, timeout=60, start_new_session=True)  # the shell leads its terminal's group
+        self.assertIn('"detached":', shell.stdout, shell.stdout + shell.stderr)
+        # the hangup has ended the shell and what it started; the detached turn, in a session of its own, goes on
         # write_text makes the file before it writes to it: wait for the text, not the file
         self.wait_for(lambda: marker.is_file() and marker.read_text() == "ran", timeout=60)
         self.assertEqual(marker.read_text(), "ran")

@@ -121,7 +121,8 @@ def places_from(config) -> Places:
     runner = config.values.get("runner") or {}
     # [lab] home, else the lab home wb-host names ([runner] lab_home), as wb play and the doctor read it.
     from . import deployment
-    home = (config.values.get("lab") or {}).get("home") or runner.get("lab_home") or         str(deployment.describe(config).lab_home() or "../Lab")  # resolve()'s default: a server's, else ../Lab
+    home = ((config.values.get("lab") or {}).get("home") or runner.get("lab_home")
+            or str(deployment.describe(config).lab_home()))
     lab = Path(os.path.expanduser(str(home)))
     lab = lab if lab.is_absolute() else (REPO / lab).resolve()
     previous = ((deploy._records(config).get("releases") or [{}])[-1] or {}).get("previous")
@@ -726,7 +727,7 @@ def _daemon():
 
 
 def schedule_line() -> str:
-    """The lines that run retention and the backup each night (``wb setup --yes`` installs them on Windows)."""
+    """The lines that run retention and the backup each night (``wb setup --yes`` installs them as systemd timers)."""
     from . import config as wbconfig
     from . import nightly
     config = wbconfig.load()

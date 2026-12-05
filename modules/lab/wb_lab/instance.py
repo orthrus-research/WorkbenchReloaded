@@ -522,7 +522,7 @@ def prime_server(ctx: Context, staging: Path, server: dict, roots: dict[str, Pat
     ctx.progress("prime", msg=f"one server start to generate the spawn (port {port})")
     began = time.monotonic()
     try:
-        process = owned_processes.start(argv, cwd=str(cwd), env=env, stdin=True, owned=True, no_window=True)
+        process = owned_processes.start(argv, cwd=str(cwd), env=env, stdin=True, owned=True)
     except owned_processes.StartError as error:
         raise EnvironmentProblem(f"the priming start could not start the server: {error}") from None
     console = processes.Console(process, ctx.out / "prime-server.log")

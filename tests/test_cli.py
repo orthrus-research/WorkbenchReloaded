@@ -58,6 +58,24 @@ class Params(unittest.TestCase):
         self.assertEqual(cli.check_lines({"engine": [engine, {"jobs": {}}]})[0],
                          "  check build: passed, 42.5 s, peak 3.00 GiB")
 
+    def test_a_run_of_jobs_that_ended_alike_is_one_row_with_its_count(self):
+        from wb.client import alike, folded
+
+        def job(number, command, summary, state="settled", outcome="ok", caller=None):
+            return {"job": f"j_{number}", "command": command, "state": state, "outcome": outcome, "summary": summary,
+                    "caller": caller, "timings": {"submitted": f"2026-01-02T03:{number:02d}:00.000Z"}}
+        rounds = [job(n, "github.runner", "the gate has no run for this runner") for n in (59, 57, 55)]
+        listed = [*rounds[:2], job(56, "ci.run", "1 passed", caller="wt"), rounds[2],
+                  job(54, "github.runner", "ran a check"), job(53, "selftest.echo", None, state="running", outcome=None),
+                  job(52, "selftest.echo", None, state="running", outcome=None)]
+        rows = folded(listed)
+        self.assertEqual([(env["job"], count, since) for env, count, since in rows],
+                         [("j_59", 2, "2026-01-02 03:57"), ("j_56", 1, "2026-01-02 03:56"),
+                          ("j_55", 1, "2026-01-02 03:55"), ("j_54", 1, "2026-01-02 03:54"),
+                          ("j_53", 1, "2026-01-02 03:53"), ("j_52", 1, "2026-01-02 03:52")])  # only settled jobs fold
+        self.assertEqual(alike(2, "2026-01-02 03:57"), "  [2 alike, since 2026-01-02 03:57Z]")
+        self.assertEqual(alike(1, "2026-01-02 03:56"), "")
+
 
 class Verbs(unittest.TestCase):
     @classmethod

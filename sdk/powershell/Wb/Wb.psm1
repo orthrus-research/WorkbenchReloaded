@@ -74,7 +74,7 @@ function Invoke-Wb {
     #>
     param([Parameter(Mandatory, Position = 0)][string]$Command, [Parameter(Position = 1)][hashtable]$Params = @{},
           [string]$Out, [switch]$Fresh, [switch]$Detach, [int]$TimeoutSec = 0)
-    $body = @{ command = $Command; params = $Params; fresh = [bool]$Fresh; path_style = 'windows' }
+    $body = @{ command = $Command; params = $Params; fresh = [bool]$Fresh; path_style = 'posix' }
     if ($Out) { $body.out = (Resolve-Path -LiteralPath $Out -ErrorAction SilentlyContinue)?.Path ?? $Out }
     $created = Invoke-WbApi POST '/v1/jobs' $body @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
     if ($Detach) { return [WbEnvelope]::new($created) }

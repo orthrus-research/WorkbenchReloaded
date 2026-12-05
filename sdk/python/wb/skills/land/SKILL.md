@@ -30,7 +30,7 @@ still builds what it built before.
 
 | Args | Does |
 |---|---|
-| `["work", "start", "<branch>", "<project>", ...]` | a Work: `<work root>/<branch as a folder>/<project>`, one worktree per project, each on `<branch>`, cut from its remote's default branch |
+| `["work", "start", "<branch>", "<project>", ...]` | a Work: `<work root>/<branch as a folder>/<project>`, one worktree per project, each on `<branch>`, cut from its remote's default branch (from its set line while that branch is behind it) |
 | `["work", "add", "<project>"]` | another member in the Work of `cwd` |
 | `["work", "adopt", "<path>"]` | moves a worktree made by hand into a Work |
 | `["work", "finish"]` | removes the Work's members that hold nothing unsaved |
@@ -51,8 +51,11 @@ Landing publishes: it pushes to remotes and moves set-named branches. Land only 
    already recorded stands.
 
 A commit that does not descend from its project's line is refused with the git command that fixes it. A failure
-before the Set moves leaves every branch as it was. A failure after it leaves "landed, branch behind", which
-the next `land` or `work sync` finishes from its record: run that, and do not push the branch by hand.
+before the Set moves leaves every branch as it was: a branch push that the pre-push hook or the remote would
+refuse is found by a rehearsal, and ends the landing there with what the push said. A failure after it leaves
+"landed, branch behind", which the next `land` or `work sync` finishes from its record: run that, and do not
+push the branch by hand. While the branch still cannot move, each `land` says what its push said; report that
+to the person, since nothing built on that line reaches the branch until it does.
 
 Other forms, each for a request that names it: `--add <project>=<url>` (a project's first line), `--tag
 <name>`, `--only <project>`, `--hold <project>:<artifact>[@<consumer>]` with `--file`, `--commit`, `--reason`

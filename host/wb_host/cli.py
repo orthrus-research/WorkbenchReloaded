@@ -1,8 +1,9 @@
-"""``wb host serve | install | uninstall | status`` on Windows.
+"""``wb host serve | install | uninstall | status``.
 
-``install`` makes wb-host start when the user logs in, the way the platform does it (wb_host.startup): a Task
-Scheduler task on Windows, a systemd user unit on Linux, a LaunchAgent on macOS. That changes the system, so it
-shows exactly what it will write and run, and does nothing without ``--yes``.
+``install`` makes wb-host start the way the deployment (wb.deployment) runs it. On a workstation it starts when the
+user logs in (wb_host.startup): a systemd user unit on Linux, a LaunchAgent on macOS. On a server the instance's
+system units start it, with the core and a headless display (wb_host.units), which root installs. That changes the
+system, so it shows exactly what it will write and run, and does nothing without ``--yes``.
 """
 
 from __future__ import annotations
@@ -72,30 +73,55 @@ def serve(args) -> int:
     return 0
 
 
+def _server():
+    """The server this config folder describes, or None on a workstation."""
+    from wb import config as wbconfig
+    from wb import deployment, releases
+
+    from . import units
+    config = wbconfig.load()
+    found = deployment.describe(config)
+    if not found.server:
+        return None
+    runner = config.table("runner")
+    engine = str(config.get("core.deployment.engine") or "auto")
+    return units.Server(instance=found.instance, config=Path(config.folder or wbconfig.default_folder()),
+                        release=releases.current(config), display=int(runner.get("display", 90)),
+                        headless=str(runner.get("headless", "xorg")),
+                        engine="podman" if engine.startswith("podman") else "docker",
+                        gpu_folder=found.gpu_folder())
+
+
+def _carry_out(plan, yes: bool, removing: bool = False, root: bool = False) -> int:
+    from . import startup
+    print(plan.describe())
+    if not yes:
+        print("Nothing changed. Run again with --yes to do it.")
+        return 0
+    if root and hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("A server's units are the system's: run it as root (sudo wb host install --yes).", file=sys.stderr)
+        return 2
+    return startup.apply(plan, removing=removing)
+
+
 def install(args) -> int:
     from wb import platform
 
-    from . import startup
-    repo = _repo()
-    plan = startup.install_plan(repo, args.platform or platform.os_name())
-    print(plan.describe())
-    if not args.yes:
-        print("Nothing changed. Run again with --yes to do it.")
-        return 0
-    return startup.apply(plan)
+    from . import startup, units
+    server = None if args.platform else _server()
+    if server is not None:
+        return _carry_out(units.server_plan(server), args.yes, root=True)
+    return _carry_out(startup.install_plan(_repo(), args.platform or platform.os_name()), args.yes)
 
 
 def uninstall(args) -> int:
     from wb import platform
 
-    from . import startup
-    repo = _repo()
-    plan = startup.uninstall_plan(repo, args.platform or platform.os_name())
-    print(plan.describe())
-    if not args.yes:
-        print("Nothing changed. Run again with --yes to do it.")
-        return 0
-    return startup.apply(plan, removing=True)
+    from . import startup, units
+    server = None if args.platform else _server()
+    if server is not None:
+        return _carry_out(units.server_uninstall_plan(server), args.yes, removing=True, root=True)
+    return _carry_out(startup.uninstall_plan(_repo(), args.platform or platform.os_name()), args.yes, removing=True)
 
 
 def status(args) -> int:
@@ -126,7 +152,7 @@ def main(argv=None) -> int:
     for name in ("install", "uninstall"):
         p = sub.add_parser(name)
         p.add_argument("--yes", action="store_true")
-        p.add_argument("--platform", choices=["windows", "linux", "macos"], help="show another platform's plan")
+        p.add_argument("--platform", choices=["linux", "macos"], help="show another platform's plan")
     sub.add_parser("status")
     args = parser.parse_args(argv)
     return {"serve": serve, "install": install, "uninstall": uninstall, "status": status}[args.action](args)

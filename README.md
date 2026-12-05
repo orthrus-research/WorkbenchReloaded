@@ -10,12 +10,12 @@ Rich tooling for Minecraft developers, 1.12.2 first, behind one terse API. Ask W
 get a promise back at once, and receive one predictable result: a `wb/result/v1` envelope, the same shape for
 every command and in every language.
 
-```powershell
+```sh
 wb up                                                     # start the local container (127.0.0.1 only)
 wb ls                                                     # every command, active or not, and why
-wb run frames.compare reference=D:\work\ref candidate=D:\work\cand profile=near --out D:\work\out\cmp-01  # scrub: allow
+wb run frames.compare reference=/srv/work/ref candidate=/srv/work/cand profile=near --out /srv/work/out/cmp-01
 wb run vast.offers gpu="RTX 3060" max_dph=0.10
-wb run plan.run plan=D:\work\plans\turn.toml --out D:\work\out\turn-01  # scrub: allow
+wb run plan.run plan=/srv/work/plans/turn.toml --out /srv/work/out/turn-01
 ```
 
 ```python
@@ -85,6 +85,32 @@ utility lands beside its kin: what a JAR contains is `jar.*`, a world on disk is
 Every command, where it runs and what it does: [docs/commands.md](docs/commands.md), generated from the same manifests.
 
 The former standalone tools' commands kept their earlier names as aliases (`tools.jar-audit` runs `jar.audit`).
+
+## Deployment
+
+Workbench is deployed on Linux, as one of two kinds (`[core.deployment] kind`), each an instance of a name
+(`[core.deployment] instance`, default `wb`) on a container engine (`[core.deployment] engine`, default `auto`).
+
+| | workstation | server |
+|---|---|---|
+| config | `~/.config/wb` | `/etc/wb` (every user's, when they have no folder of their own) |
+| token, compose file, deploy records | `~/.config/wb/run` (0600) | `/var/lib/wb-<instance>/run` (0640, group `wb`) |
+| releases | `~/.local/share/wb/releases` | `/opt/wb/releases` |
+| lab home, GPU lease | `~/.local/share/wb/lab` | `/var/lib/wb-host/<instance>/lab`; one lease for every GPU user in `/var/lib/wb-gpu` |
+| started by | the engine (`unless-stopped`) and a `systemd --user` unit for wb-host, in the desktop session | system units `wb-core@<instance>`, `wb-display@<instance>` (Xorg on the GPU, or Xvfb) and `wb-host@<instance>` |
+
+A second instance name keeps another Workbench on the same machine apart: its compose project, its state volume
+(`<instance>-state`), its units and a server's folders.
+
+The engine is Docker as root (the host's network), rootless Docker (a port on loopback, reaching wb-host at
+RootlessKit's `10.0.2.2`; its RootlessKit must let containers reach the host's loopback,
+`DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`), rootless Podman (the host's network, `keep-id`) or
+Docker Desktop. `auto` asks Docker, then Podman, and each whether it runs rootless; `docker-rootless` and
+`podman-rootless` say so without asking. Only Docker as root has run end to end so far, with both kinds'
+lifecycles (a server's without its units installed); rootless Docker and Podman, an installed server and its
+headless Xorg display are written to their documentation and not yet run. `wb host install` shows what it would install for the kind, and
+`--yes` installs it; a server's units are root's (`sudo wb host install --yes`), with `[runner] display` and
+`[runner] headless` for the display game sessions run on. `wb up --foreground` is what `wb-core@<instance>` runs.
 
 ## CI
 
@@ -193,26 +219,6 @@ a launch file (below): `wb play`, `lab.build` and `lab.run`.
 
 The drive agent (`mods/drive-agent`) is a small client mod a session adds: it captures views once they settle and
 answers requests on the game's own thread (status, screenshot, chat, keys, clicks), which `drive.send` writes.
-
-## Deployment
-
-A machine says what it is deployed as in `[core.deployment]`; a machine that sets nothing is a workstation named
-`wb` on the engine it has, generated exactly as before the table existed.
-
-- `kind`: `workstation` (the config folder's `run/`, the user's releases) or `server`, a shared or headless Linux
-  machine: the token and compose file in `/var/lib/wb-<instance>/run` (the token readable by the `wb` group),
-  releases in `/opt/wb/releases`, the lab home in `/var/lib/wb-host/<instance>/lab` and one GPU lease for every user
-  in `/var/lib/wb-gpu`. A user with no config folder of their own reaches a server's `/etc/wb`.
-- `instance`: another name keeps a second Workbench on one machine apart: its compose project, its state volume
-  (`<instance>-state`) and a server's folders.
-- `engine`: `auto` finds the one the machine has. Docker as root (on Windows through Docker Desktop or in WSL, on
-  Linux natively) shares the host's network or publishes on loopback as before; `docker-rootless` publishes on
-  loopback and reaches wb-host at RootlessKit's `10.0.2.2`, refused unless RootlessKit lets containers reach the
-  host's loopback (`DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false`); `podman` shares the host's network,
-  with `keep-id` when rootless. Only Docker as root has run so far; the rootless engines and Podman follow their
-  documentation and have not.
-
-A server's system units and lifecycle are not here yet: this decides the folders, the names and the engine.
 
 ## Config layers
 
@@ -346,7 +352,7 @@ approving or redeploying by mistake; it is no boundary against a program that ca
 link, so it stays right through every deploy:
 
 ```json
-{"mcpServers": {"wb": {"command": "cmd.exe", "args": ["/c", "<releases>\\current\\bin\\wb.cmd", "mcp"]}}}
+{"mcpServers": {"wb": {"command": "<releases>/current/bin/wb", "args": ["mcp"]}}}
 ```
 
 `wb mcp --list` prints the tools and the skills. A skill is a folder holding `SKILL.md`, whose frontmatter names it
@@ -360,7 +366,7 @@ approval. A settled envelope's `code` is the same number.
 
 ## Developing
 
-```powershell
+```sh
 python tests/run_all.py            # every suite; --quick skips the SDK and host suites
 python image/pins.py check         # image locks match image/pins.toml and image/jdks.toml
 python image/pins.py refresh       # resolve the JDKs image/jdks.lock lacks (--update KEY: again)
@@ -368,7 +374,7 @@ python schema/generate.py --check  # SDK envelope types match the schema
 wb build                           # docker build -f image/Dockerfile -t wb-core:dev .
 ```
 
-Run the CLI from a checkout with `bin\wb.cmd` (or `bin/wb`). The config folder is `~/.config/wb`; start from
+Run the CLI from a checkout with `bin/wb`. The config folder is `~/.config/wb`; start from
 `config.example`.
 
 The image holds its JDKs; other toolchains are optional. `image/pins.toml` pins them (`[tool.<name>]`: a download

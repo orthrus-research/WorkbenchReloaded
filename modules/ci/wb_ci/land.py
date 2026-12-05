@@ -794,6 +794,11 @@ def land(ctx: Context, landing: str, base: str, projects: dict, deadline: float 
         if state == "abandoned":
             ctx.finding(f"landing {landing} was abandoned before the Set moved: {record.get('why') or 'no reason'}")
             return {"landing": landing, "state": state}
+        if state == "set-pushed" and record.get("behind"):  # its publisher tried every branch and is done
+            ctx.finding(f"landing {landing} landed, branch behind ({', '.join(record['behind'])} did not take its "
+                        "commit): wb land says why and pushes it again")
+            return {"landing": landing, "state": state, "revision": record.get("revision"),
+                    "behind": record["behind"]}
         if time.time() > record.get("deadline", 0):
             if state == "set-pushed":
                 ctx.finding(f"landing {landing} landed, branch behind: the next wb land finishes it")

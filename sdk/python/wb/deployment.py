@@ -1,30 +1,33 @@
-"""What a machine is deployed as, so the rest of Workbench never asks the OS itself: a kind, an instance and a
-container engine.
+"""What kind of Linux machine Workbench is deployed on, so the rest of Workbench never asks the OS itself.
 
-- ``kind``: ``workstation`` (one developer's desktop: the config folder's run/, the user's releases, wb-host in the
-  desktop session) or ``server`` (a shared or headless Linux machine: /var/lib/wb-<instance>/run, /opt/wb/releases,
-  /var/lib/wb-host/<instance>/lab and one GPU lease for every user in /var/lib/wb-gpu). Units and lifecycle for a
-  server are not this module's yet: it decides the folders.
+A deployment has three parts:
+
+- ``kind``: ``workstation`` (one developer at a desktop: the user's own folders and ``systemd --user`` units, game
+  sessions on the desktop's display) or ``server`` (a shared or headless machine: /etc, /var/lib and /opt, system
+  units, game sessions on a headless display of their own, one GPU lease for every user).
 - ``instance``: the name that keeps two Workbenches on one machine apart: the compose project, the state volume
-  (``<instance>-state``) and a server's folders. The default, ``wb``, is what every machine had before.
-- ``engine``: the container engine and how its containers reach this machine. It is wb.platform's docker flavour
-  (``desktop``: an engine in a VM; ``native``: one on this kernel; ``wsl``: on Windows, one in a WSL distro) with
-  the CLI that drives it and whether it runs rootless:
+  (``<instance>-state``), the unit instances and the server's folders.
+- ``engine``: the container engine and how its containers reach this machine:
 
-  | engine                     | the core's network                   | reaches wb-host at    | Workbench runs as     |
-  |----------------------------|--------------------------------------|-----------------------|-----------------------|
-  | docker (native or wsl)     | the host's (``network_mode: host``)  | 127.0.0.1             | the provisioning user |
-  | docker-desktop             | a VM's; published on loopback        | host.docker.internal  | the provisioning user |
-  | docker-rootless            | RootlessKit's; published on loopback | 10.0.2.2              | container root (the user) |
-  | podman, podman-rootless    | the host's (``network_mode: host``)  | 127.0.0.1             | the user (keep-id when rootless) |
+  | engine            | the core's network                  | reaches wb-host at          | runs Workbench as     |
+  |-------------------|-------------------------------------|-----------------------------|-----------------------|
+  | docker            | the host's (``network_mode: host``) | 127.0.0.1                   | the provisioning user |
+  | docker, rootless  | its own; port published on loopback | 10.0.2.2 (RootlessKit host) | container root = user |
+  | podman            | the host's (``network_mode: host``) | 127.0.0.1                   | the user (keep-id)    |
+  | docker-desktop    | a VM's; port published on loopback  | host.docker.internal        | 1000                  |
 
-  Docker as root, on Windows (Desktop or in WSL) and on Linux, has run. Rootless Docker and Podman follow the
-  engines' documentation and have not: 10.0.2.2 is RootlessKit's documented address for the host, assumed, and
-  rootless Docker reaches the host's loopback only when RootlessKit allows it
-  (``DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false``), which compose.check_engine says.
+  A rootless engine maps container root to the user who runs it, so Workbench runs as root there (still dropping every
+  capability but those that start and stop a step user, as image/entrypoint.sh does) and the step users' uids fall in
+  the user's subordinate range. Rootless Docker reaches the host's loopback only when RootlessKit allows it
+  (``DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=false``); compose.check_engine says so.
 
-A machine that sets no ``[core.deployment]`` is the default deployment, a workstation named ``wb`` on the engine
-wb.platform finds, and is generated exactly as before: nothing this module adds appears for it.
+  Only Docker as root has run end to end. The rootless rows and Podman follow the engines' documentation and are
+  not yet run: 10.0.2.2 is the host address RootlessKit's slirp4netns network documents, assumed, not observed.
+
+The kind and instance come from ``[core.deployment]`` (``WB_KIND`` and ``WB_INSTANCE`` win); the engine is found by
+asking the CLIs, unless ``[core.deployment] engine`` or ``WB_ENGINE`` names one (ENGINE_NAMES). A plain name
+(``docker``, ``podman``) still asks that engine whether it runs rootless; ``docker-rootless`` and
+``podman-rootless`` say so themselves, and nothing is asked.
 """
 
 from __future__ import annotations
@@ -34,18 +37,18 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import platform
-
 KINDS = ("workstation", "server")
-ENGINE_NAMES = ("auto", "docker", "docker-rootless", "docker-desktop", "docker-wsl", "podman", "podman-rootless")
-FLAVOURS = ("desktop", "native", "wsl")
+ENGINES = ("docker", "podman", "docker-desktop")
+# What [core.deployment] engine and WB_ENGINE may say: an engine, or one said to run rootless.
+ENGINE_NAMES = ("auto", "docker", "docker-rootless", "docker-desktop", "podman", "podman-rootless")
 INSTANCE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 DEFAULT_INSTANCE = "wb"
 ROOTLESS_HOST = "10.0.2.2"  # the host as RootlessKit's slirp4netns network documents it (not yet run)
-GPU_FOLDER = Path("/var/lib/wb-gpu")  # a server's one GPU lease and lanes, shared by every GPU user
+SERVER_CONFIG = Path("/etc/wb")
+GPU_FOLDER = Path("/var/lib/wb-gpu")  # the server's one GPU lease and lanes, shared by every GPU user
 
 
 class DeploymentError(Exception):
@@ -54,74 +57,55 @@ class DeploymentError(Exception):
 
 @dataclass(frozen=True)
 class Engine:
-    flavour: str = "native"   # desktop | native | wsl (wb.platform's docker flavours)
-    cli: str = "docker"       # docker | podman
+    name: str              # docker | podman | docker-desktop
     rootless: bool = False
 
     def __post_init__(self):
-        if self.flavour not in FLAVOURS:
-            raise DeploymentError(f"engine flavour {self.flavour!r}: one of {', '.join(FLAVOURS)}")
-        if self.cli not in ("docker", "podman"):
-            raise DeploymentError(f"engine {self.cli!r}: docker or podman")
-        if self.flavour != "native" and (self.cli != "docker" or self.rootless):
-            raise DeploymentError(f"a {self.flavour} engine is Docker as root")
+        if self.name not in ENGINES:
+            raise DeploymentError(f"unknown engine {self.name!r} (known: {', '.join(ENGINES)})")
 
     @property
-    def name(self) -> str:
-        """The engine as [core.deployment] engine names it."""
-        if self.flavour != "native":
-            return f"docker-{self.flavour}"
-        return f"{self.cli}{'-rootless' if self.rootless else ''}"
+    def label(self) -> str:
+        return f"{self.name}{'-rootless' if self.rootless else ''}"
+
+    @property
+    def command(self) -> list[str]:
+        """The engine's CLI."""
+        return ["podman"] if self.name == "podman" else ["docker"]
+
+    @property
+    def compose(self) -> list[str]:
+        return [*self.command, "compose"]
 
     @property
     def host_networking(self) -> bool:
         """Whether the core shares the host's network, so one loopback serves it, wb-host and every client. Rootless
         Docker's daemon lives in RootlessKit's namespace, whose "host" network is not the machine's."""
-        if self.flavour == "desktop":
+        if self.name == "docker-desktop":
             return False
-        return not (self.cli == "docker" and self.rootless)
+        return not (self.name == "docker" and self.rootless)
 
     def host_address(self) -> str:
         """Where the core reaches wb-host, which listens on the host's loopback."""
-        if self.flavour == "desktop":
-            return "host.docker.internal"
-        return "127.0.0.1" if self.host_networking else ROOTLESS_HOST
-
-    def command(self) -> list[str]:
-        """The engine's CLI: docker (in the WSL distro through wsl.exe for an engine there) or podman."""
-        if self.cli == "podman":
-            return ["podman"]
-        return platform.docker_command(self.flavour)
-
-    def compose(self) -> list[str]:
-        return [*self.command(), "compose"]
-
-    def path(self, path) -> str:
-        """A host path as the engine's CLI names it (an engine in WSL: /mnt/<drive>/...)."""
-        return platform.engine_path(path, self.flavour)
+        if self.host_networking:
+            return "127.0.0.1"
+        return "host.docker.internal" if self.name == "docker-desktop" else ROOTLESS_HOST
 
     def run_as(self, uid: int, gid: int) -> tuple[int, int]:
-        """The uid and gid the entrypoint runs Workbench as, so what it writes in a bind-mounted root is the
-        provisioning user's: rootless Docker maps that user to container root."""
-        return (0, 0) if self.cli == "docker" and self.rootless else (uid, gid)
-
-
-def engine_named(name: str) -> Engine:
-    """The engine a [core.deployment] engine value names (not auto)."""
-    table = {"docker": Engine(), "docker-rootless": Engine(rootless=True), "docker-desktop": Engine("desktop"),
-             "docker-wsl": Engine("wsl"), "podman": Engine(cli="podman"),
-             "podman-rootless": Engine(cli="podman", rootless=True)}
-    if name not in table:
-        raise DeploymentError(f"engine {name!r}: one of {', '.join(ENGINE_NAMES)}")
-    return table[name]
+        """The uid and gid the entrypoint runs Workbench as, so that what it writes in a bind-mounted root is the
+        provisioning user's. Rootless Docker maps that user to container root."""
+        if self.name == "docker" and self.rootless:
+            return 0, 0
+        if self.name == "docker-desktop":
+            return 1000, 1000
+        return uid, gid
 
 
 @dataclass(frozen=True)
 class Deployment:
     kind: str = "workstation"
     instance: str = DEFAULT_INSTANCE
-    engine: Engine = field(default_factory=Engine)
-    os: str = field(default_factory=platform.os_name)
+    engine: Engine = Engine("docker")
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -135,43 +119,65 @@ class Deployment:
         return self.kind == "server"
 
     @property
-    def standard(self) -> bool:
-        """The deployment every machine had before this setting: a workstation named wb on Docker as root, generated
-        with nothing this module adds."""
-        return (self.kind, self.instance, self.engine.cli, self.engine.rootless) == \
-            ("workstation", DEFAULT_INSTANCE, "docker", False)
-
-    @property
     def label(self) -> str:
-        return f"{self.kind}/{self.instance}/{self.engine.name}"
+        """What the compose file records of it (cc.orthrus.wb.deployment)."""
+        return f"{self.kind}/{self.instance}/{self.engine.label}"
 
     def volume(self, configured: str = "") -> str:
         return configured or f"{self.instance}-state"
+
+    @property
+    def scope(self) -> list[str]:
+        """systemctl's scope for this deployment's units."""
+        return [] if self.server else ["--user"]
+
+    def unit(self, name: str) -> str:
+        """A unit's name: the server's are instances of a template (wb-core@<instance>.service)."""
+        return f"{name}@{self.instance}.service" if self.server else f"{name}.service"
+
+    def systemctl(self, action: str, part: str) -> list[str]:
+        """The systemctl command that does ``action`` to one of this deployment's units (wb-core, wb-host)."""
+        return ["systemctl", *self.scope, action, self.unit(part)]
+
+    def unit_file(self, part: str) -> Path:
+        """Where the unit of ``part`` is installed: the user's units on a workstation, the system's on a server."""
+        if self.server:
+            return Path("/etc/systemd/system") / self.unit(part)
+        return _xdg("XDG_CONFIG_HOME", ".config") / "systemd" / "user" / self.unit(part)
+
+    def state_home(self) -> Path:
+        """Where the server keeps what is not in the engine's volume: /var/lib/wb-<instance>."""
+        return Path(f"/var/lib/wb-{self.instance}")
 
     def run_folder(self, config_folder: Path) -> Path:
         """The token, the compose file, the endpoint and the deploy records."""
         explicit = os.environ.get("WB_RUN")
         if explicit:
             return Path(explicit)
-        return Path(f"/var/lib/wb-{self.instance}/run") if self.server else Path(config_folder) / "run"
+        return self.state_home() / "run" if self.server else Path(config_folder) / "run"
 
-    def releases(self) -> Path | None:
-        """A server's releases folder; None: the workstation's own default."""
-        if not self.server:
-            return None
-        return Path("/opt/wb/releases") if self.instance == DEFAULT_INSTANCE else Path(f"/opt/wb/{self.instance}")
+    def releases(self) -> Path:
+        if self.server:
+            return Path("/opt/wb/releases") if self.instance == DEFAULT_INSTANCE else Path(f"/opt/wb/{self.instance}")
+        return _xdg("XDG_DATA_HOME", ".local/share") / "wb" / "releases"
 
-    def lab_home(self) -> Path | None:
-        """A server's lab home; None: the workstation's own default."""
-        return Path(f"/var/lib/wb-host/{self.instance}/lab") if self.server else None
+    def lab_home(self) -> Path:
+        if self.server:
+            return Path(f"/var/lib/wb-host/{self.instance}/lab")
+        return _xdg("XDG_DATA_HOME", ".local/share") / "wb" / "lab"
 
     def gpu_folder(self) -> Path | None:
         """The GPU lease's folder when the machine shares it (a server); None: under the lab home."""
         return GPU_FOLDER if self.server else None
 
     def token_mode(self) -> int:
-        """The token's mode: the user's alone on a workstation; on a server the wb group's clients read it too."""
+        """The token's mode: the user's alone on a workstation; on a server the ``wb`` group's clients read it too."""
         return 0o640 if self.server else 0o600
+
+
+def _xdg(variable: str, fallback: str) -> Path:
+    value = os.environ.get(variable)
+    return Path(value) if value else Path.home() / fallback
 
 
 def _ask(argv: list[str], timeout: float = 20) -> str | None:
@@ -182,32 +188,48 @@ def _ask(argv: list[str], timeout: float = 20) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def engine_named(name: str) -> Engine:
+    """The engine a [core.deployment] engine value names (not auto), asking it nothing: rootless only when the name
+    says so."""
+    if name == "auto" or name not in ENGINE_NAMES:
+        raise DeploymentError(f"engine {name!r}: one of {', '.join(ENGINE_NAMES)}")
+    rootless = name.endswith("-rootless")
+    return Engine(name.removesuffix("-rootless"), rootless)
+
+
 def detect_engine(name: str = "auto") -> Engine:
-    """The engine named (WB_ENGINE wins), else this machine's: wb.platform's docker flavour, and on Linux, whether a
-    native Docker runs rootless, or Podman where Docker does not answer."""
+    """The engine named (``WB_ENGINE`` wins), else the one this machine has: docker if its CLI answers, else podman.
+    Rootless is asked of the engine itself, unless the name says it."""
     name = os.environ.get("WB_ENGINE") or name or "auto"
-    if name != "auto":
+    if name not in ENGINE_NAMES:
+        raise DeploymentError(f"engine {name!r}: one of {', '.join(ENGINE_NAMES)}")
+    if name.endswith("-rootless"):
         return engine_named(name)
-    flavour = platform.profile().docker  # through profile(), which tests and callers may stand in for
-    if flavour != "native":
-        return Engine(flavour)
-    info = _ask(["docker", "info", "--format", "{{json .SecurityOptions}}"]) if shutil.which("docker") else None
-    if info is not None:
+    if name in ("auto", "docker", "docker-desktop") and (name != "auto" or shutil.which("docker")):
+        info = _ask(["docker", "info", "--format", "{{json .}}"])
         try:
-            options = json.loads(info) or []
+            found = json.loads(info) if info else {}
         except ValueError:
-            options = []
-        return Engine(rootless=any("rootless" in str(option) for option in options))
-    if shutil.which("podman"):
-        return Engine(cli="podman", rootless=(_ask(["podman", "info", "--format",
-                                                    "{{.Host.Security.Rootless}}"]) or "").lower() == "true")
-    return Engine()
+            found = {}
+        found = found if isinstance(found, dict) else {}
+        if "Docker Desktop" in str(found.get("OperatingSystem", "")):
+            return Engine("docker-desktop")
+        rootless = any("rootless" in str(option) for option in found.get("SecurityOptions") or [])
+        if name != "auto" or found:
+            return Engine("docker", rootless)
+    if name in ("auto", "podman") and (name != "auto" or shutil.which("podman")):
+        answer = _ask(["podman", "info", "--format", "{{.Host.Security.Rootless}}"])
+        return Engine("podman", (answer or "").lower() == "true")
+    if name == "auto":
+        raise DeploymentError("no container engine answers here: install Docker or Podman, or name one with "
+                              "[core.deployment] engine")
+    return Engine(name)
 
 
 def named(kind: str = "workstation", instance: str = DEFAULT_INSTANCE, engine: Engine | None = None) -> Deployment:
     """The deployment of a kind and an instance as config names them; WB_KIND and WB_INSTANCE win."""
     return Deployment(os.environ.get("WB_KIND") or kind or "workstation",
-                      os.environ.get("WB_INSTANCE") or instance or DEFAULT_INSTANCE, engine or Engine())
+                      os.environ.get("WB_INSTANCE") or instance or DEFAULT_INSTANCE, engine or Engine("docker"))
 
 
 def _table(config) -> dict:
@@ -215,8 +237,28 @@ def _table(config) -> dict:
     return core.get("deployment") or {}
 
 
+def engine_cli(config=None) -> list[str]:
+    """The engine's CLI without asking the engine anything: the one WB_ENGINE or [core.deployment] engine names (the
+    config read here when none is given), else docker's when it is on PATH, else podman's. For what only runs the
+    CLI (the sandbox, an image build and inspect, a backup), whose arguments the two take alike; rootless or not,
+    the CLI is the same."""
+    name = os.environ.get("WB_ENGINE")
+    if not name:
+        if config is None:
+            from . import config as wbconfig
+            try:
+                config = wbconfig.load()
+            except Exception:  # noqa: BLE001 - a config that does not load names no engine; the default stands
+                config = None
+        name = str(_table(config).get("engine") or "auto")
+    if name != "auto":
+        return engine_named(name).command
+    return ["docker"] if shutil.which("docker") or not shutil.which("podman") else ["podman"]
+
+
 def of(config, engine: Engine | None = None) -> Deployment:
-    """The deployment a config describes, asking the engine what it is unless ``engine`` is given."""
+    """The deployment a config folder describes; the environment's WB_KIND, WB_INSTANCE and WB_ENGINE win. The engine
+    is asked for only when ``engine`` is not given."""
     table = _table(config)
     return named(table.get("kind") or "workstation", table.get("instance") or DEFAULT_INSTANCE,
                  engine or detect_engine(str(table.get("engine") or "auto")))
@@ -224,25 +266,4 @@ def of(config, engine: Engine | None = None) -> Deployment:
 
 def describe(config) -> Deployment:
     """``of`` without asking the engine anything: for what needs the kind, the instance and the folders only."""
-    return of(config, engine=Engine())
-
-
-def engine_cli(config=None) -> list[str]:
-    """The engine's CLI without asking the engine anything: the one WB_ENGINE or [core.deployment] engine names (the
-    config read here when none is given), else wb.platform's docker command, or podman on a Linux machine that has
-    it and no docker. For what only runs the CLI (the sandbox, an image build and inspect, a backup); rootless or
-    not, the CLI is the same."""
-    named_engine = os.environ.get("WB_ENGINE")
-    if not named_engine:
-        if config is None:
-            from . import config as wbconfig
-            try:
-                config = wbconfig.load()
-            except Exception:  # noqa: BLE001 - a config that does not load names no engine; the default stands
-                config = None
-        named_engine = str(_table(config).get("engine") or "auto")
-    if named_engine != "auto":
-        return engine_named(named_engine).command()
-    if platform.os_name() == "linux" and not shutil.which("docker") and shutil.which("podman"):
-        return ["podman"]
-    return platform.docker_command()
+    return of(config, engine=Engine("docker"))

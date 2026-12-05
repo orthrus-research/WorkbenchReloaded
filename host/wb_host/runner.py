@@ -1,4 +1,4 @@
-"""wb-host (spec 12): runs declared host routines natively on Windows for the container, one worker process
+"""wb-host (spec 12): runs declared host routines natively on the host for the container, one worker process
 per run, holding the GPU lease for routines that need the GPU.
 
 A host routine is a command whose ``runs_on`` includes ``host``. The container sends it with Windows paths;
@@ -69,7 +69,7 @@ class Runner:
         self.lane = runner.get("lane") or "workbench"
         self.token_env = [leases.TOKEN_ENV, *runner.get("token_env", [])]
         self.lane_env = [leases.LANE_ENV, *runner.get("lane_env", [])]
-        self.jdks = {**find_jdks(settings), **{str(k): str(v) for k, v in (runner.get("jdks") or {}).items()}}
+        self.jdks = self._find_jdks()
         self.java_home = str(runner.get("java_home") or "")
         from wb_core.identity import source_commit
         self.commit = source_commit(REPO_ROOT)  # the code this runner loaded at start; health reports it
@@ -79,20 +79,19 @@ class Runner:
         self._ask_gpu()  # at start, so health has the card before the daemon first asks
         self._watching = threading.Event()
 
+    # -- runs ------------------------------------------------------------------------------------
     def deployment_env(self) -> dict:
-        """The deployment a routine runs under, as wb.deployment reads it: the instance (the sandbox finds the daemon's
-        image by its compose project) and the engine the config names; nothing for the default deployment."""
+        """The deployment a routine runs under, as the variables wb.deployment reads: the instance (the sandbox finds
+        the daemon's image by its compose project), the kind, and the engine the config names (none for auto)."""
+        from wb.deployment import named
         table = (getattr(self.settings, "core", None) or {}).get("deployment") or {}
-        env = {}
-        instance = os.environ.get("WB_INSTANCE") or table.get("instance") or "wb"
-        if instance != "wb":
-            env["WB_INSTANCE"] = instance
+        found = named(table.get("kind", "workstation"), table.get("instance", "wb"))
+        env = {"WB_INSTANCE": found.instance, "WB_KIND": found.kind}
         engine = os.environ.get("WB_ENGINE") or table.get("engine") or "auto"
         if engine != "auto":
             env["WB_ENGINE"] = engine
         return env
 
-    # -- runs ------------------------------------------------------------------------------------
     def start(self, name: str, body: dict) -> str:
         if name not in self.routines:
             raise KeyError(f"{name} is not a declared host routine")
@@ -176,13 +175,19 @@ class Runner:
         self.settings, self._stamp = settings, stamp
         self.lab = dict(getattr(settings, "lab", None) or {})
         runner = settings.runner
-        self.jdks = {**find_jdks(settings), **{str(k): str(v) for k, v in (runner.get("jdks") or {}).items()}}
+        self.jdks = self._find_jdks()
         self.java_home = str(runner.get("java_home") or "")
         self.log("config changed: read again ([lab], secrets, JDKs)")
         return True
 
+    def _find_jdks(self) -> dict[str, str]:
+        """The host's JDKs as its folders hold them now, then those [runner] jdks names."""
+        named = self.settings.runner.get("jdks") or {}
+        return {**find_jdks(self.settings), **{str(k): str(v) for k, v in named.items()}}
+
     def _spawn(self, run: Run, token: str | None):
         self.refresh()
+        self.jdks = self._find_jdks()  # a JDK installed since the runner started changes no config file
         work = self.lab_home / "runs" / run.id
         work.mkdir(parents=True, exist_ok=True)
         (work / "cancel").unlink(missing_ok=True)
@@ -195,7 +200,7 @@ class Runner:
                 "params": types.validate(run.command.params, run.body.get("params") or {}),
                 "work": str(work / "work"), "out": out, "module_config": run.body.get("module_config") or {},
                 "secrets": secrets, "jdks": self.jdks, "quote": run.body.get("quote"), "machine": "host",
-                "path_style": "windows", "roots": [], "sys_path": sys_path, "lab": self.lab,
+                "path_style": "posix", "roots": [], "sys_path": sys_path, "lab": self.lab,
                 "env": {"WB_LAB_HOME": str(self.lab_home), "WB_HOST_RUN": run.id,
                         "WB_LEASE_FILE": str(self.lease_file), "WB_COORDINATION_DIR": str(self.coordination),
                         **self.deployment_env()}}

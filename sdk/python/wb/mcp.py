@@ -34,6 +34,7 @@ import json
 import mimetypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -43,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import __version__
-from .client import TERMINAL, Client, Envelope, WbError
+from .client import ALIKE_FETCH, TERMINAL, Client, Envelope, WbError, alike, folded
 
 MODERN = ("2026-07-28",)                                            # served request by request
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")   # served after an initialize handshake
@@ -339,12 +340,15 @@ TOOLS = [
            "wait": {"type": "number", "description": "seconds to wait for it to settle (default 0)"},
            "detail": _DETAIL}, **_READ),
     _tool("jobs", "List jobs",
-          "Recent jobs, newest first: id, state, outcome, command and summary.",
+          "Recent jobs, newest first: id, state, outcome, command and summary. A run of jobs that ended alike (a "
+          "schedule's rounds) is one line with its count.",
           {"state": {"type": "string", "description": "queued, running, awaiting_approval, settled, cancelled or "
                      "interrupted"},
            "command": {"type": "string", "description": "only this command's"},
            "limit": {"type": "integer", "description": "how many (default 15)"},
-           "mine": {"type": "boolean", "description": "only the jobs this client submitted"}}, **_READ),
+           "mine": {"type": "boolean", "description": "only the jobs this client submitted"},
+           "all": {"type": "boolean", "description": "every job on its own line, none folded into a count"}},
+          **_READ),
     _tool("logs", "Read log lines",
           "Log lines of one job or one module, the newest last.",
           {"target": {"type": "string", "description": "a job id (j_...) or a module's name; default: every module"},
@@ -479,16 +483,18 @@ class Tools:
         return Answer(render(envelope, args.get("detail")))
 
     def _jobs(self, args, call) -> Answer:
+        limit = int(args.get("limit") or 15)
         listed = self._client().jobs(state=args.get("state"), command=args.get("command"),
-                                     limit=args.get("limit") or 15,
+                                     limit=limit if args.get("all") else min(limit * ALIKE_FETCH, 1000),
                                      caller=os.environ.get("WB_CALLER") if args.get("mine") else None)
+        rows = [(envelope, 1, "") for envelope in listed] if args.get("all") else folded(listed)[:limit]
         lines = []
-        for envelope in listed:
+        for envelope, count, since in rows:
             state = envelope["state"]
             if state == "queued" and envelope.get("phase"):
                 state += f" ({envelope['phase']})"
             lines.append(f"{envelope['job']}  {state}  {envelope.get('outcome') or '-'}  {envelope['command']}  "
-                         f"{envelope.get('summary') or ''}"[:200].rstrip())
+                         f"{envelope.get('summary') or ''}"[:200].rstrip() + alike(count, since))
         return Answer("\n".join(lines) or "no jobs match")
 
     def _logs(self, args, call) -> Answer:
@@ -773,12 +779,10 @@ def run_cli(words: list[str], cwd: str | None, seconds: float, call: Call,
     paths = [str(package)] + [str(path) for path in beside if path.is_dir()]
     environment = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONPATH": os.pathsep.join(
         paths + [path for path in [os.environ.get("PYTHONPATH")] if path])}
-    own_group = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} \
-        if os.name == "nt" else {"start_new_session": True}
     # -P: the folder the verb stands in is not searched for modules, so a wb package there cannot stand in for this one
     process = subprocess.Popen([*(program or [sys.executable, "-P", "-m", "wb"]), *words], cwd=cwd or None,
                                env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, **own_group)
+                               stderr=subprocess.STDOUT, start_new_session=True)
     chunks: list[bytes] = []
 
     def read():
@@ -807,12 +811,7 @@ def run_cli(words: list[str], cwd: str | None, seconds: float, call: Call,
 def _stop(process: subprocess.Popen):
     """Ends a verb and everything it started."""
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            import signal
-            os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, signal.SIGKILL)
     except OSError:
         process.kill()
 
@@ -1069,10 +1068,7 @@ def client_config(config) -> dict:
     """The entry an MCP client's config takes to start this server from the release in service: the link, so the
     entry stays right through every deploy."""
     from . import releases
-    if os.name == "nt":
-        entry = {"command": "cmd.exe", "args": ["/c", str(releases.current(config) / "bin" / "wb.cmd"), "mcp"]}
-    else:
-        entry = {"command": str(releases.current(config) / "bin" / "wb"), "args": ["mcp"]}
+    entry = {"command": str(releases.current(config) / "bin" / "wb"), "args": ["mcp"]}
     return {"mcpServers": {"wb": entry}}
 
 

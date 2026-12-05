@@ -1,4 +1,4 @@
-# Workbench Reloaded config: copy this folder to ~/.config/wb (Windows: %USERPROFILE%\.config\wb) and edit.
+# Workbench Reloaded config: copy this folder to ~/.config/wb and edit.
 #
 # This root file may hold everything. Files in subfolders are layered over it, and the deeper file wins: a file's
 # path is its namespace, so core/logging.toml fills [core.logging] and modules/vast.toml fills [modules.vast].
@@ -21,10 +21,11 @@ port = 7377            # published on 127.0.0.1 only; `wb up` refuses anything w
                                  # not run; a change needs `wb restart`
 
 [core.deployment]
-# Unset, a machine is a workstation named wb on the engine it has, exactly as before this table existed.
-# kind = "workstation"   # or "server": a shared Linux machine's folders (/var/lib/wb-<instance>, /opt/wb/releases)
-# instance = "wb"        # another name keeps a second Workbench on this machine apart: project, volume, folders
-# engine = "auto"        # docker, docker-rootless, docker-desktop, docker-wsl, podman, podman-rootless
+# Unset, a machine is a workstation named wb on the engine it has.
+# kind = "workstation"   # or "server": a shared machine's folders and system units (/etc/wb, /var/lib/wb-<instance>,
+                         # /opt/wb/releases)
+# instance = "wb"        # another name keeps a second Workbench on this machine apart: project, volume, units, folders
+# engine = "auto"        # docker, docker-rootless, docker-desktop, podman, podman-rootless
 
 [core.inputs]
 # max_files = 200000   # an input folder past either limit is refused once it is listed, before any file is read
@@ -37,11 +38,11 @@ days = 30              # the age wb gc's rules use (wb gc --rules); pass records
                        # `wb gc --nightly` (the unattended classes only, never the lab home)
 
 [runner]
-# The Windows host runner (`wb host serve`): local GPU game sessions on this PC's card.
+# The host runner (`wb host serve`): local GPU game sessions on this machine's card.
 lab_home = '../Lab'    # relative to the Workbench checkout
-# To share a GPU lease and lanes with another tool on this PC:
-# lease_file = 'D:\work\locks\native-measurement.lock'  # scrub: allow
-# coordination_dir = 'D:\work\coordination'  # scrub: allow
+# To share a GPU lease and lanes with another tool on this machine:
+# lease_file = '/var/lib/wb-gpu/gpu.lock'
+# coordination_dir = '/var/lib/wb-gpu/coordination'
 # and the variable names its launchers join a held lease by (wb gpu run and host routines set them too):
 # token_env = ['CUBIC_LAB_TURN_LEASE']
 # lane_env = ['GPU_QUEUE_LANE']
