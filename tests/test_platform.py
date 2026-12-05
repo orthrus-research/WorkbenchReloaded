@@ -772,10 +772,21 @@ class Deployments(unittest.TestCase):
         own = home / ".config" / "wb"
         own.mkdir(parents=True)
         (own / "workbench.toml").write_text("", encoding="utf-8")
-        with mock.patch("pathlib.Path.home", return_value=home), mock.patch.dict(os.environ, {"HOME": str(home)}):
+        checkout = home / "code" / "Workbench"
+        checkout.mkdir(parents=True)
+        with mock.patch("pathlib.Path.home", return_value=home), mock.patch.dict(os.environ, {"HOME": str(home)}), \
+                mock.patch("wb_core.settings.CHECKOUT", checkout):
             for variable in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "WB_RUN", "WB_KIND", "WB_INSTANCE"):
                 os.environ.pop(variable, None)
             runner = resolve(wbconfig.load(own)).runner
+            # a lab that already stands beside the checkout stays where it is: an update never moves it
+            (home / "code" / "Lab").mkdir()
+            kept = resolve(wbconfig.load(own)).runner
+            # until the machine has one in the deployment's place
+            (home / ".local" / "share" / "wb" / "lab").mkdir(parents=True)
+            moved = resolve(wbconfig.load(own)).runner
+        self.assertEqual(kept["lab_home"], "../Lab")
+        self.assertEqual(Path(moved["lab_home"]), home / ".local" / "share" / "wb" / "lab")
         self.assertEqual(Path(runner["lab_home"]), home / ".local" / "share" / "wb" / "lab")
         self.assertEqual(Path(runner["token_file"]), own / "run" / "host.token")
         self.assertIsNone(runner.get("lease_file"))

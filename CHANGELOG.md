@@ -2,6 +2,17 @@
 
 ## 0.1.0 (unreleased)
 
+- **Breaking: Workbench runs on Linux only.** Windows and WSL are no longer supported: their branches left the
+  deployment, the host runner, the nightly runs and the sandbox, and `engine = "docker-wsl"` is refused (a config
+  that names it no longer loads; name `docker`, `docker-rootless`, `docker-desktop`, `podman`, `podman-rootless`
+  or `auto`). A server is installed as systemd units (`wb host install`: the core, a headless display and the
+  host runner), `wb deploy` restarts the host runner through systemctl, and the nightly `wb gc` and `wb backup`
+  are systemd timers. What a config leaves empty now comes from the deployment: a workstation's lab home is
+  `~/.local/share/wb/lab` (it was `../Lab` beside the checkout; a lab that already stands there is kept, so an
+  update never moves one), the host token is `host.token` in the config folder's `run/`, and `XDG_CONFIG_HOME`
+  names the config folder's parent. The container always carries `WB_INSTANCE` and the label
+  `cc.orthrus.wb.deployment` (it was `cc.orthrus.wb.profile`); the compose project, volume and ports are unchanged.
+  `auto`, `docker` and `podman` ask the engine whether it runs rootless.
 - The gate posts one `wb/gate` check run for a head. A push and the comment that authorises it reach the gate as
   two deliveries at once; each saw no head and posted a check run, the gate completed the first, and GitHub showed
   the second, queued for good, so a pull request the gate had passed stayed blocked. The head's row is now claimed
@@ -50,9 +61,9 @@
 - A machine says what it is deployed as in `[core.deployment]`: a `kind` (`workstation`, or `server` for a shared
   Linux machine's folders: `/var/lib/wb-<instance>/run`, `/opt/wb/releases`, `/var/lib/wb-host/<instance>/lab`, one GPU
   lease in `/var/lib/wb-gpu`, and `/etc/wb` for a user with no config of their own), an `instance` (the compose project
-  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root, Desktop or in
-  WSL, rootless Docker, or Podman, rootless or not). A machine that sets none is generated exactly as before: same
-  project, volume, labels, environment and host-runner places. The host runner's address in the compose file now
+  and the state volume, so two Workbenches share a machine) and an `engine` (`auto`, Docker as root or Desktop, rootless Docker, or Podman,
+  rootless or not). A machine that sets none keeps its compose project, volume and ports (see the
+  Linux-only entry above for what moved since). The host runner's address in the compose file now
   takes `[runner] port`; wb-host accepts rootless Docker's `10.0.2.2` as a Host name and hands a routine the
   deployment's instance and engine, so `ci.sandbox-run` finds that instance's image with that engine's CLI. Only
   Docker as root has run; the rootless engines and Podman follow their documentation.

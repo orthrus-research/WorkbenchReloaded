@@ -274,6 +274,21 @@ def native_state_dir() -> Path:
     return (Path(base) if base else Path.home() / ".local" / "state") / "wb"
 
 
+LEGACY_LAB_HOME = "../Lab"  # beside the checkout: where a workstation's lab was before the deployment named one
+
+
+CHECKOUT = Path(__file__).resolve().parents[2]
+
+
+def _lab_home(found) -> str:
+    """The lab home of a config that names none: the deployment's. A workstation whose lab already stands in the
+    earlier place, and has none in the new one, keeps it: an update never moves a lab."""
+    home = found.lab_home()
+    if not found.server and not home.exists() and (CHECKOUT / LEGACY_LAB_HOME).is_dir():
+        return LEGACY_LAB_HOME
+    return str(home)
+
+
 def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
     """Fills the host runner's places the config leaves to the deployment (wb.deployment): the lab home, the run
     folder's host token and, on a server, the one GPU lease and lanes every GPU user shares."""
@@ -283,7 +298,7 @@ def _deployment_places(config: wbconfig.Config, deployment: dict, runner: dict):
     except DeploymentError as error:
         raise SettingsError(f"{_where(config, 'core.deployment.instance')}{error}") from None
     if not runner["lab_home"]:
-        runner["lab_home"] = str(found.lab_home())
+        runner["lab_home"] = _lab_home(found)
     if not runner["token_file"]:
         # Where `wb up` makes the host token: the run folder of this config folder, wherever that is (WB_CONFIG), so
         # the runner reads the token the core mounts and never another folder's.
