@@ -9,7 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from .workspace import GIT_ENV, Workspace, git
+from .workspace import GIT_ENV, REMOTE, Workspace, git
 
 COMMIT = re.compile(r"\b[0-9a-f]{40}\b")
 PIN_FILES = ("*.json", "*.toml", "*.properties", "*.gradle")
@@ -20,8 +20,8 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
                           errors="replace", env={**__import__("os").environ, **GIT_ENV})
 
 
-def _default_ref(repo: Path) -> str | None:
-    ref = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+def _default_ref(repo: Path, remote: str = REMOTE) -> str | None:
+    ref = git(repo, "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD", check=False)
     return ref or None
 
 
@@ -71,7 +71,7 @@ def _held_spans(text: str, digests: dict[str, str]) -> list[tuple[int, int, str]
 def legacy_pins(workspace: Workspace, consumer, current: dict, holds: dict | None = None) -> list[str]:
     """Each commit a consumer's tracked pin files name that lies on a producer's line history, against that line; a
     pin that belongs to a held file is named as the hold's, with nothing to copy."""
-    ref = _default_ref(consumer.repo)
+    ref = _default_ref(consumer.repo, consumer.remote)
     if not ref:
         return []
     found = _git(consumer.repo, "grep", "-I", "-n", "-o", "-w", "-E", "[0-9a-f]{40}", ref, "--", *PIN_FILES)  # -w: not the start of a 64-hex SHA-256
@@ -124,10 +124,10 @@ def report(workspace: Workspace) -> list[str]:
         project = projects.get(name)
         state = ""
         if project is not None and project.repo.is_dir():
-            remote = git(project.repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{line['branch']}",
-                         check=False)
+            remote = git(project.repo, "rev-parse", "--verify", "-q",
+                         f"refs/remotes/{project.remote}/{line['branch']}", check=False)
             state = ("its branch matches" if remote == line["commit"]
-                     else f"origin/{line['branch']} is {remote[:12] if remote else 'missing'} (wb land, or a push "
+                     else f"{project.remote}/{line['branch']} is {remote[:12] if remote else 'missing'} (wb land, or a push "
                           "that went round the gate)")
         out.append(f"  {name} {line['commit'][:12]} on {line['branch']}: {state}")
     for name, hold in sorted(holds.items()):
@@ -141,7 +141,7 @@ def report(workspace: Workspace) -> list[str]:
     for project in sorted(projects.values(), key=lambda p: p.name):
         if project.name in current or project.name == "set" or not project.repo.is_dir():
             continue
-        ref = _default_ref(project.repo)
+        ref = _default_ref(project.repo, project.remote)
         if ref and _git(project.repo, "cat-file", "-e", f"{ref}:project.toml").returncode == 0:
             continue
         pins = legacy_pins(workspace, project, current, holds)

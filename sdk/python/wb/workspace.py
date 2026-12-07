@@ -21,6 +21,7 @@ from . import config as wbconfig
 REPO = Path(__file__).resolve().parents[3]  # the Workbench checkout this CLI runs from
 TOOLS = REPO / "modules" / "tools" / "src"
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0"}  # reading never refreshes anyone's index
+REMOTE = "origin"  # the remote wb lands to and cuts work from when [workspace] remote names none
 
 
 class WorkspaceError(Exception):
@@ -49,6 +50,7 @@ class Project:
     entry: dict          # its [modules.ci.projects.<name>] table
     repo: Path           # the registered checkout, as the host names it
     common: Path | None  # its git common dir
+    remote: str = REMOTE  # the remote wb lands it to and cuts its work from ([workspace] remote)
 
 
 class Workspace:
@@ -82,6 +84,15 @@ class Workspace:
         values["modules"] = {**(values.get("modules") or {}), "ci": self.ci}
         return wbconfig.Config(getattr(config, "folder", None), values, getattr(config, "origins", {}))
 
+    @property
+    def remote(self) -> str:
+        """The git remote wb lands to and cuts work from, by name: [workspace] remote, default origin. A name git would
+        read as an option, a path or a URL is refused here rather than handed to git."""
+        name = str((self.values.get("workspace") or {}).get("remote") or REMOTE).strip()
+        if not name or name.startswith("-") or any(c in name for c in "/:\\ \t\n") or name in (".", ".."):
+            raise WorkspaceError(f"[workspace] remote is {name!r}: give the name of a git remote, such as origin")
+        return name
+
     def projects_root(self) -> str:
         """The folder project homes are under, as the host names it: [workspace] root, else the older
         [modules.ci] projects_root; "" when neither is set."""
@@ -105,7 +116,8 @@ class Workspace:
                 if root and not repo.startswith("/"):
                     repo = posixpath.join(root, repo)
                 path = Path(repo)
-                found[name] = Project(name, dict(entry), path, common_dir(path) if path.is_dir() else None)
+                found[name] = Project(name, dict(entry), path, common_dir(path) if path.is_dir() else None,
+                                      self.remote)
             self._projects = found
         return self._projects
 
@@ -212,7 +224,7 @@ class Workspace:
     def set_branch(self, project: Project, line: dict | None = None) -> tuple[str, str | None, str | None]:
         """The project's set-named branch and its tip as ``(branch, ref, commit)``: the branch its line names, else
         the ``[project] branch`` its main carries (default main). The tip is the published branch
-        (``refs/remotes/origin/<branch>``) where the checkout has one, else its local branch; ref and commit are
+        (``refs/remotes/<remote>/<branch>``, [workspace] remote) where the checkout has one, else its local branch; ref and commit are
         None when it has neither. Nothing is fetched."""
         line = line if line is not None else self.set_line(project.name)
         branch = str((line or {}).get("branch") or "main")
@@ -220,7 +232,7 @@ class Workspace:
             return branch, None, None
 
         def tip(name: str):
-            for ref in (f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+            for ref in (f"refs/remotes/{project.remote}/{name}", f"refs/heads/{name}"):
                 found = git(project.repo, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}", check=False)
                 if found:
                     return ref, found

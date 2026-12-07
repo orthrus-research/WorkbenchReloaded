@@ -40,8 +40,10 @@ Branches are `<type>/<topic>`: `feat/...`, `fix/...`, `docs/...`. Members of one
 lines in every verb, so a change across two projects is checked together before either lands. Make worktrees
 with these verbs and not by hand: nothing here moves a main checkout or touches another worktree's files.
 
-A project with no remote is worked in its own repository: a member is cut from the branch its checkout is on,
-and `finish` removes the member's branch once another branch there holds it.
+"Its remote" is the git remote that `[workspace] remote` in machine config names (`origin` when it names none):
+work is cut from it, and landings are published to it, in every checkout and in the Set's home. A project with no
+remote of that name is worked in its own repository: a member is cut from the branch its checkout is on, and
+`finish` removes the member's branch once another branch there holds it.
 
 ## Landing
 

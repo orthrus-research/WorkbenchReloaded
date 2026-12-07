@@ -107,6 +107,41 @@ class Work(unittest.TestCase):
                          git(self.repo, "rev-parse", "origin/main"))
         self.assertIn("from origin/main at", out + err)
 
+    def test_a_configured_remote_is_cut_from_and_finished_against_instead_of_origin(self):
+        forge = self.root / "forge.git"  # [workspace] remote names a second remote, a commit ahead of origin
+        git(self.root, "clone", "-q", "--bare", str(self.root / "remote.git"), str(forge))
+        seed = self.root / "forge-seed"
+        git(self.root, "clone", "-q", str(forge), str(seed))
+        (seed / "a.txt").write_text("forge\n", encoding="utf-8")
+        git(seed, "commit", "-q", "-am", "only on the forge")
+        git(seed, "push", "-q", "origin", "HEAD:main")
+        git(self.repo, "remote", "add", "forge", str(forge))
+        git(self.repo, "fetch", "-q", "forge")
+        git(self.repo, "remote", "set-head", "forge", "main")
+        self.values["workspace"]["remote"] = "forge"
+        code, out, err = self.wb("start", "fix/forged", "demo")
+        self.assertEqual(code, 0, out + err)
+        topic = self.root / "work" / "fix-forged"
+        member = topic / "demo"
+        self.assertEqual(git(member, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "forge/main"))
+        self.assertNotEqual(git(member, "rev-parse", "HEAD"), git(self.repo, "rev-parse", "origin/main"))
+        self.assertIn("from forge/main at", out + err)
+        # Pushed to the forge and held by its main: finish --remote deletes it there, and origin is never asked.
+        git(member, "push", "-q", "forge", "fix/forged")
+        code, out, err = self.wb("finish", where=topic, remote=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("is in forge/main", out + err)
+        self.assertEqual(git(forge, "branch", "--list", "fix/forged"), "")
+        self.assertEqual(git(self.root / "remote.git", "branch", "--list", "fix/forged"), "")
+
+    def test_a_remote_name_git_would_misread_is_refused(self):
+        for name in ("--upload-pack=touch", "https://example.invalid/x.git", "a b"):
+            self.values["workspace"]["remote"] = name
+            code, out, err = self.wb("start", "fix/misread", "demo")
+            self.assertEqual(code, 2, out + err)
+            self.assertIn("[workspace] remote is", out + err)
+        self.assertFalse((self.root / "work" / "fix-misread").exists())
+
     def test_finish_removes_what_holds_nothing_and_keeps_unsaved_work(self):
         self.wb("start", "fix/one", "demo")
         topic = self.root / "work" / "fix-one"

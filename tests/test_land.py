@@ -719,6 +719,29 @@ class Land(unittest.TestCase):
         hook.unlink()
         self.assertEqual(hooks.push_would_find(self.two, "HEAD", "refs/heads/main", clean), [])  # not scrubbed here
 
+    def test_9o_a_configured_remote_is_where_a_landing_publishes(self):
+        from wb import config as wbconfig
+        forge = self.root / "remotes" / "lib-forge.git"  # [workspace] remote names it; origin is left behind
+        git(self.root, "clone", "-q", "--bare", str(self.lib_remote), str(forge))
+        git(self.lib, "remote", "add", "forge", str(forge))
+        git(self.lib, "fetch", "-q", "forge")
+        git(self.lib, "remote", "set-head", "forge", "main")
+        before = git(self.lib_remote, "rev-parse", "main")
+        values = {**self.d.config.values, "workspace": {**self.d.config.values["workspace"], "remote": "forge"}}
+        workspace = Workspace(wbconfig.Config(self.d.config.folder, values, getattr(self.d.config, "origins", {})))
+        try:
+            commit = advance(self.lib, "v9o")
+            result = Lander(workspace, self.c, say=self.said.append).land({"lib": "HEAD"})
+            self.assertEqual(result["state"], "landed", self.said)
+            self.assertEqual(self.set_json()["projects"]["lib"]["commit"], commit)
+            self.assertEqual(git(forge, "rev-parse", "main"), commit)
+            self.assertFalse([r for r in self.remote_refs(forge) if "refs/landed/" in r])
+            self.assertEqual(git(self.lib_remote, "rev-parse", "main"), before)  # origin was never pushed to
+        finally:
+            git(self.lib, "push", "-q", "--no-verify", "origin", "HEAD:main")  # the later tests land lib on origin
+            git(self.lib, "fetch", "-q", "origin")
+            git(self.lib, "remote", "remove", "forge")
+
     def test_y_the_backup_keeps_the_set_and_the_seeded_bytes(self):
         from wb import backup
         folder = Path(tempfile.mkdtemp(prefix="wb-backup-"))

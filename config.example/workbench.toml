@@ -54,6 +54,7 @@ lab_home = '../Lab'    # relative to the Workbench checkout
 # root = 'D:\code'  # scrub: allow
 # work = 'D:\code\work'  # where wb work makes Works; empty: <root>/work  # scrub: allow
 # set = '~/.local/share/wb/set.git'   # the Set's bare home, which wb land writes
+# remote = 'origin'   # the git remote wb land publishes to and wb work cuts from, in the Set's home and each checkout
 
 [lab]
 # The game lab on this machine (wb setup asks for each key it lacks).

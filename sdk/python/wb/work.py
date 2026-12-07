@@ -11,12 +11,13 @@
     wb work sweep --yes                     and finish each one whose members are all merged and hold nothing unsaved,
                                             and remove the folders finished Works left empty
 
-A member is cut from the project's default branch on its remote (origin/HEAD), fetched first, or from the project's
-line in the Set while that branch is behind it (a landing has not moved the branch yet), so that it can land. The
-work root is [workspace] work in machine config, else a folder named work under the projects root. Nothing here
-moves a main checkout or touches another worktree's files.
+A member is cut from the project's default branch on its remote (<remote>/HEAD, where the remote is the one
+[workspace] remote names, origin by default), fetched first, or from the project's line in the Set while that branch
+is behind it (a landing has not moved the branch yet), so that it can land. The work root is [workspace] work in
+machine config, else a folder named work under the projects root. Nothing here moves a main checkout or touches
+another worktree's files.
 
-A project with no remote named origin is worked in its own repository: a member is cut from the branch its checkout
+A project with no remote of that name is worked in its own repository: a member is cut from the branch its checkout
 is on, and finish asks whether another branch there holds the member's."""
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .workspace import Project, Workspace, WorkspaceError, common_dir, git
+from .workspace import REMOTE, Project, Workspace, WorkspaceError, common_dir, git
 
 SCRATCH = ("build/", ".gradle/", "out/", "__pycache__/")  # what finish may throw away with a member
 CACHE_TAG = b"Signature: 8a477f597d28d172789f06886806bc55"  # how a CACHEDIR.TAG begins, by its specification
@@ -50,22 +51,23 @@ def topic_folder(branch: str) -> str:
     return branch.replace("/", "-")
 
 
-def _remote(repo: Path) -> bool:
-    return "origin" in (git(repo, "remote", check=False) or "").split()
+def _remote(repo: Path, remote: str = REMOTE) -> bool:
+    return remote in (git(repo, "remote", check=False) or "").split()
 
 
 def _default_branch(project: Project) -> str:
     """The branch a project's work is cut from: its remote's default branch, or, for a project that has no remote,
     the branch its checkout is on."""
-    ref = git(project.repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    remote = project.remote
+    ref = git(project.repo, "symbolic-ref", "--short", f"refs/remotes/{remote}/HEAD", check=False)
     if ref:
         return ref.split("/", 1)[1]
-    if _remote(project.repo):
-        raise WorkspaceError(f"{project.name} has no origin/HEAD; set it with "
-                             f"`git -C {project.repo} remote set-head origin --auto`")
+    if _remote(project.repo, remote):
+        raise WorkspaceError(f"{project.name} has no {remote}/HEAD; set it with "
+                             f"`git -C {project.repo} remote set-head {remote} --auto`")
     own = git(project.repo, "symbolic-ref", "--short", "HEAD", check=False)
     if not own:
-        raise WorkspaceError(f"{project.name} has no remote named origin, and its checkout {project.repo} is on no "
+        raise WorkspaceError(f"{project.name} has no remote named {remote}, and its checkout {project.repo} is on no "
                              "branch, so there is no branch to cut work from: check one out there")
     return own
 
@@ -139,8 +141,8 @@ def _member(workspace: Workspace, project: Project, folder: Path, branch: str) -
     if target.exists():
         raise WorkspaceError(f"{target} exists already: cd there to work in it, or choose another branch name")
     base = _default_branch(project)
-    if _remote(project.repo):
-        git(project.repo, "fetch", "--quiet", "origin", base)
+    if _remote(project.repo, project.remote):
+        git(project.repo, "fetch", "--quiet", project.remote, base)
     exists = git(project.repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
     if exists:
         raise WorkspaceError(f"{project.name} has a branch {branch} already (git checks a branch out in one worktree "
@@ -158,17 +160,18 @@ def _cut_from(workspace: Workspace, project: Project, base: str) -> tuple[str, s
     the Set while that branch is behind it (a landing has not moved the branch yet). Only a commit that descends
     from the line can land, so work cut from the branch then would have to be rebased before it could. A project
     with no remote is cut from its checkout's branch."""
-    if not _remote(project.repo):
+    remote = project.remote
+    if not _remote(project.repo, remote):
         return base, f"{base} of its own checkout (it has no remote)"
     line = workspace.set_line(project.name) or {}
     commit = str(line.get("commit") or "")
     if commit and (line.get("branch") or base) == base:
-        tip = git(project.repo, "rev-parse", "--verify", "--quiet", f"origin/{base}^{{commit}}", check=False)
+        tip = git(project.repo, "rev-parse", "--verify", "--quiet", f"{remote}/{base}^{{commit}}", check=False)
         held = git(project.repo, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}", check=False)
         if tip and held and tip != held and subprocess.run(
                 ["git", "merge-base", "--is-ancestor", tip, held], cwd=project.repo, capture_output=True).returncode == 0:
-            return held, f"its line in the Set (origin/{base} is behind it: a landing has not moved the branch yet)"
-    return f"origin/{base}", f"origin/{base}"
+            return held, f"its line in the Set ({remote}/{base} is behind it: a landing has not moved the branch yet)"
+    return f"{remote}/{base}", f"{remote}/{base}"
 
 
 def start(workspace: Workspace, branch: str, names: list[str]) -> int:
@@ -284,20 +287,20 @@ def _path(line: str) -> str:
     return (line[3:] if line[2:3] == " " else line[2:]).strip('"').rstrip("/")
 
 
-def _holders(repo: Path, branch: str, fetched: set[Path] | None = None) -> list[str]:
+def _holders(repo: Path, branch: str, fetched: set[Path] | None = None, remote: str = REMOTE) -> list[str]:
     """The remote branches, other than its own, that hold ``branch``. Judged against the remote as it is now, and
     against every branch there: a pull request may have merged since the last fetch, and into a branch other than the
     default (a set line). A repository in ``fetched`` was fetched already, and is not fetched again. In a
     repository with no remote, the other branches of the repository itself that hold it."""
-    if not _remote(repo):
+    if not _remote(repo, remote):
         held = git(repo, "branch", "--format=%(refname:short)", "--contains", branch, check=False) or ""
         return [name for name in held.splitlines() if name and name != branch]
     if fetched is None or repo not in fetched:
-        git(repo, "fetch", "--quiet", "--prune", "origin", check=False)
+        git(repo, "fetch", "--quiet", "--prune", remote, check=False)
         if fetched is not None:
             fetched.add(repo)
     return [ref.strip() for ref in (git(repo, "branch", "-r", "--contains", branch, check=False) or "").splitlines()
-            if "->" not in ref and ref.strip() != f"origin/{branch}"]
+            if "->" not in ref and ref.strip() != f"{remote}/{branch}"]
 
 
 def finish(workspace: Workspace, remote: bool = False) -> int:
@@ -323,10 +326,11 @@ def _finish(workspace: Workspace, folder: Path, branch: str, remote: bool = Fals
                  "commit or stash them, or remove them, then run wb work finish again")
             continue
         repo = project.repo if project else member
+        remote_name = project.remote if project else workspace.remote
         default = _default_branch(project) if project else "main"
-        holders = _holders(repo, branch, fetched)
+        holders = _holders(repo, branch, fetched, remote_name)
         merged = bool(holders)
-        home = f"origin/{default}" if _remote(repo) else default
+        home = f"{remote_name}/{default}" if _remote(repo, remote_name) else default
         holder = home if home in holders or not holders else holders[0]  # the branch that holds it, for the words
         git(repo, "worktree", "remove", "--force", str(member))  # only scratch is left: checked just above
         _say(f"{member.name}: removed {member}")
@@ -336,14 +340,15 @@ def _finish(workspace: Workspace, folder: Path, branch: str, remote: bool = Fals
             deleted = subprocess.run(["git", "branch", "-q", "-D", branch], cwd=repo, capture_output=True, text=True)
             here = git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
             # Name the remote's copy only when this clone knows there is one (it was pushed or fetched).
-            pushed = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False)
+            pushed = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{remote_name}/{branch}", check=False)
             there = ""
             if pushed and remote:
                 line = (workspace.set_line(project.name) or {}) if project else {}
-                there = _delete_there(repo, branch, pushed, holder, {default, str(line.get("branch") or "")})
+                there = _delete_there(repo, branch, pushed, holder, {default, str(line.get("branch") or "")},
+                                      remote_name)
             elif pushed:
                 there = f"; on the remote: wb work finish --remote does it next time, or now: " \
-                        f"git -C {repo} push origin --delete {branch}"
+                        f"git -C {repo} push {remote_name} --delete {branch}"
             if here:
                 there = "; it was deleted on the remote" if there.startswith(" and") else there
                 _say(f"{member.name}: branch {branch} is in {holder}, but it was kept here: "
@@ -379,9 +384,9 @@ def _keeps(workspace: Workspace, members: list[Path], branch: str, fetched: set[
             keeps.append(f"{member.name} is on no branch")
         elif on != branch:
             keeps.append(f"{member.name} is on {on}, another branch than the Work's")
-        elif not _holders(project.repo, branch, fetched):
+        elif not _holders(project.repo, branch, fetched, project.remote):
             keeps.append(f"{member.name}'s branch {branch} has commits no "
-                         f"{'remote' if _remote(project.repo) else 'other'} branch holds")
+                         f"{'remote' if _remote(project.repo, project.remote) else 'other'} branch holds")
     return keeps
 
 
@@ -449,7 +454,7 @@ def _left_empty(folder: Path) -> bool:
     return all(entry.name == ".set" and entry.is_file() and not entry.is_symlink() for entry in folder.iterdir())
 
 
-def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[str]) -> str:
+def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[str], remote: str = REMOTE) -> str:
     """Deletes a merged branch on the remote and answers the words for it. The remote's copy, as just fetched, may
     hold commits the local branch never had, so it goes only when ``holder`` holds that copy too, and only while the
     remote's branch is still at it. A default branch or a set-named one (``lines``) stays."""
@@ -459,7 +464,7 @@ def _delete_there(repo: Path, branch: str, copy: str, holder: str, lines: set[st
     if held.returncode != 0:
         return (f"; the remote keeps it: its {branch} has commits {holder} lacks "
                 f"(git -C {repo} log {holder}..{copy[:12]})")
-    gone = subprocess.run(["git", "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{copy}", "origin",
+    gone = subprocess.run(["git", "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{copy}", remote,
                            f":refs/heads/{branch}"], cwd=repo, capture_output=True, text=True)
     return " and on the remote" if gone.returncode == 0 else \
         f"; the remote kept it: {(gone.stderr or gone.stdout).strip()[-300:]}"

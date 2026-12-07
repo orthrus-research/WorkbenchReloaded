@@ -69,6 +69,7 @@ class Lander:
         self.workspace = workspace
         self.client = client
         self.say = say
+        self.remote = workspace.remote  # [workspace] remote: where landings are published, in the home and each project
         configured = str((workspace.values.get("workspace") or {}).get("set") or "")
         if not configured:
             raise WorkspaceError("no Set on this machine: set [workspace] set to the Set's bare home")
@@ -87,12 +88,13 @@ class Lander:
         home that has commits the remote lacks, or that diverged from it, is refused with what to do."""
         if not self._remote():
             return
-        done = subprocess.run(["git", "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+        done = subprocess.run(["git", "fetch", "--quiet", self.remote,
+                               f"+refs/heads/main:refs/remotes/{self.remote}/main"],
                               cwd=self.home, capture_output=True, text=True)
         if done.returncode != 0:
             raise WorkspaceError(f"cannot fetch the Set's remote, so nothing can land: {done.stderr.strip()[-300:]}")
         local = git(self.home, "rev-parse", "--verify", "refs/heads/main")
-        remote = git(self.home, "rev-parse", "--verify", "refs/remotes/origin/main")
+        remote = git(self.home, "rev-parse", "--verify", f"refs/remotes/{self.remote}/main")
         if local == remote:
             return
         def ancestor(a, b):
@@ -102,7 +104,7 @@ class Lander:
             self.say(f"the Set moved elsewhere: {local[:12]} -> {remote[:12]}")
         elif ancestor(remote, local):
             raise WorkspaceError(f"the Set's home has commits its remote lacks ({remote[:12]}..{local[:12]}): a "
-                                 "landing stopped before its push; push them with git -C <home> push origin main")
+                                 f"landing stopped before its push; push them with git -C <home> push {self.remote} main")
         else:
             raise WorkspaceError(f"the Set's home ({local[:12]}) and its remote ({remote[:12]}) have diverged; "
                                  "nothing lands until one of them is chosen")
@@ -122,7 +124,7 @@ class Lander:
         return path
 
     def _remote(self) -> bool:
-        return "origin" in git(self.home, "remote").split()
+        return self.remote in git(self.home, "remote").split()
 
     # -- reconcile ----------------------------------------------------------------------------------------------
     def reconcile(self) -> list[str]:
@@ -170,7 +172,7 @@ class Lander:
 
     def _drop_refs(self, record: dict):
         for name in record.get("projects") or {}:
-            subprocess.run(["git", "push", "--quiet", "origin", f":refs/landed/{record['id']}"], cwd=self._repo(name),
+            subprocess.run(["git", "push", "--quiet", self.remote, f":refs/landed/{record['id']}"], cwd=self._repo(name),
                            capture_output=True, env={**os.environ, **GIT_ENV})
 
     # -- landing ------------------------------------------------------------------------------------------------
@@ -212,8 +214,8 @@ class Lander:
         wanted, skipped = {}, []
         for name, ref in targets.items():
             repo = self._repo(name)
-            if "origin" in git(repo, "remote").split():
-                git(repo, "fetch", "--quiet", "origin", check=False)
+            if self.remote in git(repo, "remote").split():
+                git(repo, "fetch", "--quiet", self.remote, check=False)
             commit = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
             if name == SET:  # the Set's own files: the landing's Set commit goes on top of this one
                 if commit == revision:
@@ -235,7 +237,7 @@ class Lander:
                                      f"git rebase {line['commit'][:12]} (or git revert <range> for a rollback), "
                                      "then wb land")
             if tag:  # a tag the remote already has on another commit would leave the publish unfinishable
-                there = git(repo, "ls-remote", "origin", f"refs/tags/{tag}", check=False).split()
+                there = git(repo, "ls-remote", self.remote, f"refs/tags/{tag}", check=False).split()
                 if there and there[0] != commit and git(repo, "rev-parse", "--verify", "-q", f"{there[0]}^{{commit}}",
                                                        check=False) != commit:
                     raise WorkspaceError(f"{name}'s remote has tag {tag} on {there[0][:12]} already, not on "
@@ -418,7 +420,7 @@ class Lander:
         return {artifact: {"sha256": note["sha256"], "file": note["name"]}}
 
     def _default_branch(self, repo: Path) -> str:
-        ref = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+        ref = git(repo, "symbolic-ref", "--short", f"refs/remotes/{self.remote}/HEAD", check=False)
         return ref.split("/", 1)[1] if "/" in ref else "main"
 
     def _prepared(self, job, landing: str) -> dict:
@@ -449,7 +451,7 @@ class Lander:
         from wb_core import landing as landings
         landing = record["id"]
         for name, member in record["projects"].items():
-            pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{member['commit']}:refs/landed/{landing}"],
+            pushed = subprocess.run(["git", "push", "--quiet", self.remote, f"{member['commit']}:refs/landed/{landing}"],
                                     cwd=self._repo(name), capture_output=True, text=True,
                                     env={**os.environ, **GIT_ENV})
             if pushed.returncode != 0:
@@ -470,7 +472,7 @@ class Lander:
             self._abandon(record, "the Set commit could not be made")  # else set.land holds its lock to the deadline
             raise WorkspaceError(f"the Set commit could not be made, so nothing was landed: {error}") from None
         if self._remote():
-            pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{new}:refs/heads/main"], cwd=self.home,
+            pushed = subprocess.run(["git", "push", "--quiet", self.remote, f"{new}:refs/heads/main"], cwd=self.home,
                                     capture_output=True, text=True)
             if pushed.returncode != 0:
                 self._abandon(record, "the Set's remote moved")
@@ -593,9 +595,9 @@ class Lander:
         refused = []
         for name, item in wanted.items():
             repo = self._repo(name)
-            if "origin" not in git(repo, "remote").split():
+            if self.remote not in git(repo, "remote").split():
                 continue  # nothing was fetched, so what the branch would gain is not known here
-            there = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{item['branch']}^{{commit}}",
+            there = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{self.remote}/{item['branch']}^{{commit}}",
                         check=False)
             found = hooks.push_would_find(repo, item["commit"], f"refs/heads/{item['branch']}", there or None)
             if found:
@@ -615,7 +617,7 @@ class Lander:
         rehearsed: the gate takes one only on a commit the Set already names."""
         refused = {}
         for name, member in record["projects"].items():
-            tried = subprocess.run(["git", "push", "--dry-run", "--quiet", "origin",
+            tried = subprocess.run(["git", "push", "--dry-run", "--quiet", self.remote,
                                     f"{member['commit']}:refs/heads/{member['branch']}"],
                                    cwd=self._repo(name), capture_output=True, text=True,
                                    env={**os.environ, **GIT_ENV})
@@ -626,11 +628,11 @@ class Lander:
     def _holds(self, repo: Path, branch: str, commit: str) -> bool:
         """Whether the remote's branch holds the commit already: it moved there by another route (a pull request
         merged the landed commit), so the line is on the branch and there is nothing left to push."""
-        fetched = subprocess.run(["git", "fetch", "--quiet", "--no-write-fetch-head", "origin",
-                                  f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], cwd=repo,
+        fetched = subprocess.run(["git", "fetch", "--quiet", "--no-write-fetch-head", self.remote,
+                                  f"+refs/heads/{branch}:refs/remotes/{self.remote}/{branch}"], cwd=repo,
                                  capture_output=True, env={**os.environ, **GIT_ENV})
         return fetched.returncode == 0 and subprocess.run(
-            ["git", "merge-base", "--is-ancestor", commit, f"refs/remotes/origin/{branch}"], cwd=repo,
+            ["git", "merge-base", "--is-ancestor", commit, f"refs/remotes/{self.remote}/{branch}"], cwd=repo,
             capture_output=True, env={**os.environ, **GIT_ENV}).returncode == 0
 
     def finish(self, record: dict) -> dict:
@@ -644,7 +646,7 @@ class Lander:
         behind, names = [], []
         for name, member in record["projects"].items():
             repo = self._repo(name)
-            pushed = subprocess.run(["git", "push", "--quiet", "origin",
+            pushed = subprocess.run(["git", "push", "--quiet", self.remote,
                                      f"{member['commit']}:refs/heads/{member['branch']}"],
                                     cwd=repo, capture_output=True, text=True, env={**os.environ, **GIT_ENV})
             if pushed.returncode != 0 and not self._holds(repo, member["branch"], member["commit"]):
@@ -652,13 +654,13 @@ class Lander:
                 names.append(f"{name} {member['branch']}")
                 continue
             if tag:  # a tag already there on this commit is fine; on another commit the push is refused
-                pushed = subprocess.run(["git", "push", "--quiet", "origin", f"{member['commit']}:refs/tags/{tag}"],
+                pushed = subprocess.run(["git", "push", "--quiet", self.remote, f"{member['commit']}:refs/tags/{tag}"],
                                         cwd=repo, capture_output=True, text=True, env={**os.environ, **GIT_ENV})
                 if pushed.returncode != 0:
                     behind.append(f"{name} tag {tag}: {(pushed.stderr or pushed.stdout).strip()[-REFUSAL:]}")
                     names.append(f"{name} tag {tag}")
                     continue
-            subprocess.run(["git", "push", "--quiet", "origin", f":refs/landed/{landing}"], cwd=repo,
+            subprocess.run(["git", "push", "--quiet", self.remote, f":refs/landed/{landing}"], cwd=repo,
                            capture_output=True, env={**os.environ, **GIT_ENV})
         if behind:
             landings.move(self.store, landing, "set-pushed", behind=names)

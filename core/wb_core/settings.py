@@ -154,6 +154,10 @@ WORKSPACE = {
     "work": {"type": "string", "default": "", "summary": "the folder Works are made in; empty: <projects root>/work"},
     "set": {"type": "string", "default": "",
             "summary": "the Set's home: a bare repository on this host that wb land writes with plumbing"},
+    "remote": {"type": "string", "default": "origin",
+               "summary": "the git remote wb land publishes to and wb work cuts from, by name, in the Set's home and "
+                          "in every project checkout; a checkout without a remote of that name is worked and "
+                          "landed in its own repository"},
 }
 # The game lab on this machine: asked by wb setup before any configure hook or driver runs.
 LAB = {
