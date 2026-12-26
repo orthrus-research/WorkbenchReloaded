@@ -93,6 +93,21 @@ class Trees(unittest.TestCase):
         git(self.linked, "add", "-A")
         self.assertEqual(git(self.linked, "write-tree"), found["tree"])
 
+    def test_an_edit_as_old_as_the_index_is_seen(self):
+        # Git reads a file whose recorded time is not older than its index: one edited in the same tick has the size
+        # and time the index records. The copy of the index must be as old as the index, or that edit is missed.
+        git(self.linked, "config", "core.trustctime", "false")  # no program can set a file's ctime
+        kept = self.linked / "kept.txt"
+        moment = 1_700_000_000
+        os.utime(kept, (moment, moment))
+        git(self.linked, "add", "kept.txt")
+        kept.write_text("two\n", encoding="utf-8")
+        os.utime(kept, (moment, moment))
+        os.utime(git(self.linked, "rev-parse", "--path-format=absolute", "--git-path", "index"), (moment, moment))
+        found = self.workspace.would_be(self.linked)
+        self.assertTrue(found["dirty"])
+        self.assertEqual(git(self.linked, "show", f"{found['tree']}:kept.txt"), "two")
+
     def test_the_would_be_tree_takes_crlf_as_the_hosts_git_does(self):
         # Git for Windows converts CRLF to LF on commit (core.autocrlf): a file whose only change is its line endings
         # is no change, a new CRLF text file goes in as LF, and a file marked binary keeps its bytes.

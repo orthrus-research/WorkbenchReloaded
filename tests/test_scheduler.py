@@ -7,6 +7,8 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import Daemon  # noqa: E402
@@ -94,6 +96,17 @@ class Admission(unittest.TestCase):
         settled = until(lambda: self.c.job(child[0]["job"]).refresh().state in ("cancelled", "settled"), 60)
         self.assertTrue(settled)
         self.assertEqual(self.c.job(child[0]["job"]).refresh().state, "cancelled")
+
+    def test_a_cancel_while_the_worker_starts_reaches_it(self):
+        workbench, spawn = self.d.workbench, self.d.workbench._spawn
+
+        def cancelled_meanwhile(spec):
+            process = spawn(spec)
+            workbench.cancel(Path(spec["work"]).parent.name)  # the job runs, and has no process on record yet
+            return process
+        with mock.patch.object(workbench, "_spawn", cancelled_meanwhile):
+            result = self.c.submit("selftest.sleep", {"seconds": "20s"}).result(timeout=60)
+        self.assertEqual(result.state, "cancelled")
 
     def test_an_inline_call_has_no_job_of_its_own(self):
         before = len(self.c.jobs(command="selftest.inline-echo"))
@@ -387,6 +400,27 @@ class Rules(unittest.TestCase):
         self.assertEqual(service._blocker("host", 0.0, 0.0, set(), True),
                          "quiet: waiting for 1 job(s) on this machine to end")    # a measurement still waits
         self.assertEqual(service._blocker("host", 0.0, 0.0, {"gpu@host"}, False), "gpu held by play")
+
+
+class HostCancel(unittest.TestCase):
+    def test_a_cancel_while_the_host_run_starts_reaches_it(self):
+        service = Workbench.__new__(Workbench)
+        running = Running("j1", "host", 0.0, 0.0, set(), False)
+        told = []
+
+        def start(command, spec):
+            running.cancel_requested = time.time()  # the job runs, and has no host run on record yet
+            return "run-1"
+        done = {"kind": "done", "outcome": "cancelled", "summary": "cancelled", "data": {}}
+        service.host = SimpleNamespace(start=start, cancel=told.append,
+                                       events=lambda run, after, wait: {"events": [done], "finished": True})
+        service.settings = SimpleNamespace(core={"host": {"heartbeat_timeout": 60}}, modules={})
+        service.db = mock.Mock()
+        entry = SimpleNamespace(command=SimpleNamespace(full="m.c", params={}), module=SimpleNamespace(name="m"))
+        with mock.patch.object(service, "_absorb", lambda job, entry, event, collected, result: result.update(event)):
+            result = service._execute_host("j1", entry, {}, None, None, "container", running, None)
+        self.assertEqual(result["outcome"], "cancelled")
+        self.assertEqual(told, ["run-1"])
 
 
 class Restart(unittest.TestCase):

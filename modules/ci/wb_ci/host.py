@@ -78,9 +78,10 @@ def _turn_places(ctx: Context) -> tuple[Path, Path, dict[str, list[str]]]:
 
 
 @contextlib.contextmanager
-def _turn(ctx: Context, project: str, checks: list[str]):
+def _turn(ctx: Context, project: str, checks: list[str], ended: dict):
     """Waits for a turn of the GPU lease in the lane ``check-<project>``, holds it while the block runs and releases
-    it; yields the variables a step joins the turn by."""
+    it; yields the variables a step joins the turn by. The block sets ``ended["clean"]`` when its checks passed: a
+    failed one may have left a game that was killed, and the next taker then waits the whole cooldown."""
     from wb_host import lease as leases
     lock, coordination, names = _turn_places(ctx)
     lane_name = f"check-{project}"
@@ -97,7 +98,7 @@ def _turn(ctx: Context, project: str, checks: list[str]):
             env.update({name: value for name in [default[kind], *names[kind]]})
         yield env
     finally:
-        leases.release(held, lane, coordination)
+        leases.release(held, lane, coordination, bool(ended.get("clean")))
         ctx.log.info("GPU lease released")
 
 
@@ -141,10 +142,13 @@ def host_run(ctx: Context, project: str, checks: list, commit: str = "HEAD", if_
                     ctx.log.info(f"{', '.join(names)} already passed for these trees; no turn of the GPU lease taken")
                     documents.append({**probe, "lease": False})
                     continue
-            with (_turn(ctx, project, names) if lease and not dry_run else contextlib.nullcontext({})) as turn:
+            ended: dict = {}
+            with (_turn(ctx, project, names, ended) if lease and not dry_run else contextlib.nullcontext({})) as turn:
                 ctx.progress("checks", msg=" ".join(names) + (" under the GPU lease" if lease and not dry_run else ""))
                 document = ci._engine(ctx, root, jobs_file, options, {**prepared["env"], **turn}, prepared["python"],
                                       HOST_ENV, prepared["identity"])
+                ended["clean"] = document.get("status") == "ok" and all(
+                    job.get("status") != "failed" for job in ((document.get("result") or {}).get("jobs") or {}).values())
             document["lease"] = lease and not dry_run
             documents.append(document)
             ci._failing_tails(ctx, (document.get("result") or {}).get("jobs") or {})

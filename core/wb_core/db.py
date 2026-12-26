@@ -161,6 +161,7 @@ class Database:
         self._opened: list[sqlite3.Connection] = []  # every thread's connection, for close()
         self._opened_lock = threading.Lock()
         self.write_lock = threading.RLock()
+        self.depth = 0  # transactions open inside one another, by the thread that holds the write lock
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -262,18 +263,34 @@ class _Context:
 
 
 class _Transaction:
+    """All that is written inside it, or none. One opened inside another is part of that one."""
+
     def __init__(self, database: Database):
         self.database = database
 
     def __enter__(self) -> sqlite3.Connection:
         self.database.write_lock.acquire()
-        self.connection = self.database.connect()._connection
-        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            self.connection = self.database.connect()._connection
+            if not self.database.depth:
+                self.connection.execute("BEGIN IMMEDIATE")
+        except BaseException:  # __exit__ is not called for it, and every later write would wait for ever
+            self.database.write_lock.release()
+            raise
+        self.database.depth += 1
         return self.connection
 
     def __exit__(self, kind, value, traceback):
+        self.database.depth -= 1
         try:
-            self.connection.execute("ROLLBACK" if kind else "COMMIT")
+            if self.database.depth:
+                return False  # the outer one ends it
+            try:
+                if kind is None:
+                    self.connection.execute("COMMIT")
+            finally:  # a commit that failed can leave it open, and an error can have ended it already (a full disk)
+                if self.connection.in_transaction:
+                    self.connection.execute("ROLLBACK")
         finally:
             self.database.write_lock.release()
         return False

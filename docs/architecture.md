@@ -18,7 +18,8 @@
   [--note T] [--limit D] [--detach] [--quiet] -- <command>` gives any command a turn in a lane of its own (one that
   was waiting keeps its place when started again, and a detached one outlives its shell); `wb gpu leave <lane>`
   withdraws one. A waiting lane may let named lanes go before it (a quiet play does, for the jobs it waits for), and
-  `wb gpu` says so.
+  `wb gpu` says so. Between two holders the lease is free for 15 seconds, or for 2 after a clean end with the video
+  memory back and no quiet taker next.
 - **SDKs** (`sdk/`) for Python (with the `wb` CLI), Node/TypeScript, Java and PowerShell,
   their envelope types generated from `schema/envelope.schema.json`. The Node/TypeScript, Java and PowerShell SDKs
   are clients only: they speak HTTP to `/v1`. In Python the client (`wb`, `wb.client`, `wb.types`, `wb.config`) is

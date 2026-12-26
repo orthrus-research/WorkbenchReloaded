@@ -26,6 +26,8 @@ from wb import cli, mcp, verbs  # noqa: E402
 os.environ["WB_VERBS"] = tempfile.mkdtemp(prefix="wb-mcp-verbs-")
 os.environ["WB_URL"], os.environ["WB_TOKEN"] = "http://127.0.0.1:9", "none"
 
+# A verb's id as wb.verbs makes it, and not a part of a longer name: an answer also names the test's temporary folder.
+VERB = re.compile(r"(?<!\w)v_[0-9a-f]{12}(?!\w)")
 META = {mcp.META_VERSION: "2026-07-28", mcp.META_CLIENT: {"name": "test client", "version": "1"},
         mcp.META_CAPABILITIES: {}}
 ASKS = {**META, mcp.META_CAPABILITIES: {"elicitation": {}}}
@@ -750,10 +752,12 @@ class CallerPerSession(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.config, ignore_errors=True))
         os.environ["WB_CONFIG"] = str(self.config)
 
+        self.process = f"{os.getpid()}-{mcp.STARTED:x}"
+
     def test_the_session_is_wb_session_when_set_else_the_process(self):
         os.environ["WB_CALLER"] = "mcp"
         mcp._name_caller({"name": "some client"})
-        self.assertEqual(os.environ["WB_CALLER"], f"mcp:some-client:{os.getpid()}")
+        self.assertEqual(os.environ["WB_CALLER"], f"mcp:some-client:{self.process}")
         os.environ.update({"WB_CALLER": "mcp", "WB_SESSION": "0f2c/../x y"})
         mcp._name_caller({"name": "some client"})
         self.assertEqual(os.environ["WB_CALLER"], "mcp:some-client:0f2c-..-x-y")
@@ -762,16 +766,41 @@ class CallerPerSession(unittest.TestCase):
 
     def test_machine_config_can_name_the_session_variable(self):
         os.environ["SOME_CLIENT_SESSION"] = "from-the-client"
-        self.assertEqual(mcp.session_id(), str(os.getpid()))  # no [mcp] session_env: the variable is not read
+        self.assertEqual(mcp.session_id(), self.process)  # no [mcp] session_env: the variable is not read
         (self.config / "workbench.toml").write_text('[mcp]\nsession_env = "SOME_CLIENT_SESSION"\n')
         self.assertEqual(mcp.session_id(), "from-the-client")
         os.environ["WB_SESSION"] = "own"  # WB_SESSION comes first
         self.assertEqual(mcp.session_id(), "own")
         del os.environ["WB_SESSION"], os.environ["SOME_CLIENT_SESSION"]
-        self.assertEqual(mcp.session_id(), str(os.getpid()))  # named but unset: the process id
+        self.assertEqual(mcp.session_id(), self.process)  # named but unset: the process
         (self.config / "workbench.toml").write_text('[mcp]\nsession_env = "not a name"\n')
         os.environ["SOME_CLIENT_SESSION"] = "from-the-client"
-        self.assertEqual(mcp.session_id(), str(os.getpid()))
+        self.assertEqual(mcp.session_id(), self.process)
+
+    def test_a_later_server_with_the_same_process_id_is_another_session(self):
+        first = mcp.session_id()
+        with mock.patch.object(mcp, "STARTED", mcp.STARTED + 1):
+            self.assertNotEqual(mcp.session_id(), first)
+
+    def test_long_sessions_that_begin_alike_stay_apart(self):
+        sessions = []
+        for value in ("s" * 40, "s" * 40 + "1", "s" * 40 + "2"):
+            os.environ["WB_SESSION"] = value
+            sessions.append(mcp.session_id())
+            self.assertEqual(mcp.session_id(), sessions[-1])  # the same through a reconnect
+        self.assertEqual(sessions[0], "s" * 40)  # it fits: as it is
+        self.assertEqual(len(set(sessions)), 3)
+        self.assertEqual({len(session) for session in sessions}, {40})
+
+    def test_a_client_without_a_usable_name_still_has_its_session(self):
+        for client in (None, {}, {"name": None}, {"name": "\u5de5\u4f5c"}):
+            os.environ.update({"WB_CALLER": "mcp", "WB_SESSION": "s1"})
+            mcp._name_caller(client)
+            self.assertEqual(os.environ["WB_CALLER"], "mcp:client:s1", client)
+        mcp._name_caller({"name": "some client"})  # a later request names it
+        self.assertEqual(os.environ["WB_CALLER"], "mcp:some-client:s1")
+        mcp._name_caller(None)
+        self.assertEqual(os.environ["WB_CALLER"], "mcp:some-client:s1")
 
     def test_a_caller_fits_what_the_daemon_keeps(self):
         os.environ.update({"WB_CALLER": "mcp", "WB_SESSION": "s" * 200})
@@ -792,6 +821,9 @@ class CallerPerSession(unittest.TestCase):
         self.assertEqual(os.environ["WB_CALLER"], "mcp:some-client:s1")
         mcp._session_caller({"opened": False})  # once
         self.assertEqual(os.environ["WB_CALLER"], "mcp:some-client:s1")
+        os.environ["WB_CALLER"] = "mcp"  # a client without a usable name
+        mcp._session_caller({"opened": True})
+        self.assertEqual(os.environ["WB_CALLER"], "mcp:client:s1")
 
 
 class OwnRelease(unittest.TestCase):
@@ -935,7 +967,8 @@ class SwapsOntoTheReleaseInService(unittest.TestCase):
         result = self.answers(process, 1)["r1"]["result"]
         self.assertFalse(result["isError"], result)
         self.assertIn("j_2", result["content"][0]["text"])
-        caller = f"mcp:test-client:{process.pid}"  # this connection's: the same process before and after the swap
+        caller = self.submits[0][2]  # this connection's: the same before and after the swap
+        self.assertRegex(caller, rf"^mcp:test-client:{process.pid}-[0-9a-f]+$")
         self.assertEqual(self.submits, [(self.OLD, "mcp", caller), (self.NEW, "mcp", caller)])
         self.assertEqual(result["content"][1]["text"], f"wb: this server moved from release {self.OLD[:12]} to "
                                                        f"{self.NEW[:12]} after a deploy")  # the first answer says so
@@ -1089,13 +1122,13 @@ class VerbsOutliveTheCall(unittest.TestCase):
 
     def holding(self, **more) -> str:
         answer = self.text("cli", {"args": ["play", str(self.lock), str(self.lanes)], "wait": 0, **more})
-        verb = re.search(r"v_\w+", answer).group()
+        verb = VERB.search(answer).group()
         self.until(lambda: "holding" in verbs.Verb.find(verb, self.root).output())
         return verb
 
     def test_a_verb_past_the_wait_is_named_and_followed_and_cancel_closes_its_lane(self):
         answer = self.text("cli", {"args": ["play", str(self.lock), str(self.lanes)], "wait": 0.5})
-        verb = re.search(r"v_\w+", answer).group()
+        verb = VERB.search(answer).group()
         self.assertTrue(answer.startswith(f"running  wb play {self.lock} {self.lanes}  {verb}"), answer)
         self.assertIn(f'job(job="{verb}", wait={mcp.WAIT_MOST_S:.0f}) follows it', answer)
         self.until(lambda: "holding" in verbs.Verb.find(verb, self.root).output())

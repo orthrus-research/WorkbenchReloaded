@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from orthrus_tools import scrub
 
@@ -57,8 +58,8 @@ def categories(findings):
 
 
 class LineTest(unittest.TestCase):
-    def check(self, line, **overrides):
-        return categories(scrub.check_line(line, "x", rules(**overrides)))
+    def check(self, line, message=True, **overrides):
+        return categories(scrub.check_line(line, "x", rules(**overrides), message=message))
 
     def test_built_in_trailers(self):
         for line in (TRAILER, "Example-" + "Session: https://example.com/s/1", "Generated-" + "by: x"):
@@ -84,6 +85,9 @@ class LineTest(unittest.TestCase):
     def test_local_paths(self):
         self.assertEqual(self.check(f"see {DRIVE}"), ["local-path"])
         self.assertEqual(self.check(f"cd {HOME}"), ["local-path"])
+        extended = "\\\\?\\" + DRIVE
+        self.assertEqual(self.check(f"open {extended}"), ["local-path"])
+        self.assertEqual(self.check("open " + extended.replace("\\", "\\\\")), ["local-path"])
         self.assertEqual(self.check("cd /home/$USER/x and /Users/<name>/y"), [])
         self.assertEqual(self.check("a ratio 3:4 and http://x.org/a"), [])
 
@@ -135,12 +139,18 @@ class LineTest(unittest.TestCase):
 
     def test_what_is_not_an_address(self):
         at = "@"
-        self.assertEqual(self.check(f"<img src='icon{at}2x.png'>"), [])
-        self.assertEqual(self.check(f'@At("TAIL") target = "never{at}pkg.fixture.LenientThing"'), [])
-        self.assertEqual(self.check(f"bytes qViWd{at}iSX.hOq"), [])
+        for line in (
+            f"<img src='icon{at}2x.png'>",
+            f'@At("TAIL") target = "never{at}pkg.fixture.LenientThing"',
+            f"bytes qViWd{at}iSX.hOq",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line, message=False), [])
         self.assertEqual(self.check(f"git clone git{at}github.com:org/repo.git"), [])
         self.assertEqual(self.check("mail " + "x@noreplyfan" + ".net"), ["personal-data"])
-        self.assertEqual(self.check("mail " + "SOMEONE@CORP" + ".NET"), ["personal-data"])
+        for address in ("SOMEONE@CORP" + ".NET", "Jane" + "@" + "Company.com"):
+            with self.subTest(address=address):
+                self.assertEqual(self.check(f"mail {address}", message=False), ["personal-data"])
 
     def test_tool_names_credit_anywhere_and_given_names_only_whole(self):
         credited = scrub.credited_pattern(["examplebot"], ["jo"])
@@ -152,13 +162,48 @@ class LineTest(unittest.TestCase):
         for person in ("Jo March <jo.march@example.com>", "Ann Jo <ann@example.com>"):
             self.assertIsNone(credited.search(person), person)
 
-    def test_a_mixed_case_domain_is_still_an_address(self):
-        self.assertEqual(self.check("mail " + "Jane" + "@" + "Company.com"), ["personal-data"])
+    def test_a_message_holds_an_address_whatever_its_domain_looks_like(self):
+        for domain in ("Company.Com", "company.zip"):
+            address = "Jane" + "@" + domain
+            for line in (f"{CO}: Jane <{address}>", f"ask {address} about it"):
+                with self.subTest(line=line):
+                    self.assertEqual(self.check(line), ["personal-data"])
+
+    def test_a_file_holds_an_address_in_angle_brackets_whatever_its_domain(self):
+        for domain in ("Company.Com", "company.zip"):
+            address = "Jane" + "@" + domain
+            with self.subTest(domain=domain):
+                self.assertEqual(
+                    self.check(f"Jane <{address}>, author", message=False), ["personal-data"]
+                )
+                self.assertEqual(self.check(f"map<{address}, x>", message=False), [])
+
+    def test_an_identity_holds_an_address_whatever_its_domain_looks_like(self):
+        for domain in ("Company.Com", "company.zip"):
+            identity = "Jane <" + "jane" + "@" + domain + ">"
+            with self.subTest(domain=domain):
+                self.assertEqual(
+                    categories(scrub.check_identity(identity, "x", rules())), ["personal-data"]
+                )
+        self.assertEqual(list(scrub.check_identity("Jo <jo@Example.Com>", "x", rules())), [])
 
     def test_binary_files_are_skipped(self):
         self.assertTrue(scrub.is_binary(b"\x01\x02\x8fy\x1aF7z" * 400))
         self.assertTrue(scrub.is_binary(b"text\0more"))
         self.assertFalse(scrub.is_binary("plain text, ünïcode and\ttabs\n".encode() * 100))
+
+    def test_logs_and_texts_in_other_encodings_are_not_binary(self):
+        coloured = b"\x1b[32mok\x1b[0m\x0f 50%\b\b\b100%\a\r\n"
+        for name, data in (
+            ("a coloured log", coloured * 100),
+            ("a coloured log cut inside a character", coloured * 100 + b"\xc3"),
+            ("Latin-1", "Müller, Übergröße\n".encode("latin-1") * 100),
+            ("a DOS text with its end mark", "Müller\r\n\x1a".encode("cp437")),
+            ("UTF-8 with separators", "ü\x1fb\x1e".encode() * 100),
+            ("an empty file", b""),
+        ):
+            with self.subTest(name):
+                self.assertFalse(scrub.is_binary(data))
 
 
 class PathTest(unittest.TestCase):
@@ -225,6 +270,40 @@ class RulesFileTest(unittest.TestCase):
         os.environ["ORTHRUS_SCRUB_RULES_FILE"] = str(self.root / "missing.toml")
         with self.assertRaises(scrub.ToolError):
             scrub.Rules.load(self.root)
+
+    def refused(self):
+        with self.assertRaises(scrub.ToolError) as raised:
+            scrub.Rules.load(self.root)
+        self.assertEqual(raised.exception.code, scrub.ENVIRONMENT)
+        return str(raised.exception)
+
+    def test_a_rules_file_that_cannot_be_read_is_named(self):
+        bad = self.root / "bad.toml"
+        os.environ["ORTHRUS_SCRUB_RULES_FILE"] = str(bad)
+        for content in (b"deny-patterns = [\n", b'deny-patterns = ["caf\xe9"]\n'):
+            with self.subTest(content=content):
+                bad.write_bytes(content)
+                self.assertIn(str(bad), self.refused())
+
+    def test_a_setting_that_is_not_a_list_of_strings_is_refused(self):
+        machine = self.root / "rules.toml"
+        project = self.root / "orthrus.toml"
+        os.environ["ORTHRUS_SCRUB_RULES_FILE"] = str(machine)
+        for value in ('"secrets/**"', "5", "[5]"):
+            with self.subTest(value=value):
+                project.write_text("", encoding="utf-8")
+                machine.write_text(f"deny-paths = {value}\n", encoding="utf-8")
+                self.assertIn("deny-paths in the scrub rules file", self.refused())
+                machine.write_text("", encoding="utf-8")
+                project.write_text(f"[scrub]\ndeny-paths = {value}\n", encoding="utf-8")
+                self.assertIn("deny-paths in the project's scrub settings", self.refused())
+
+    def test_only_an_absent_default_rules_file_is_no_rules(self):
+        del os.environ["ORTHRUS_SCRUB_RULES_FILE"]
+        with mock.patch.object(scrub, "RULES_FILE", self.root / "absent" / "rules.toml"):
+            self.assertEqual(scrub.private_rules(), {})
+        with mock.patch.object(scrub, "RULES_FILE", self.root):  # there, and not a file
+            self.assertIn(str(self.root), self.refused())
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
@@ -333,6 +412,18 @@ class RepositoryTest(unittest.TestCase):
         self.write("doc.md", "Ask Zed.\n")
         self.commit("Add doc")
         self.assertEqual(self.run_tool("tree"), 1)
+
+    def test_tree_reads_coloured_logs_and_latin_1_but_not_noise(self):
+        (self.root / "build.txt").write_bytes(f"\x1b[32mok\x1b[0m built in {HOME}\n".encode())
+        (self.root / "latin1.txt").write_bytes(f"# Müller\nmail {MAIL}\n".encode("latin-1"))
+        noise = b"\x01\x02\x8fy\x1aF7z" * 100 + f" {MAIL} ".encode()
+        (self.root / "noise.dat").write_bytes(noise)
+        self.commit("Add a log, a text and noise")
+        found = scrub.check_tree(self.root, rules())
+        self.assertEqual(
+            [(f.where, f.category) for f in found],
+            [("build.txt:1", "local-path"), ("latin1.txt:2", "personal-data")],
+        )
 
     def test_pre_push_checks_only_unpushed_commits(self):
         base = self.commit("Start")

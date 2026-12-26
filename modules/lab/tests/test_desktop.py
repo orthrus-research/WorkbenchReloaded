@@ -127,6 +127,21 @@ class Made(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "no hidden desktop"):
             desktops.environment(first.name, {})
 
+    def test_a_desktop_is_handed_over_with_its_x_server_running(self):
+        """The compositor starts its X server for the first program that connects, and never looks for a window opened
+        before it became the display's window manager. The desktop is therefore that first program, and no other is
+        given the display before the compositor manages it."""
+        with desktops.HiddenDesktop(prefix="wb-test") as desktop:
+            servers = []
+            for folder in Path("/proc").iterdir():
+                try:
+                    words = (folder / "cmdline").read_bytes().split(b"\0") if folder.name.isdigit() else []
+                except OSError:  # it ended meanwhile
+                    continue
+                if desktop.record()["displays"]["x"].encode() in words and words[0].endswith(b"Xwayland"):
+                    servers.append(folder.name)
+            self.assertEqual(len(servers), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

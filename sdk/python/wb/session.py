@@ -9,15 +9,22 @@
                                          one request to the client's fixture through the session's channel, or with
                                          --agent to its drive agent; prints the answer
     wb session close ID                  closes the game, as a person closing it would (an open session)
+    wb session hold ID [--off]           keeps an open session's game open while nobody uses it, though another play
+                                         waits for the graphics card; --off ends that
     wb session keep ID --reason R        keeps it, and what it names, from retention (lab.keep)
 
 The session's commands file stays the transport underneath: ``console``, ``close`` and an open session's ``send``
-append the lines lab.run already reads there (a console line, ``session close``, ``client <JSON object>``), each
-whole in one write, so lines from several programs at once never mix, and the session sends its fixture's requests one
-at a time in the order their lines came. A tour's, a measure's or a driver's session has no commands file: ``send``
+append the lines lab.run already reads there (a console line, ``session close``, ``client <JSON object>``; ``hold``
+appends ``session hold`` or ``session unhold``), each whole in one write, so lines from several programs at once never
+mix, and the session sends its fixture's requests one at a time in the order their lines came. A tour's, a measure's or a driver's session has no commands file: ``send``
 writes to its channel as lab.send does, where a request sent while another is unread waits its turn. ``--agent``
 reaches the client's drive agent (``drive.send session=``) at ``<instance>/client/wb-inbox``; each request has its own
 id there, so requests at once never mix.
+
+Every verb that names a session counts as using it (``runs.touch``), and so does ``wb logs`` of its play: an open
+session on the hidden desktop that nobody uses for two minutes closes its game and gives the graphics card to a play
+that waits for it (``wb_lab.idle``). It warns a minute before, in its play's output and in ``show``, ``console`` and
+``send``; after that they say who it went to.
 
 A session's state is its session.json's, except that one that says running while its holder (the pid, start time and
 host session.json names) is gone reads as ``lost``: its process ended without closing it.
@@ -71,6 +78,9 @@ def add_parser(p):
     send.add_argument("--json", action="store_true", help="the answer as JSON")
     close = actions.add_parser("close", help="close an open session's game, as a person closing it would")
     close.add_argument("id", metavar="ID")
+    hold = actions.add_parser("hold", help="keep an open session's game open while nobody uses it")
+    hold.add_argument("id", metavar="ID")
+    hold.add_argument("--off", action="store_true", help="give up the graphics card again when nobody uses it")
     keep = actions.add_parser("keep", help="keep a session from retention, with what it names (lab.keep)")
     keep.add_argument("id", metavar="ID")
     keep.add_argument("--reason", required=True, help="why it is kept")
@@ -81,7 +91,7 @@ def main(args) -> int:
     action = getattr(args, "action", None) or "list"
     try:
         return {"list": listing, "show": show, "console": console, "send": send, "close": close,
-                "keep": keep}[action](args, Sessions())
+                "hold": hold, "keep": keep}[action](args, Sessions())
     except Refused as error:
         say(f"refused: {error}")
         return 2
@@ -178,11 +188,41 @@ def holder_text(record: dict, state: str) -> str:
     return f"{where}pid {holder['pid']}" + (" (gone)" if state == "lost" else "")
 
 
+def _released(ident: str, record: dict) -> str | None:
+    from wb_lab import idle
+    text = idle.released_text(record, lost=state_of(record) == "lost")
+    return text and f"session {ident}: {text}"
+
+
+def _use(folder: Path, record: dict):
+    """Notes that a verb uses the session, and says when that came after its warning."""
+    from wb_lab import run as runs
+    if record.get("kind") != "open" or state_of(record) != "running":
+        return
+    runs.touch(folder)
+    warned = (record.get("idle") or {}).get("warned")
+    if warned and not record.get("released"):
+        say(f"session {folder.name} was about to give the graphics card to {', '.join(warned['for'])}: nobody had used "
+            f"it. This keeps it for two minutes; wb session hold {folder.name} keeps it until --off")
+
+
+def read_logs(folder: Path):
+    """``wb logs`` read a play's consoles on this host: a use of its session, while it is open and running."""
+    try:
+        record = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    Sessions()  # puts the lab's code on the path
+    _use(folder, record)
+
+
 def _need_running(ident: str, record: dict, what: str):
     state = state_of(record)
-    if state == "lost":
+    if state == "lost":  # first: one that ended while it gave up the card may not have kept its world
         raise Refused(f"session {ident} is lost: its holder ({holder_text(record, state)}) ended without closing it, "
                       f"so nothing reads {what}")
+    if _released(ident, record):
+        raise Refused(f"{_released(ident, record)}; nothing reads {what}")
     if state != "running":
         raise Refused(f"session {ident} is {state}, not running: nothing reads {what}")
 
@@ -198,7 +238,19 @@ def _commands(ident: str, folder: Path, record: dict, what: str) -> Path:
     path = folder / COMMANDS
     if not path.is_file():
         raise Refused(f"session {ident} has not opened its game yet (no {COMMANDS}); try again once its client runs")
+    _use(folder, record)
     return path
+
+
+def _still_reads(ident: str, folder: Path, what: str):
+    """After a line was appended: refused when the session gave up the card in between, so nothing read it."""
+    from wb_lab import run as runs
+    try:
+        record = json.loads((folder / runs.SESSION).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if record.get("released"):
+        _need_running(ident, record, what)
 
 
 def append(path: Path, line: str):
@@ -248,7 +300,9 @@ def show(args, sessions: Sessions) -> int:
     state = state_of(record)
     if args.json:
         print(json.dumps({**record, "state_now": state}, indent=1, default=str))
+        _use(folder, record)
         return 0
+    _use(folder, record)
     for line in show_lines(folder, record, state):
         print(line)
     return 0
@@ -283,6 +337,13 @@ def show_lines(folder: Path, record: dict, state: str) -> list[str]:
     if requests:
         answered = sum(1 for r in requests if r.get("state") == "answered")
         lines.append(f"requests  {len(requests)} to the client's fixture, {answered} answered")
+    if record.get("released"):
+        lines.append(f"released  {_released(ident, record)}")
+    elif state == "running" and record.get("idle"):
+        idle = record["idle"]
+        lines.append("card      " + ("held until wb session hold --off" if idle.get("held") else
+                                     "given to a play that waits once nobody uses this session for two minutes"
+                                     if idle.get("gives_up") else f"kept: {idle.get('why')}"))
     failure = record.get("failure")
     if failure:
         lines.append(f"FAILED    {failure.get('summary')}")
@@ -294,7 +355,7 @@ def show_lines(folder: Path, record: dict, state: str) -> list[str]:
     if state == "running":
         if kind == "open":
             lines.append(f"reach     wb session console {ident} \"<line>\" | send {ident} ACTION [JSON] | "
-                         f"close {ident}")
+                         f"close {ident} | hold {ident}")
         else:
             lines.append(f"reach     wb session send {ident} ACTION [JSON]" + (f"; wb cancel {record['job']} stops it"
                                                                               if record.get("job") else ""))
@@ -312,6 +373,7 @@ def console(args, sessions: Sessions) -> int:
     if head == "client":
         raise Refused(f"{line!r} is no console line: wb session send {args.id} ACTION [JSON] reaches the client")
     append(_commands(args.id, folder, record, "console lines"), line)
+    _still_reads(args.id, folder, "console lines")
     print(f"sent to the server's console of {args.id}: {line}")
     return 0
 
@@ -321,6 +383,15 @@ def close(args, sessions: Sessions) -> int:
     append(_commands(args.id, folder, record, "close"), "session close")
     print(f"asked session {args.id} to close: its game closes once the client's requests are answered "
           f"(wb session show {args.id})")
+    return 0
+
+
+def hold(args, sessions: Sessions) -> int:
+    folder, record = sessions.find(args.id)
+    append(_commands(args.id, folder, record, "hold"), "session unhold" if args.off else "session hold")
+    _still_reads(args.id, folder, "hold")
+    print(f"session {args.id} " + ("gives up the graphics card again when nobody uses it and a play waits" if args.off
+                                   else f"keeps its game open, used or not (wb session hold {args.id} --off ends that)"))
     return 0
 
 
@@ -399,6 +470,8 @@ def _through_commands(args, folder: Path, record: dict, values: dict) -> int:
                 return _answered(args, None, f"the session recorded the request {mine['state']}"
                                  + (f": {mine['error']}" if mine.get("error") else ""))
             state = state_of(now)
+            if state != "lost" and _released(args.id, now):
+                return _answered(args, None, f"{_released(args.id, now)}; it did not answer {args.request}")
             if state != "running":
                 return _answered(args, None, f"session {args.id} is {state} and did not answer {args.request}")
         if time.monotonic() > deadline:

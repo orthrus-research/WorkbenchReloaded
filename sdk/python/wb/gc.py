@@ -682,7 +682,7 @@ def apply(places: Places, given: str, daemon=None, only: set[str] | None = None,
                     removed.append(item.path)
         finally:
             from wb_host import lease as leases
-            leases.release(held[0], held[1], places.coordination)
+            leases.release(held[0], held[1], places.coordination, clean=True)  # no game ran
     if remote:
         answer = daemon("POST", {"remove": [i.as_dict() for i in remote]})
         removed += answer.get("removed") or []

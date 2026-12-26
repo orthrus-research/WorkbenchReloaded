@@ -22,7 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import __version__, types
@@ -37,7 +37,9 @@ from .settings import Settings
 
 SCHEMA = "wb/result/v1"
 TERMINAL = {"settled", "cancelled", "interrupted"}
+LIVE = "state NOT IN ('settled', 'cancelled', 'interrupted')"  # SQL: a job that has not ended (TERMINAL)
 WAKE_STATES = TERMINAL | {"awaiting_approval"}
+END_RETRY = 5.0  # seconds between two tries to store the end of a job while nothing can be stored
 CODES = {"ok": 0, "finding": 1, "usage": 2, "environment": 3}
 DIGEST_SAID_EVERY = 30.0  # seconds between two progress lines of one input's digest
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -583,14 +585,19 @@ class Workbench(Scheduling):
                              (job, after))
         return [{"id": r["seq"], "ts": iso(r["ts"]), "kind": r["kind"], "data": json.loads(r["data"])} for r in rows]
 
-    def _set_state(self, job: str, state: str, **columns):
+    def _set_state(self, job: str, state: str, **columns) -> bool:
+        """Moves a job to ``state``; False, with nothing changed, when it has ended already (a cancel came first)."""
         sets = ", ".join(["state = ?"] + [f"{k} = ?" for k in columns])
-        with self.cond:
-            self.db.execute(f"UPDATE job SET {sets} WHERE id = ?", (state, *columns.values(), job))
-            if state in ("settled", "cancelled", "interrupted"):
+        with self.cond, self.db.transaction():  # who reads that a job ended also finds the event that says so
+            moved = self.db.execute(f"UPDATE job SET {sets} WHERE id = ? AND {LIVE}",
+                                    (state, *columns.values(), job)).rowcount
+            if not moved:
+                return False
+            if state in TERMINAL:
                 self.sized.pop(job, None)
             self.cond.notify_all()
-        self.add_event(job, "state", {"state": state})
+            self.add_event(job, "state", {"state": state})
+        return True
 
     # ------------------------------------------------------------------------------------------
     # submission
@@ -647,32 +654,39 @@ class Workbench(Scheduling):
             self.hub.warning(said, job=job, module=entry.module.name)
         reasons = []
         if not entry.activation.active:
-            self._settle(job, "environment", f"{command} is not active", reasons=entry.activation.reasons)
+            self._settle_open(job, "environment", f"{command} is not active", reasons=entry.activation.reasons)
             return self.envelope(job)
         try:
             checked = types.validate(entry.command.params, params)
         except types.ValueError_ as error:
             reasons.append(Reason("param", error.field, error.detail, f"see `wb help {command}`"))
-            self._settle(job, "usage", f"invalid parameter {error.field}: {error.detail}", reasons=reasons)
+            self._settle_open(job, "usage", f"invalid parameter {error.field}: {error.detail}", reasons=reasons)
             return self.envelope(job)
         try:
             self._translate(entry.command, checked, out)
         except PathError as error:
-            self._settle(job, "usage", str(error), reasons=[Reason("path", "path", str(error), error.fix)])
+            self._settle_open(job, "usage", str(error), reasons=[Reason("path", "path", str(error), error.fix)])
             return self.envelope(job)
         self.db.execute("UPDATE job SET params_hash = ? WHERE id = ?",
                         ("sha256:" + hashlib.sha256(dumps(checked).encode()).hexdigest(), job))
         if entry.command.spends:
             if source == "schedule":
-                self._settle(job, "usage", "a schedule may not run a command that spends")
+                self._settle_open(job, "usage", "a schedule may not run a command that spends")
                 return self.envelope(job)
             with self.cond:
                 self.quoting.add(job)
         if entry.command.resources.get("mem_from"):
             self._size(job, entry, checked)
-        self._set_state(job, "queued")  # validated: from here the dispatcher may take it
-        if entry.command.spends:
-            self._start_quote(job, entry)
+        with self.cond:  # a cancel, or its parent's end, comes before this and stands, or after it and finds it queued
+            if parent and self._job_row(parent)["state"] in TERMINAL:
+                self._cancel_waiting(job, "cancelled: its parent had ended")
+            if self._job_row(job)["state"] in TERMINAL:
+                self.quoting.discard(job)
+                self.sized.pop(job, None)
+                return self.envelope(job)
+            self._set_state(job, "queued")  # validated: from here the dispatcher may take it
+            if entry.command.spends:
+                self._start_quote(job, entry)
         return self.envelope(job)
 
     def call_inline(self, parent: str, command: str, params: dict | None) -> dict:
@@ -745,19 +759,34 @@ class Workbench(Scheduling):
             translated, out = self._translate(entry.command, checked, row["out_dir"])
             result = self._run_worker_sync(job, entry, translated, out, mode="quote", handler=entry.command.quote)
             if result.get("outcome") != "ok" or "quote" not in result:
-                self._settle(job, result.get("outcome") if result.get("outcome") in CODES else "environment",
-                             result.get("summary") or "no quote could be made")
+                self._settle_open(job, result.get("outcome") if result.get("outcome") in CODES else "environment",
+                                   result.get("summary") or "no quote could be made")
                 return
             self._store_quote(job, entry, result["quote"])
         except Exception as error:  # noqa: BLE001
             self.hub.error(f"quote failed: {error}", job=job, module=entry.module.name)
-            self._settle(job, "environment", f"quote failed: {error}")
+            while True:  # as in _end: a job left queued without a quote would wait for ever
+                try:
+                    self._settle_open(job, "environment", f"quote failed: {error}")
+                    break
+                except (OSError, sqlite3.Error):
+                    if self.stopping.wait(END_RETRY):
+                        raise  # the next start quotes it again
         finally:
             with self.cond:
                 self.quoting.discard(job)
+                if self._job_row(job)["state"] in TERMINAL:
+                    self._revoke(job)  # cancelled meanwhile: the quote's worker has no more to ask
                 self.cond.notify_all()
 
-    def _store_quote(self, job: str, entry: Entry, quote: dict, reason: str | None = None):
+    def _settle_open(self, job: str, outcome: str, summary: str, *, reasons=None):
+        """Settles a job that has not run and cannot, unless it was cancelled meanwhile."""
+        with self.cond:
+            if self._job_row(job)["state"] not in TERMINAL:
+                self._settle(job, outcome, summary, reasons=reasons)
+
+    def _store_quote(self, job: str, entry: Entry, quote: dict, reason: str | None = None) -> bool:
+        """Puts a quote to the person; False when the job was cancelled while the quote was made, which stands."""
         quote = dict(quote or {})
         ttl = self._quote_ttl(entry, quote)
         prompt = quote.pop("prompt", None)
@@ -766,12 +795,19 @@ class Workbench(Scheduling):
         quote.update(id=quote_id, expires_at=iso(now + ttl), currency=quote.get("currency", "USD"))
         if prompt is None:
             prompt = default_prompt(entry.command, quote)
-        self.db.execute("UPDATE quote SET status = 'replaced' WHERE job = ? AND status = 'open'", (job,))
-        self.db.execute("INSERT INTO quote VALUES (?, ?, ?, ?, ?, 'open')",
-                        (quote_id, job, now, now + ttl, dumps({"quote": quote, "prompt": prompt})))
-        self.add_event(job, "quote", {"quote": quote, "reason": reason})
-        self._set_state(job, "awaiting_approval")
+        with self.cond:  # a cancel comes before all of this or after it
+            running = self.running.get(job)
+            if self._job_row(job)["state"] in TERMINAL or (running is not None and running.cancel_requested):
+                return False
+            # The approved one too, or a restart would take its yes for the new price.
+            self.db.execute("UPDATE quote SET status = 'replaced' WHERE job = ? AND status IN ('open', 'approved')",
+                            (job,))
+            self.db.execute("INSERT INTO quote VALUES (?, ?, ?, ?, ?, 'open')",
+                            (quote_id, job, now, now + ttl, dumps({"quote": quote, "prompt": prompt})))
+            self.add_event(job, "quote", {"quote": quote, "reason": reason})
+            self._set_state(job, "awaiting_approval")
         self.hub.info(f"awaiting approval: {prompt.get('question')}", job=job, module=entry.module.name)
+        return True
 
     def _quote_ttl(self, entry: Entry, quote: dict) -> float:
         """How long a quote stays open. A plan (a command that declares quote_kind = "plan", whose quote costs
@@ -787,26 +823,31 @@ class Workbench(Scheduling):
     def approve(self, job: str, quote_id: str, via: str = "direct") -> dict:
         if via not in ("direct", "relayed"):
             raise BadRequest("via must be direct or relayed")
+        with self.cond:  # a cancel comes before the yes or after it: a yes never brings a cancelled job back
+            module = self._approve(job, quote_id, via)
+        self.hub.info(f"approved quote {quote_id} ({via})", job=job, module=module)
+        return self.envelope(job)
+
+    def _approve(self, job: str, quote_id: str, via: str) -> str:
+        """Records the yes and returns the job's module. Called with the lock held."""
         row = self._job_row(job)
         if row["state"] != "awaiting_approval":
             raise Conflict(f"job {job} is {row['state']}, not awaiting approval", self.envelope(job))
-        quote = self.db.one("SELECT * FROM quote WHERE job = ? AND status = 'open' ORDER BY created DESC LIMIT 1",
-                            (job,))
-        if quote is None or quote["id"] != quote_id:
+        quote = self.db.one("SELECT * FROM quote WHERE job = ? ORDER BY created DESC LIMIT 1", (job,))
+        if quote is None or quote["id"] != quote_id or quote["status"] not in ("open", "expired"):
             raise Conflict(f"quote {quote_id} is not the job's current quote", self.envelope(job))
-        if time.time() > quote["expires"]:
+        if quote["status"] == "expired" or time.time() > quote["expires"]:  # _expiry_loop may have seen it first
             self.db.execute("UPDATE quote SET status = 'expired' WHERE id = ?", (quote_id,))
             entry = self.entry(row["command"])
             self._start_quote(job, entry)
             self._set_state(job, "queued")
             raise Conflict(f"quote {quote_id} expired; a new quote is being made", self.envelope(job))
-        with self.db.transaction() as connection:
+        with self.db.transaction() as connection:  # all of it or none: half a yes would leave the job waiting for ever
             connection.execute("UPDATE quote SET status = 'approved' WHERE id = ?", (quote_id,))
             connection.execute("INSERT INTO approval VALUES (?, ?, ?, ?)", (job, quote_id, via, time.time()))
-        self.add_event(job, "approval", {"quote": quote_id, "via": via})
-        self.hub.info(f"approved quote {quote_id} ({via})", job=job, module=row["module"])
-        self._set_state(job, "queued")
-        return self.envelope(job)
+            self.add_event(job, "approval", {"quote": quote_id, "via": via})
+            self._set_state(job, "queued")
+        return row["module"]
 
     def approved_quote(self, job: str) -> dict | None:
         row = self.db.one("SELECT q.data FROM approval a JOIN quote q ON q.id = a.quote WHERE a.job = ? "
@@ -816,26 +857,57 @@ class Workbench(Scheduling):
     # ------------------------------------------------------------------------------------------
     # cancel
     def cancel(self, job: str) -> dict:
-        row = self._job_row(job)
-        state = row["state"]
-        if state in TERMINAL:
-            return self.envelope(job)
-        with self.cond:
+        """Cancels a job at whatever point it is. One that is not dispatched ends here. A dispatched one is marked, and
+        its worker is told: now when it has one, else as it gets one. A job that has ended, or whose result is being
+        recorded, ends as it was to. Cancelling again tells the worker again (a host runner may not have answered) and
+        leaves the first request's time, which the grace runs from."""
+        with self.cond:  # the dispatcher starts a job under this lock too: it sees the cancel, or this sees the start
+            if self._job_row(job)["state"] in TERMINAL:
+                return self.envelope(job)
             running = self.running.get(job)
+            first = running is not None and not running.cancel_requested
+            if running is None:
+                self._cancel_waiting(job, "cancelled before it ran")
+            elif first:
+                running.cancel_requested = time.time()
         if running is None:
-            self.db.execute("UPDATE quote SET status = 'void' WHERE job = ? AND status = 'open'", (job,))
-            self._set_state(job, "cancelled", settled=time.time(), summary="cancelled before it ran")
+            self._cancel_descendants(job, "its parent was cancelled")  # a job quoted again has run, and may have some
             return self.envelope(job)
-        running.cancel_requested = time.time()
-        self.add_event(job, "log", {"level": "WARNING", "msg": "cancel requested"})
+        self._mark_cancel(job)  # for a restart before its worker exists (recover)
+        if first:
+            self.add_event(job, "log", {"level": "WARNING", "msg": "cancel requested"})
+        self._pass_cancel(job, running)
+        return self.envelope(job)
+
+    def _cancel_waiting(self, job: str, summary: str):
+        """Ends a job that is not running. Called with the lock held."""
+        self.db.execute("UPDATE quote SET status = 'void' WHERE job = ? AND status = 'open'", (job,))
+        self._revoke(job)
+        self._set_state(job, "cancelled", settled=time.time(), summary=summary)
+
+    def _mark_cancel(self, job: str):
+        """Writes the file that tells a job's worker to stop (wb_core.worker), and a daemon that starts again that a
+        job it finds waiting was cancelled. One that cannot be written stops no cancel: the watchdog kills the worker
+        once its grace is over."""
+        folder = self.state / "jobs" / job
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "cancel").write_text("cancel", encoding="ascii")
+        except OSError as error:
+            self.hub.warning(f"the cancel could not be written for the worker: {error}", job=job)
+
+    def _pass_cancel(self, job: str, running: Running):
+        """Tells a job's worker, or its host run, that the job is cancelled. A job is `running` a moment before it has
+        either: whoever starts one calls this too when a cancel came first, or the worker would never hear of it. A
+        host that did not take it is asked again (_execute_host)."""
         if running.process is not None and running.process.poll() is None:
-            (self.state / "jobs" / job / "cancel").write_text("cancel", encoding="ascii")
+            self._mark_cancel(job)
         elif running.host_run and self.host:
             try:
                 self.host.cancel(running.host_run)
+                running.cancel_passed = True
             except Exception as error:  # noqa: BLE001
                 self.hub.warning(f"host cancel failed: {error}", job=job)
-        return self.envelope(job)
 
     # ------------------------------------------------------------------------------------------
     # waiting
@@ -899,12 +971,15 @@ class Workbench(Scheduling):
 
     def _cancel_descendants(self, job: str, why: str):
         """A job that ends takes every job it started with it: a child left queued or running would hold the
-        machine for nobody."""
+        machine for nobody. One that cannot be cancelled keeps neither the others nor the job from ending."""
         for child in self._descendants(job):
-            row = self.db.one("SELECT state FROM job WHERE id = ?", (child,))
-            if row and row["state"] not in TERMINAL:
-                self.add_event(child, "log", {"level": "WARNING", "msg": f"cancelled: {why} ({job})"})
-                self.cancel(child)
+            try:
+                row = self.db.one("SELECT state FROM job WHERE id = ?", (child,))
+                if row and row["state"] not in TERMINAL:
+                    self.add_event(child, "log", {"level": "WARNING", "msg": f"cancelled: {why} ({job})"})
+                    self.cancel(child)
+            except Exception as error:  # noqa: BLE001
+                self.hub.error(f"could not be cancelled: {error}", job=child)
 
     def recover(self):
         """D10: jobs left running by a stopped daemon are interrupted; their workers are killed. A queued job whose
@@ -923,21 +998,45 @@ class Workbench(Scheduling):
                             (time.time(), "interrupted by a Workbench restart", row["id"]))
             self.add_event(row["id"], "state", {"state": "interrupted"})
             self.hub.warning("interrupted by a restart", job=row["id"], module=row["module"])
-        for row in self.db.query("SELECT c.id FROM job c JOIN job p ON p.id = c.parent "
-                                 "WHERE c.state NOT IN ('settled', 'cancelled', 'interrupted') "
-                                 "AND p.state IN ('settled', 'cancelled', 'interrupted')"):
-            self.db.execute("UPDATE quote SET status = 'void' WHERE job = ? AND status = 'open'", (row["id"],))
-            self._set_state(row["id"], "cancelled", settled=time.time(), summary="cancelled: its parent had ended")
+        for row in self.db.query("SELECT id, module FROM job WHERE state = 'new'"):
+            # Its submit was cut short, so its client has no answer. The key is free again: the client's retry is a
+            # new job, not this one.
+            self.db.execute("UPDATE job SET state = 'interrupted', settled = ?, summary = ?, idempotency_key = NULL "
+                            "WHERE id = ?", (time.time(), "interrupted by a Workbench restart as it was submitted",
+                                             row["id"]))
+            self.add_event(row["id"], "state", {"state": "interrupted"})
+            self.hub.warning("interrupted by a restart as it was submitted", job=row["id"], module=row["module"])
+        while orphans := self.db.query("SELECT c.id FROM job c JOIN job p ON p.id = c.parent "
+                                       "WHERE c.state NOT IN ('settled', 'cancelled', 'interrupted') "
+                                       "AND p.state IN ('settled', 'cancelled', 'interrupted')"):
+            for row in orphans:  # and then theirs
+                with self.cond:
+                    self._cancel_waiting(row["id"], "cancelled: its parent had ended")
+        for row in self.db.query("SELECT id FROM job WHERE state IN ('queued', 'awaiting_approval')"):
+            if (self.state / "jobs" / row["id"] / "cancel").exists():  # before it ran, or as it was quoted again
+                self.cancel(row["id"])
         if left:
             self.cancelling = threading.Thread(target=lambda: [self._cancel_host_run(*item) for item in left],
                                                name="host runs left", daemon=True)
             self.cancelling.start()
-        for row in self.db.query("SELECT j.id, j.command FROM job j WHERE j.state = 'queued' AND j.id IN "
-                                 "(SELECT job FROM quote WHERE status IN ('open', 'expired', 'replaced')) "
-                                 "AND j.id NOT IN (SELECT job FROM approval)"):
+        # A yes recorded without its job's new state, by a daemon that stopped between the two (an older one: _approve
+        # records both at once now).
+        for row in self.db.query("SELECT j.id FROM job j JOIN quote q ON q.job = j.id WHERE j.state = "
+                                 "'awaiting_approval' AND q.status = 'approved' AND q.created = "
+                                 "(SELECT MAX(created) FROM quote WHERE job = j.id)"):
+            self._set_state(row["id"], "queued")
+        # A queued job that spends and has no yes was being quoted: its first quote, or a new one.
+        for row in self.db.query("SELECT j.id, j.command FROM job j WHERE j.state = 'queued' AND j.id NOT IN "
+                                 "(SELECT a.job FROM approval a JOIN quote q ON q.id = a.quote "
+                                 "WHERE q.status = 'approved')"):
             entry = self.lookup(row["command"])
-            if entry and entry.command.spends:
+            if not entry or not entry.command.spends:
+                continue
+            if entry.activation.active:
                 self._start_quote(row["id"], entry)
+            else:  # parked since, say: as a submit of it would end
+                self._settle_open(row["id"], "environment", f"{row['command']} is not active",
+                                  reasons=entry.activation.reasons)
 
     def _cancel_host_run(self, job: str, run: str):
         """Asks the host runner to end a run whose job a restart interrupted. A runner that restarted too has ended
@@ -978,40 +1077,49 @@ class Workbench(Scheduling):
             if schedule["enabled"]:
                 due[name] = time.time() + 5
         while not self.stopping.wait(2):
-            for name, schedule in self.settings.schedules.items():
-                if not schedule["enabled"] or time.time() < due.get(name, 0):
-                    continue
-                due[name] = time.time() + schedule["every"]
-                command = schedule["command"]
-                entry = self.lookup(command)
-                if entry is not None and entry.module.name in self.settings.parked:
-                    # A shared schedule (a market poller, a gate runner) for a module this machine parks: not this
-                    # machine's to run, which is no error.
-                    if name not in parked_told:
-                        parked_told.add(name)
-                        self.hub.info(f"schedule {name}: {command}'s module {entry.module.name} is parked here; "
-                                      "not run")
-                    continue
-                if entry is None or entry.command.spends or not entry.command.schedulable:
-                    self.hub.error(f"schedule {name}: {command} cannot be scheduled")
-                    continue
-                names = self.names_of(command)  # a row queued before a rename keeps its old name
-                busy = self.db.one(f"SELECT id FROM job WHERE command IN ({','.join('?' * len(names))}) AND "
-                                   "source = 'schedule' AND state IN ('queued', 'running')", names)
-                if busy:
-                    continue  # one at a time
-                envelope = self.submit(command, schedule["params"], source="schedule")
-                self.hub.info(f"schedule {name}: submitted {command}", job=envelope["job"])
+            self._guarded("schedules", self._schedule_pass, due, parked_told)
+
+    def _schedule_pass(self, due: dict[str, float], parked_told: set[str]):
+        for name, schedule in self.settings.schedules.items():
+            if not schedule["enabled"] or time.time() < due.get(name, 0):
+                continue
+            due[name] = time.time() + schedule["every"]
+            command = schedule["command"]
+            entry = self.lookup(command)
+            if entry is not None and entry.module.name in self.settings.parked:
+                # A shared schedule (a market poller, a gate runner) for a module this machine parks: not this
+                # machine's to run, which is no error.
+                if name not in parked_told:
+                    parked_told.add(name)
+                    self.hub.info(f"schedule {name}: {command}'s module {entry.module.name} is parked here; "
+                                  "not run")
+                continue
+            if entry is None or entry.command.spends or not entry.command.schedulable:
+                self.hub.error(f"schedule {name}: {command} cannot be scheduled")
+                continue
+            names = self.names_of(command)  # a row queued before a rename keeps its old name
+            busy = self.db.one(f"SELECT id FROM job WHERE command IN ({','.join('?' * len(names))}) AND "
+                               "source = 'schedule' AND state IN ('queued', 'running')", names)
+            if busy:
+                continue  # one at a time
+            envelope = self.submit(command, schedule["params"], source="schedule")
+            self.hub.info(f"schedule {name}: submitted {command}", job=envelope["job"])
 
     def _expiry_loop(self):
         while not self.stopping.wait(5):
-            now = time.time()
-            self.expire_activities(now)
-            for row in self.db.query("SELECT q.id, q.job FROM quote q JOIN job j ON j.id = q.job "
-                                     "WHERE q.status = 'open' AND q.expires < ? AND j.state = 'awaiting_approval'",
-                                     (now,)):
+            self._guarded("quotes", self._expiry_pass)
+
+    def _expiry_pass(self):
+        now = time.time()
+        self.expire_activities(now)
+        for row in self.db.query("SELECT q.id, q.job FROM quote q JOIN job j ON j.id = q.job "
+                                 "WHERE q.status = 'open' AND q.expires < ? AND j.state = 'awaiting_approval'",
+                                 (now,)):
+            with self.cond:  # a yes may have come since the query
+                if self.db.one("SELECT 1 FROM quote WHERE id = ? AND status = 'open'", (row["id"],)) is None:
+                    continue
                 self.db.execute("UPDATE quote SET status = 'expired' WHERE id = ?", (row["id"],))
-                self.add_event(row["job"], "log", {"level": "INFO", "msg": f"quote {row['id']} expired"})
+            self.add_event(row["job"], "log", {"level": "INFO", "msg": f"quote {row['id']} expired"})
 
     # ------------------------------------------------------------------------------------------
     # running one job
@@ -1120,7 +1228,7 @@ class Workbench(Scheduling):
             with self.cond:
                 self._wait_reason(job, None)  # what a long digest said of itself
             if running.cancel_requested:
-                raise Cancelled()
+                raise Cancelled("cancelled while its inputs were digested")
             cache_key = self._cache_key(command, params, inputs) if command.deterministic else None
             if cache_key:
                 self.db.execute("UPDATE job SET cache_key = ? WHERE id = ?", (cache_key, job))
@@ -1137,9 +1245,8 @@ class Workbench(Scheduling):
                 result = self._execute_local(job, entry, translated, out, quote, row["path_style"], running,
                                              collected)
             if result.get("requote"):
-                requoted = True
-                self._store_quote(job, entry, result["requote"], reason=result.get("reason"))
-                outcome = None
+                requoted = self._store_quote(job, entry, result["requote"], reason=result.get("reason"))
+                outcome, summary = (None, None) if requoted else ("cancelled", "cancelled")
                 return
             outcome = result.get("outcome", "environment")
             summary = result.get("summary")
@@ -1154,45 +1261,91 @@ class Workbench(Scheduling):
                     outcome, summary = "environment", f"handler result does not match its schema: {error}"
         except ParamError as error:
             outcome, summary = "usage", str(error)
-        except Cancelled:  # asked for while its inputs were digested: no worker was started
-            outcome, summary = "cancelled", "cancelled while its inputs were digested"
+        except Cancelled as cancelled:  # no worker was started, or it ended without a result
+            outcome, summary = "cancelled", str(cancelled) or "cancelled while its inputs were digested"
         except Exception as error:  # noqa: BLE001
             self.hub.error(f"job failed in the core: {error}", job=job, module=entry.module.name)
             outcome, summary = "environment", f"{type(error).__name__}: {error}"
         finally:
-            if not requoted:
-                self._cancel_descendants(job, "its parent ended")  # before the parent's reservation is released
-            with self.cond:
-                self.running.pop(job, None)
-                self.sized.pop(job, None)
-                self.waiting.pop(job, None)
-                self.cond.notify_all()
-            if outcome is not None and not requoted:
-                if outcome == "cancelled":
-                    self._finish(job, "cancelled", None, summary or "cancelled", data, collected, reasons)
-                else:
-                    self._finish(job, "settled", outcome, summary, data, collected, reasons)
+            late = False
+            try:
+                if not requoted:
+                    self._cancel_descendants(job, "its parent ended")  # before the parent's reservation is released
+                    if outcome is not None:  # while it is in `running`: the dispatcher starts a queued job that is not
+                        self._end(job, outcome, summary, data, collected, reasons)
+            finally:
+                with self.cond:
+                    self.running.pop(job, None)
+                    self.sized.pop(job, None)
+                    self.waiting.pop(job, None)
+                    self.cond.notify_all()
+                    late = requoted and running.cancel_requested  # it came after the new quote was put to the person
+                    if late:
+                        self._cancel_waiting(job, "cancelled")
+            if late or not requoted:
+                self._cancel_descendants(job, "its parent ended")  # one submitted since the first look
+
+    def _end(self, job: str, outcome: str, summary: str | None, data: dict, collected: Collected, reasons: list):
+        """Settles a job that ran. One whose result cannot be stored (an artifact that is gone) still ends: a job left
+        as it was would run for ever, or run again. While nothing at all can be stored (a full disk), it is tried
+        again until it can."""
+        if self._job_row(job)["state"] in TERMINAL:
+            return  # the cache settled it, and what failed came after
+        state = "cancelled" if outcome == "cancelled" else "settled"
+        try:
+            self._finish(job, state, None if state == "cancelled" else outcome,
+                         summary or ("cancelled" if state == "cancelled" else None), data, collected, reasons)
+            return
+        except Exception as error:  # noqa: BLE001
+            failed = f"{type(error).__name__}: {error}"
+            self.hub.error(f"its result could not be stored: {error}", job=job)
+        said = f"{outcome}: {summary}" if summary else outcome
+        while True:
+            try:
+                if self._job_row(job)["state"] in TERMINAL:
+                    return  # what failed came after it had settled
+                self._finish(job, state, None if state == "cancelled" else "environment",
+                             f"its result could not be stored ({failed}); it ended {said}",
+                             data, replace(collected, artifacts=[]), reasons)
+                return
+            except (OSError, sqlite3.Error):
+                if self.stopping.wait(END_RETRY):
+                    raise  # the next start finds it interrupted
 
     def _execute_local(self, job, entry, params, out, quote, path_style, running: Running, collected) -> dict:
         spec = self._spec(job, entry, params, out, "run", entry.command.handler, quote, path_style)
+        if running.cancel_requested:
+            raise Cancelled("cancelled before its worker started")
         process = self._spawn(spec)
         running.process = process
-        self.db.execute("UPDATE job SET worker_pid = ?, worker_mark = ? WHERE id = ?",
-                        (process.pid, process_mark(process.pid), job))
         stderr = threading.Thread(target=self._pump_stderr, args=(process, job, entry.module.name), daemon=True)
         stderr.start()
         watchdog = threading.Thread(target=self._then_release, args=(self._watchdog, job, entry.command, running),
                                     daemon=True)
         watchdog.start()
         result: dict = {}
-        for line in process.stdout:
-            event = _parse(line)
-            if event is not None:
-                self._absorb(job, entry, event, collected, result)
+        try:
+            self.db.execute("UPDATE job SET worker_pid = ?, worker_mark = ? WHERE id = ?",
+                            (process.pid, process_mark(process.pid), job))
+            if running.cancel_requested:  # it came while the worker started
+                self._pass_cancel(job, running)
+            for line in process.stdout:
+                event = _parse(line)
+                if event is not None:
+                    self._absorb(job, entry, event, collected, result)
+        except Exception:  # what it says cannot be taken in: it is stopped before what it holds is given to another
+            running.cancel_requested = running.cancel_requested or time.time()
+            self._mark_cancel(job)
+            for _ in process.stdout:  # a full pipe would keep it from ending
+                pass
+            _reap(process, stderr, 5)
+            raise
         _reap(process, stderr, 5)
         if not result:
             result = {"outcome": "environment", "summary": f"worker exited {process.returncode} without a result"}
-        if running.cancel_requested and result.get("outcome") != "cancelled" and process.returncode != 0:
+        # Stopped by the cancel, unless its handler had ended first and only its clean-up was cut short.
+        if running.cancel_requested and process.returncode != 0 \
+                and result.get("outcome") not in ("cancelled", "ok", "finding"):
             result = {"outcome": "cancelled", "summary": "cancelled"}
         return result
 
@@ -1202,10 +1355,13 @@ class Workbench(Scheduling):
             time.sleep(1)
             if command.timeout and time.time() - started > command.timeout and not running.cancel_requested:
                 self.hub.warning(f"timeout after {command.timeout:.0f} s; cancelling", job=job)
-                self.cancel(job)
+                try:
+                    self.cancel(job)
+                except Exception as error:  # noqa: BLE001 - it is requested all the same, and the grace runs
+                    self.hub.warning(f"the cancel could not be recorded: {error}", job=job)
             if running.cancel_requested and time.time() - running.cancel_requested > command.cancel_grace:
-                self.hub.warning("cancel grace over; killing the worker", job=job)
-                _kill_tree(running.process)
+                _kill_tree(running.process)  # first: the log may be what fails
+                self.hub.warning("cancel grace over; the worker was killed", job=job)
                 return
 
     def _execute_host(self, job, entry, params, out, quote, path_style, running: Running, collected) -> dict:
@@ -1216,9 +1372,23 @@ class Workbench(Scheduling):
             if spec["type"] in ("path.in", "path.out") and host_params.get(name):
                 host_params[name] = self.paths.to_host(self.paths.resolve(host_params[name]).container)
         host_out = self.paths.to_host(out) if out else None
-        run_id = self.host.start(entry.command.full, {"job": job, "params": host_params, "out": host_out,
-                                                       "module_config": self.settings.modules.get(entry.module.name, {}),
-                                                       "quote": quote})
+        if running.cancel_requested:
+            raise Cancelled("cancelled before its worker started")
+
+        def lost(summary: str) -> dict:
+            """The run's end is not known. One that was to be cancelled is cancelled all the same."""
+            if running.cancel_requested:
+                return {"outcome": "cancelled", "summary": f"cancelled; {summary}"}
+            return {"outcome": "environment", "summary": summary}
+        try:
+            run_id = self.host.start(entry.command.full,
+                                     {"job": job, "params": host_params, "out": host_out,
+                                      "module_config": self.settings.modules.get(entry.module.name, {}),
+                                      "quote": quote})
+        except Exception as error:
+            if running.cancel_requested:
+                return lost(f"the host run did not start: {error}")
+            raise
         running.host_run = run_id
         self.db.execute("UPDATE job SET worker_mark = ? WHERE id = ?", (f"host:{run_id}", job))  # for a restart
         result: dict = {}
@@ -1226,23 +1396,30 @@ class Workbench(Scheduling):
         last_contact = time.time()
         timeout = self.settings.core["host"]["heartbeat_timeout"]
         while True:
+            if running.cancel_requested and not running.cancel_passed:  # it came as the run started, or did not arrive
+                self._pass_cancel(job, running)
             try:
                 batch = self.host.events(run_id, after, wait=20)
                 last_contact = time.time()
             except Exception as error:  # noqa: BLE001
                 if time.time() - last_contact > timeout:
-                    return {"outcome": "environment", "summary": f"host lost: {error}"}
+                    return lost(f"host lost: {error}")
                 time.sleep(2)
                 continue
             for event in batch.get("events", []):
                 after = max(after, event.get("seq", after))
-                self._absorb(job, entry, event, collected, result)
+                try:
+                    self._absorb(job, entry, event, collected, result)
+                except Exception:
+                    running.cancel_requested = running.cancel_requested or time.time()
+                    self._pass_cancel(job, running)
+                    raise
             if batch.get("finished") and result:
                 return result
             if batch.get("finished"):
-                return {"outcome": "environment", "summary": "host run ended without a result"}
+                return lost("host run ended without a result")
             if time.time() - batch.get("heartbeat", time.time()) > timeout:
-                return {"outcome": "environment", "summary": "host lost: no heartbeat"}
+                return lost("host lost: no heartbeat")
 
     def _absorb(self, job: str, entry: Entry, event: dict, collected: Collected, result: dict):
         kind = event.get("kind")
@@ -1438,6 +1615,7 @@ class Workbench(Scheduling):
                 collected: Collected, reasons: list, cache_hit: str | None = None):
         if outcome not in CODES and state == "settled":
             outcome = "environment"
+        summary = (summary or "").encode("utf-8", "backslashreplace").decode()  # a file name need not be UTF-8
         self._revoke(job)
         row = self._job_row(job)
         self._store(job, collected.artifacts, bool(row["out_dir"]))
@@ -1449,18 +1627,19 @@ class Workbench(Scheduling):
                  "reasons": [_redacted(r.as_dict() if isinstance(r, Reason) else r) for r in reasons],
                  "cache_hit": cache_hit}
         code = CODES.get(outcome) if state == "settled" else None
-        with self.cond:
-            self.db.execute("UPDATE job SET state = ?, outcome = ?, code = ?, summary = ?, settled = ?, "
-                            "envelope = ? WHERE id = ?",
-                            (state, outcome if state == "settled" else None, code, REDACT(summary or "") or None,
-                             time.time(), dumps(extra), job))
-            self.cond.notify_all()
+        with self.cond, self.db.transaction():  # as in _set_state
+            ended = self.db.execute("UPDATE job SET state = ?, outcome = ?, code = ?, summary = ?, settled = ?, "
+                                    f"envelope = ? WHERE id = ? AND {LIVE}",
+                                    (state, outcome if state == "settled" else None, code,
+                                     REDACT(summary or "") or None, time.time(), dumps(extra), job)).rowcount
+            if not ended:
+                return  # it was cancelled first, while its quote was made: it stays cancelled
+            self.add_event(job, "state", {"state": state, "outcome": outcome})
         envelope = self.envelope(job)
         self.db.execute("UPDATE job SET envelope = ? WHERE id = ?", (dumps(dict(envelope, _extra=extra)), job))
         timed_out = bool((data or {}).get("timed_out"))  # a run stopped at its limit says nothing about its inputs
         if state == "settled" and row["cache_key"] and outcome in ("ok", "finding") and not cache_hit and not timed_out:
             self.db.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?)", (row["cache_key"], job, time.time()))
-        self.add_event(job, "state", {"state": state, "outcome": outcome})
         level = "INFO" if outcome in ("ok", None) else "WARNING"
         self.hub.emit(level, f"{state}{' ' + outcome if outcome else ''}: {summary or ''}".rstrip(": "),
                       module=row["module"], job=job)

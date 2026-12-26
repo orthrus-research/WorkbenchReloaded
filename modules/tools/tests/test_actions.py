@@ -216,6 +216,20 @@ class WorkingTreeTest(Project):
         commit_all(self.root)
         self.assertEqual(tested, git(self.root, "rev-parse", "HEAD^{tree}"))
 
+    def test_an_edit_as_old_as_the_index_is_seen(self):
+        # Git reads a file whose recorded time is not older than its index: one edited in the
+        # same tick has the size and time the index records. A younger copy would miss the edit.
+        git(self.root, "config", "core.trustctime", "false")  # no program can set a file's ctime
+        edited = self.root / "src" / "a.txt"
+        moment = 1_700_000_000
+        edited.write_text("one\n", encoding="utf-8")
+        os.utime(edited, (moment, moment))
+        git(self.root, "add", "--all")
+        edited.write_text("two\n", encoding="utf-8")
+        os.utime(edited, (moment, moment))
+        os.utime(self.root / ".git" / "index", (moment, moment))
+        self.assertEqual(git(self.root, "show", f"{actions.working_tree(self.root)}:src/a.txt"), "two")
+
     def test_the_runs_folder_never_enters_the_tree(self):
         (self.root / ".gitignore").unlink()
         commit_all(self.root)

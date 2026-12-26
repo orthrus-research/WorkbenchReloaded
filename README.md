@@ -91,7 +91,7 @@ bin/wb ls       # every command, active or not, and why
 ## Developing
 
 ```sh
-python tests/run_all.py            # every suite; --quick skips the SDK and host suites
+python tests/run_all.py            # every suite, 8 at a time (--jobs 1: one by one); --quick skips the SDK and host suites
 python image/pins.py check         # image locks match image/pins.toml and image/jdks.toml
 python image/pins.py refresh       # resolve the JDKs image/jdks.lock lacks (--update KEY: again)
 python schema/generate.py --check  # SDK envelope types match the schema

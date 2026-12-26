@@ -47,9 +47,11 @@ def _take_back(request: Path, seconds: float = 2.0) -> bool:
 def session_inbox(ctx: Context, session: str) -> Path:
     """The drive agent's inbox of a running session's client: ``<instance>/client/wb-inbox``."""
     from wb_lab import run as runs
+    from wb_lab.idle import released_text
     _, record = runs.find(ctx, session)
-    if record.get("state") != "running":
-        raise ParamError(f"session {session} is {record.get('state')}, not running: its client reads no requests")
+    if record.get("state") != "running" or record.get("released"):
+        raise ParamError(f"session {session} " + (released_text(record) or f"is {record.get('state')}, not running")
+                         + ": its client reads no requests")
     instance = (record.get("instance") or {}).get("path")
     if not instance:
         raise ParamError(f"session {session}: its session.json names no instance folder")
@@ -58,6 +60,16 @@ def session_inbox(ctx: Context, session: str) -> Path:
 
 def send(ctx: Context, action: str, args: dict, timeout: float, inbox: str | None = None,
          outbox: str | None = None, session: str | None = None):
+    if not session or inbox:
+        return _send(ctx, action, args, timeout, inbox, outbox, session)
+    from wb_lab import run as runs
+    folder, _ = runs.find(ctx, session)
+    with runs.in_use(folder, timeout):  # until its answer
+        return _send(ctx, action, args, timeout, inbox, outbox, session)
+
+
+def _send(ctx: Context, action: str, args: dict, timeout: float, inbox: str | None, outbox: str | None,
+          session: str | None):
     if action not in ACTIONS:
         raise ParamError(f"action: {action!r} is none of {', '.join(ACTIONS)}")
     if "action" in args:

@@ -79,6 +79,7 @@ and the next command.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -101,6 +102,7 @@ from wb_core.module import Cancelled, Context, EnvironmentProblem, ParamError, s
 
 from . import channel as channels
 from . import desktop as desktops
+from . import idle as idles
 from . import instance as instances
 from . import machine as machines
 from . import process as processes
@@ -116,6 +118,7 @@ READY = re.compile(r"Done \(")
 READY_TIMEOUT = 600.0
 JOIN_TIMEOUT = 120.0
 STOP_GRACE = 180.0  # the least a server is given to stop by itself before its tree is killed
+TOUCHED = "touched"  # in a session's folder: its time says when a verb last used the session
 CLOSE_GRACE = 30.0  # what a client asked to close (session close) is given, each way it is asked, to end by itself
 TOUR_LIMIT = 90 * 60.0
 DEBUG_PORTS = {"client": 5005, "server": 5006}
@@ -148,6 +151,13 @@ EXPECTS = {"refused": {"pattern": "refusal", "record": "refusal", "what": "expec
 OBSERVE = 5.0  # how often a session notes which desktop has the input
 ARGS = "{args}"  # the word of a driver's command line that the play's arguments for it replace
 WORLD_MATCHES = worlds.MATCHES
+
+
+def functional(launch: dict, driver: str | None) -> bool:
+    """Whether the launch declares the driver functional: it passes or fails with no timing, so its play claims no
+    quiet machine. Only the declaration says so; without it a driver is a measurement."""
+    entry = (launch.get("drivers") or {}).get(driver or "")
+    return isinstance(entry, dict) and entry.get("functional") is True
 
 
 class Failed(Exception):
@@ -576,9 +586,12 @@ class Session:
     def _record(self, kind: str) -> dict:
         receipt, launch = self.receipt, self.launch
         # A measure or driver session runs on a quiet machine: the scheduler gave it one (a daemon job, j_...), or wb
-        # play claimed one before the lease (p_...), which fills in how long it waited and what overlapped it.
-        held = kind in ("measure", "driver")
-        by = ("scheduler" if str(self.ctx.job).startswith("j_") else "play") if held else None
+        # play claimed one before the lease (p_...), which fills in how long it waited and what overlapped it. A play
+        # claims none for a driver declared functional.
+        by = "scheduler" if str(self.ctx.job).startswith("j_") else "play"
+        held = kind == "measure" or kind == "driver" and (by == "scheduler"
+                                                          or not functional(launch, self.p.get("driver")))
+        by = by if held else None
         return {
             "schema": SCHEMA, "id": self.id, "kind": kind, "state": "running", "started": now(), "ended": None,
             "job": self.ctx.job, "holder": holder(), "evidence": not self.not_evidence,
@@ -795,6 +808,7 @@ class Session:
                           f"commands go in {commands}, and lines 'client <action> [<JSON>]' to the client's fixture "
                           f"through {self.channel}")
         self.relay = channels.Relay(self.channel, log=self.ctx.log.info)
+        idle = self.idle_rule(commands)
         limit = float(self.p.get("limit") or 4 * 3600)
         deadline = time.monotonic() + limit
         observed = time.monotonic()
@@ -810,9 +824,17 @@ class Session:
                     line, pending = (pending + chunk).strip(), ""
                     if line == "session close":
                         closing = True
+                    elif line in ("session hold", "session unhold"):
+                        idle.held = line == "session hold"
+                        self.record["idle"]["held"] = idle.held
+                        write_json(self.folder / SESSION, self.record)
+                        self.ctx.log.info(f"{line}: the session " + (
+                            "keeps the card until 'session unhold', used or not" if idle.held else
+                            "gives up the card again when nobody uses it and somebody waits"))
                     elif line == "session" or line.startswith("session "):
-                        self.ctx.log.warning(f"{line!r} is no line of the session's ('session close' ends it); it "
-                                             "was not sent to the server")
+                        self.ctx.log.warning(f"{line!r} is no line of the session's ('session close' ends it, "
+                                             "'session hold' and 'session unhold' keep the card or not); it was not "
+                                             "sent to the server")
                     elif line == "client" or line.startswith("client "):
                         self.relay.add(line[len("client"):])
                     elif line:
@@ -826,6 +848,8 @@ class Session:
                     observed = time.monotonic()
                 if closing and self.relay.current is None and not self.relay.queue:
                     self.close_client()
+                    break
+                if not closing and self.give_up(idle):
                     break
                 if time.monotonic() > deadline:
                     self.ctx.finding(f"the open session reached its limit ({processes.span(limit)}); stopped")
@@ -841,10 +865,66 @@ class Session:
             raise Failed(f"the server exited {server.process.returncode} while the game was open", "server")
         self.mark("closed")
 
-    def close_client(self):
+    def idle_rule(self, commands: Path) -> idles.Idle:
+        """The rule by which this session gives up the card when nobody uses it (``wb_lab.idle``), and in
+        ``session.json`` whether it can."""
+        waiting, world = self.p.get("waiting"), self.world or {}
+        why = ("only a play on the hidden desktop with no terminal gives up the card" if waiting is None
+               or self.desktop is None else
+               "it is played with --debug, and a debugger leaves no trace" if self.p.get("debug") else
+               "its world cannot be kept" if not world or world.get("unrecorded") else None)
+        inbox = self.instance / "client" / "wb-inbox"
+        self.record["idle"] = {"gives_up": why is None, **({"why": why} if why else {}), "held": False}
+        write_json(self.folder / SESSION, self.record)
+        return idles.Idle(waiting, [commands, self.folder / TOUCHED, self.channel, self.channel / channels.RESPONSES,
+                                    inbox], self.receipt["player"]["name"], why)
+
+    def give_up(self, idle: idles.Idle) -> bool:
+        """Closes the game when nobody uses the session and another taker waits for the card; whether it did."""
+        server, known = self.sides["server"], idle.why
+        for line in server.console.scan(server.position, time.monotonic(), self.ctx.cancelled):
+            server.position = line.index + 1
+            idle.console(line.text)
+        if idle.why != known:
+            self.record["idle"].update(gives_up=False, why=idle.why)
+            write_json(self.folder / SESSION, self.record)
+        last = idle.touched()
+        what, waiting = idle.look(busy=self.relay.current is not None or bool(self.relay.queue))
+        if what == "warn":
+            self.record["idle"]["warned"] = {"at": now(), "for": waiting}
+            write_json(self.folder / SESSION, self.record)
+            self.ctx.log.warning(f"nobody has used this session for {idles.NOTICE:.0f} s and {', '.join(waiting)} "
+                                 f"waits for the graphics card: the game is closed, its world kept, in "
+                                 f"{idles.NOTICE:.0f} s unless it is used (wb session hold {self.id} keeps it)")
+        elif what == "keep":
+            self.record["idle"].pop("warned", None)
+            write_json(self.folder / SESSION, self.record)
+            self.ctx.log.info("the session keeps the graphics card: it was used, or nobody waits any more")
+        if what != "give":
+            return False
+        # Said first, then looked at once more: a verb that touches the session after this reads that it is closing.
+        self.record["released"] = {"at": now(), "idle_s": round(time.time() - last, 1), "for": waiting}
+        write_json(self.folder / SESSION, self.record)
+        ended = False
+        if idle.touched() == last:
+            self.ctx.log.warning(f"nobody has used this session for {self.record['released']['idle_s']:.0f} s: it "
+                                 f"gives up the graphics card to {', '.join(waiting)}")
+            ended = self.close_client(kill=False)
+            if not ended:
+                idle.why = "its client did not end when it was asked to"
+                self.record["idle"].update(gives_up=False, why=idle.why)
+                self.ctx.log.warning(f"{idle.why}: the session goes on, and wb session close {self.id} ends it")
+        if not ended:
+            del self.record["released"]
+            self.record["idle"].pop("warned", None)
+            write_json(self.folder / SESSION, self.record)
+        return ended
+
+    def close_client(self, kill: bool = True) -> bool:
         """Closes the game for a ``session close``. On a hidden desktop its windows are asked to close, which is what
         a person closing the game does; anywhere else, or when that does not end it, its processes are asked to end.
-        Each way gets CLOSE_GRACE; a client that outlives both is killed. ``session.json`` keeps how it ended."""
+        Each way gets CLOSE_GRACE; a client that outlives both is killed, or with ``kill`` false left running.
+        ``session.json`` keeps how it ended. Whether it did."""
         client = self.sides["client"]
         began = time.monotonic()
 
@@ -871,12 +951,15 @@ class Session:
             while client.alive() and time.monotonic() < until:
                 self.ctx.check_cancel()
                 time.sleep(0.2)
+        if client.alive() and not kill:
+            return False
         if client.alive():
             self.ctx.log.warning(f"session close: the client did not end within {processes.span(CLOSE_GRACE)} of "
                                  "being asked; killed")
             processes.kill_tree(client.process)
             how = "killed"
         self.record["close"] = {"how": how or "ended", "seconds": round(time.monotonic() - began, 3)}
+        return True
 
     def tour_views(self):
         rules, views = self.tour["rules"], self.tour["views"]
@@ -1253,7 +1336,10 @@ def run(ctx: Context, instance: str, kind: str = "open", tour: str | None = None
         copy: bool = True, driver: str = "", driver_root: str | None = None, port: int = 0, jvm: list | None = None,
         view: dict | None = None, edits: list | None = None, window: str = "", debug: str = "",
         fresh_world: bool = False, keep_world: bool = False, limit: float = 4 * 3600, jdk: str | None = None,
-        session: str = "", no_rebuild: bool = False, desktop: str = "", driver_args: list | None = None):
+        session: str = "", no_rebuild: bool = False, desktop: str = "", driver_args: list | None = None,
+        waiting=None):
+    """``waiting`` is no parameter of the command: wb play passes it for an open session no person is at, which may
+    then give up the card when nobody uses it (``wb_lab.idle``). It answers what the takers waiting for the lease run."""
     params = {k: v for k, v in locals().items() if k != "ctx"}
     root = instances._lab_root(ctx, instances.Machine())
     if not instances.NAME.match(instance or ""):
@@ -1303,7 +1389,20 @@ def _run(ctx: Context, params: dict):
         ctx.summary(f"session {session_.id}: {kind} on {session_.instance.name} ended")
     ctx.measure("jvm_start_s", record["timings"].get("server_jvm") or record["timings"].get("driver_start"), unit="s")
     return {"session": session_.id, "folder": str(session_.folder), "instance": str(session_.instance),
-            "evidence": record["evidence"], "state": record["state"]}
+            "evidence": record["evidence"], "state": record["state"], "clean_exit": clean_exit(record)}
+
+
+def clean_exit(record: dict) -> bool:
+    """Whether everything a session started ended by itself or on being asked, by its record: the next game on this
+    machine then waits the short cooldown (``wb_host.lease``). A tour's client is stopped, so a tour's end is not
+    clean; neither is one the record does not say."""
+    ends, stopped = record.get("exit") or {}, (record.get("stop") or {}).get("how")
+    closed = (record.get("close") or {}).get("how")
+    if record.get("state") != "ended" or ends.get("client_stopped") or closed == "killed":
+        return False
+    if closed != "signal" and ends.get("client") not in (None, 0):
+        return False
+    return stopped == "stop" or (stopped is None and ends.get("driver") == 0)
 
 
 # --- kept sessions ---------------------------------------------------------------------------------------------------
@@ -1321,6 +1420,43 @@ def find(ctx: Context, session: str) -> tuple[Path, dict]:
         raise ParamError(f"no session {session} in {root}") from None
     except (OSError, ValueError) as error:
         raise EnvironmentProblem(f"session {session}: {path} cannot be read: {error}") from None
+
+
+def touch(folder: Path, seconds: float = 0.0, ends: int | None = None) -> int | None:
+    """Notes that somebody uses a session, now and for the ``seconds`` a request may take: its folder's TOUCHED file
+    carries the time. It never lowers a time that is there, so a verb leaves a request that still runs its whole time.
+
+    A request's note answers the time it wrote, and the request gives that back as ``ends`` when it is over: the time
+    is set back to now, but only if it is still that one. A request that begins while another runs answers None and
+    writes a time of its own, so neither sets the time back: when the other ends is not known here, and the session
+    then counts as used until the later of their timeouts. A session that ended, or a folder that cannot be written,
+    needs no note."""
+    path, now = folder / TOUCHED, time.time_ns()
+    at = now + int(max(seconds, 0.0) * 1e9)
+    try:
+        there = path.stat().st_mtime_ns if path.exists() else 0
+        if ends is not None and there == ends:
+            there = 1  # the request's own time, which now replaces
+        if seconds > 0:
+            at = max(at, there + 1_000_000)  # later than what is there, which is then no longer the other's own
+        if at <= there:
+            return None
+        if not there:
+            path.touch()
+        os.utime(path, ns=(at, at))
+        return at if seconds > 0 and there <= now else None
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def in_use(folder: Path, seconds: float):
+    """A session is in use while a request to it runs, for ``seconds`` at most."""
+    mine = touch(folder, seconds)
+    try:
+        yield
+    finally:
+        touch(folder, ends=mine)
 
 
 def keep(ctx: Context, session: str, reason: str):
@@ -1360,18 +1496,27 @@ def kept_roots(root: Path) -> dict[str, list[str]]:
 # --- the client channel, from outside the session --------------------------------------------------------------------
 
 
+def reads_requests(ctx: Context, session: str) -> Path:
+    """The folder of a session whose client reads requests; refused for one that ended or gave up the card."""
+    folder, record = find(ctx, session)
+    state = record.get("state")
+    if state != "running" or record.get("released"):
+        raise ParamError(f"session {session} " + (idles.released_text(record) or f"is {state}, not running")
+                         + ": its client reads no requests")
+    return folder
+
+
 def send(ctx: Context, session: str, action: str, values: dict | None = None, timeout: float = 45.0):
     """One request to a running session's client fixture through the session's channel, and its answer. Requests from
     several senders at once take turns: each waits until the channel is free (up to ``timeout``)."""
-    folder, record = find(ctx, session)
-    state = record.get("state")
-    if state != "running":
-        raise ParamError(f"session {session} is {state}, not running: its client reads no requests")
-    try:
-        done = channels.send(folder / channels.FOLDER, action, values or {}, timeout=float(timeout),
-                             cancelled=ctx.cancelled)
-    except channels.ChannelError as error:
-        raise EnvironmentProblem(str(error)) from None
+    folder = reads_requests(ctx, session)
+    with in_use(folder, float(timeout)):
+        reads_requests(ctx, session)  # looked at again: it may have given up the card just before the touch
+        try:
+            done = channels.send(folder / channels.FOLDER, action, values or {}, timeout=float(timeout),
+                                 cancelled=ctx.cancelled)
+        except channels.ChannelError as error:
+            raise EnvironmentProblem(str(error)) from None
     answer = done["answer"]
     ok = bool(answer.get("ok"))
     if ok:

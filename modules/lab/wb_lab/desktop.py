@@ -29,6 +29,7 @@ import argparse
 import ctypes
 import json
 import os
+import select
 import shlex
 import shutil
 import signal
@@ -136,6 +137,54 @@ def _records(answer: list | dict) -> list[dict]:
     return [item for item in answer if isinstance(item, dict)] if isinstance(answer, list) else []
 
 
+def _x_ready(display: str, seconds: float) -> socket.socket:
+    """A connection to the X display ``display``, made once the compositor manages its windows. The compositor starts
+    its X server when the first program connects and becomes the display's window manager a moment later. It never
+    looks for a window that was opened before that, and may leave one opened while it sets itself up unread until
+    something else happens on the display, so either could stay unseen for as long as it was open. This is therefore
+    the first program: it waits for the compositor to take the display's windows over, then asks to resize a window it
+    never shows, again until the compositor answers, which it does only once it is set up. The connection is to be
+    kept: with none left the X server ends, and the next program would start it anew."""
+    deadline = time.monotonic() + seconds
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def packet() -> bytes:
+        head = _exactly(connection, 32)
+        if head[0] == 0:
+            raise OSError(f"the X display {display} refused a request (error {head[1]})")
+        return head + (_exactly(connection, 4 * struct.unpack_from("=I", head, 4)[0]) if head[0] == 1 else b"")
+
+    try:
+        connection.settimeout(seconds)
+        connection.connect(f"/tmp/.X11-unix/X{display.lstrip(':').split('.')[0]}")
+        connection.sendall(struct.pack("=BxHHHHxx", ord("l" if sys.byteorder == "little" else "B"), 11, 0, 0, 0))
+        accepted, size = struct.unpack("=B5xH", _exactly(connection, 8))
+        setup = _exactly(connection, 4 * size)
+        if accepted != 1:
+            raise OSError(f"the X display {display} refused a connection")
+        window, vendor, formats = struct.unpack_from("=4xI8xH3xB", setup)
+        root = struct.unpack_from("=I", setup, 32 + (vendor + 3) // 4 * 4 + 8 * formats)[0]
+        while True:  # until a client (the compositor) has SubstructureRedirect on the root window
+            connection.sendall(struct.pack("=BxHI", 3, 2, root))  # GetWindowAttributes
+            if struct.unpack_from("=I", packet(), 32)[0] & 0x100000:
+                break
+            if time.monotonic() > deadline:
+                raise OSError(f"{COMPOSITOR} did not take over the X display {display} within {seconds:.0f} s")
+            time.sleep(0.01)
+        connection.sendall(struct.pack("=BBHIIhhHHHHIII", 1, 0, 9, window, root, 0, 0, 1, 1, 0, 1, 0, 0x800, 0x20000))
+        while True:  # CreateWindow above asked for StructureNotify; ConfigureWindow until a ConfigureNotify
+            connection.sendall(struct.pack("=BxHIHxxI", 12, 4, window, 4, 2))
+            if select.select([connection], [], [], 0.05)[0] and packet()[0] & 0x7F == 22:
+                break
+            if time.monotonic() > deadline:
+                raise OSError(f"{COMPOSITOR} did not manage the X display {display} within {seconds:.0f} s")
+        connection.sendall(struct.pack("=BxHI", 4, 2, window))  # DestroyWindow
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
 def _session_of(pid: int) -> int | None:
     try:
         return os.getsid(pid)
@@ -210,6 +259,7 @@ class HiddenDesktop:
         self._found: dict = {}
         self._process: subprocess.Popen | None = None
         self._events: socket.socket | None = None
+        self._x: socket.socket | None = None
         self._reader: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -261,6 +311,8 @@ class HiddenDesktop:
         if not (wayland and ipc):
             raise OSError(f"{COMPOSITOR} named no display")
         self._found = {"wayland": wayland, "x": x or None, "ipc": ipc, "pid": self._process.pid}
+        if x:
+            self._x = _x_ready(x, READY)
         part = folder / "display.json.part"
         part.write_text(json.dumps(self._found), encoding="utf-8")
         part.replace(folder / "display.json")
@@ -402,6 +454,9 @@ class HiddenDesktop:
                 pass
             self._process.wait()
             self._process = None
+        if self._x is not None:
+            self._x.close()
+            self._x = None
         if self._events is not None:
             try:
                 self._events.shutdown(socket.SHUT_RDWR)

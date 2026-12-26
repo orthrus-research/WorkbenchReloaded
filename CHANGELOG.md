@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **A cancel is honoured at any moment of a job.** A cancel that came as a job's worker or host run was being started
+  reached nobody: the job ran on until its grace period was over, or to its end. The core and the host runner now pass
+  it on as soon as there is something to stop, start nothing for a job cancelled before that, and ask a host that did
+  not take it again. A job cancelled as it was submitted, dispatched, quoted, quoted again or approved could also go
+  on, or wait for a yes: it stays cancelled, and so does one cancelled as its inputs were digested when the daemon
+  restarts. The children of a job quoted again end with it, and so does a child submitted as its parent ends. A result
+  reported before a cancel cut the worker's clean-up short is kept, and so is one that is being recorded. A job
+  cancelled as its inputs were digested could be started a second time and run to its end: a job now keeps its place
+  until its end is recorded. A cancelled host run whose host goes away ends as cancelled, not as a lost host. The last
+  event of a job is there as soon as the job reads as ended, so whoever follows it no longer misses that one.
+- **A hidden desktop sees every window from its start.** A program that opened a window as soon as the desktop was
+  there could stay unseen, for as long as the window was open: the compositor starts its X server for the first program
+  that connects, and never looks for a window opened before it manages the display. A driver that expects no window
+  could therefore pass although the game had drawn one. The desktop is now handed over once the compositor manages its
+  X display, about 0.1 s later than before.
+- **The test suites run side by side.** `tests/run_all.py`, and so the `core` and `modules` checks and `wb deploy`, runs
+  8 suites at once (as many as the machine has cores, if fewer), the slowest started first. It runs the same suites and
+  prints each one's output whole, in the same order as before. `--jobs N` sets the number; `--jobs 1` runs them one after
+  another, as before.
+- **The GPU lease rests 2 seconds after a clean end, not 15.** The next taker waits the short cooldown when the last
+  holder said its game ended in order and the video memory is back to within 256 MiB of what the card held before that
+  game. The wait stays 15 seconds before a measurement, a driver or a `wb gpu run --quiet`, after a crash, a kill, a
+  cancel, a failure or a tour, and when the memory cannot be read or does not come back. A holder of an older release
+  says nothing about its end, so 15 seconds follow it. A holder that died is now given the 15 seconds from the first
+  look that found the lease free. Before, a waiter that came later took it at once, and one that was already waiting
+  counted from its last look before the death, up to 5 seconds too early. This takes effect with the next deploy, which
+  restarts the host runner.
+- **An open session nobody uses gives up the graphics card.** An open session on the hidden desktop, played without a
+  terminal, held the GPU lease until it was closed or reached its limit. When another play waits, it now warns after a
+  minute without use and after two closes its game cleanly, with its world kept; `session.json` says to whom under
+  `released`, and so does every later verb. A console line, a request until its answer, any `wb session` verb that names
+  the session and `wb logs` of its play count as use. `wb session hold <id>` keeps it open, `--off` ends that. A game on
+  the person's desktop or started from a terminal keeps the card as before, as does any session of which the rule cannot
+  tell.
+- **A driver may say it is functional, and then claims no quiet machine.** Every `--driver` play was treated as a
+  measurement: it waited for the running jobs to end and held new ones back. A driver entry in `[launch.<name>.drivers]`
+  with `functional = true` (it passes or fails, with no timing) now plays under the GPU lease alone, beside running
+  jobs and without a daemon. A driver that says nothing claims quiet as before, and so does any driver the daemon runs.
 - **A mirror can take the current files without the history.** With `[workspace.mirror.<name>] history = false`, `wb
   mirror` sends no landed commit: it makes one snapshot commit per moved line, with the line's files, the landed commit
   in a `Source-Commit` trailer, and the snapshot the mirror holds as its parent. The pre-push hook checks each snapshot
@@ -82,6 +120,41 @@
   `wb check` no longer answers that a commit predates the conversion. A project's `config` may still name a checks
   file in the engine's own format outright. `ci.run`, the gate, the reservation and the sandbox read `project.toml`
   alone.
+- **`wb check` and the project runner see an edit made in the same tick as the index.** The tree they test is written
+  from a copy of git's index, and the copy was younger than the index: a file edited to the same size within the tick
+  in which git last wrote the index looked unchanged, and the check tested its old content. The copy now keeps the
+  index's time.
+- **A yes is never overwritten by the quote's expiry.** A quote approved in the moment it expired could be marked
+  expired after the yes, and its job waited for ever. A yes to a quote already marked expired was refused and no new
+  quote was made: it is now. A new quote takes the place of the approved one, so a restart does not take the old yes
+  for the new price.
+- **No job is left waiting for what will not come.** A yes is recorded whole or not at all; one that a stop had cut in
+  half left its job waiting, and a restart takes it up now. A restart quotes a job again whose first quote was being
+  made (or settles it as `environment` when its command is no longer active), interrupts one that was still being
+  submitted (a retry with its idempotency key is a new job), and cancels the children of a cancelled child too. A job
+  whose result cannot be stored settles as `environment` and says so, on a full disk once there is room again; it was
+  left as running. A result the cache gave stays as it was given. A child that cannot be cancelled no longer keeps its
+  parent from ending.
+- **A worker that cannot be heard is stopped.** When what a worker said could not be taken in, its job ended and gave
+  back its memory and locks while the worker went on. The worker is now stopped first. A log that cannot be written no
+  longer fails a job, and neither does a file name that is not UTF-8.
+- **A write that finds the database busy gives its lock back.** When another process held the database for longer than
+  the wait, the daemon kept its own write lock, and every later write waited for ever.
+- **The daemon outlives a full disk.** One failed write could end the loop that starts jobs, the one that makes
+  scheduled jobs, or the one that expires quotes, until the daemon was restarted. Each goes on after a short wait now.
+  A full disk could also stop the logs for good and keep a worker past its time from being killed. A job that gets no
+  thread stays queued.
+- **Two MCP sessions no longer share a caller.** Sessions whose names begin with the same 40 characters had one
+  caller: a longer name is still cut to 40, and now ends in a digest of the whole. A client that gives no name, or
+  none a caller can carry, was `mcp` with every other such client, even with `WB_SESSION` set: it is
+  `mcp:client:<session>` now. A server without a session name was known by its process id alone, which a later server
+  can be given again: its start time is added. Other callers stay as they were.
+- **The scrub checks text it passed over.** A message, an author and a committer hold an address whatever its domain
+  looks like (`Company.Com`, `company.zip`), and so does a file where the address stands in angle brackets. A coloured
+  log or a Latin-1 text counted as binary and was skipped; both are read now. A drive path in its extended form (after
+  two backslashes and a question mark) is a local path. The scrub stops with the reason when a setting is not a list
+  of strings, which was read as its characters, or when the default rules file is there and cannot be read, which
+  counted as no rules.
 
 ## 0.1.0
 

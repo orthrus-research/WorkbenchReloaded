@@ -13,7 +13,8 @@ session runs under the GPU lease: one holder at a time on the machine, the rest 
 
 `cli(args=["gpu"])` shows the holder, the waiters in the order they are served, and stuck lanes. A job whose
 `waiting` reason names the GPU is in that line. Wait for it; do not cancel the holder, and do not start a game
-or a GPU program outside the lease. A lane marked running whose holder is gone clears itself the next time the
+or a GPU program outside the lease. After a game that ended in order the next one starts 2 seconds later; before a
+measurement, and after a crash, a kill or a tour, the lease rests 15 seconds. A lane marked running whose holder is gone clears itself the next time the
 lanes are read (`cleared lane <name>: its holder (pid N) is gone`): nothing to report. `["gpu", "stuck"]` lists what
 needs a person (a holder alive but silent, a lease held past its limit); report it. A turn for a command of your own
 is `wb gpu run --note "<what for>" -- <command>` in a terminal; `cli` does not run it.
@@ -43,6 +44,7 @@ cli(args=["session", "send", "<id>", "status"])         # one request to the cli
 cli(args=["session", "send", "<id>", "--agent", "screenshot", "{\"name\": \"a.png\"}"])   # to its drive agent
 cli(args=["session", "console", "<id>", "time set day"]) # an open session's server console
 cli(args=["session", "close", "<id>"])                  # close an open session's game: it ends ok
+cli(args=["session", "hold", "<id>"])                   # keep its game open while nobody uses it (--off ends that)
 cli(args=["session", "keep", "<id>", "--reason", "<why>"])
 ```
 
@@ -57,7 +59,8 @@ A session through `cli` must end on its own, so choose a kind that does:
 | `--tour <file> --measure` | the tour as evidence: quiet, on a fresh copy of the template |
 | `--driver <name>` | runs a driver the launch declares, for a project the machine trusts |
 
-`--measure` and `--driver` get a quiet machine, as a measurement the daemon runs does. After the build, the play
+`--measure` and `--driver` (unless the launch declares the driver functional) get a quiet machine, as a measurement the
+daemon runs does. After the build, the play
 takes the GPU lease in its turn, then claims quiet from the daemon: no new job starts from then on, and the claim is
 granted once the jobs running on the machine end (`waiting for a quiet machine: 2 jobs still running (j_...,
 j_...)`). A running job that needs the lease gets it first, and the play takes it again after. Jobs submitted
@@ -73,6 +76,13 @@ Nobody can close the game there, so end such a session with `cli(args=["session"
 closed and the session ends `ok`, its world kept. Do not send the server `stop` to end a session; a server that stops
 under an open game is a failure.
 
+An open hidden session nobody uses for two minutes closes its game, keeps its world and gives the graphics card to a
+play that waits for it; it warns a minute before. Every `session` verb that names it, a console line, a request and
+the play's `logs` count as use; reading its files and `job` do not. Close a session you are done with, and `hold` one
+you will come back to later; a hold makes every other play wait, so end it with `--off`. After `gave up the graphics
+card`, play again with the same line: the world is the one you left. A person's game, on their own desktop or from a
+terminal, is never closed this way.
+
 A driver whose game is meant to refuse to start declares `expect = "refused"` and `refusal`, the pattern of the
 line it prints once the game refused. A driver that starts only a dedicated server and passes by its own result
 line declares `expect = "server"` and `pass`, the pattern of that line:
@@ -87,6 +97,12 @@ pass = "^START_LOW_RESULT PASS"
 Run either with `--desktop hidden`: no window there and that line settle `ok`; a window, or no such line, is a
 finding (`session.json` keeps the parts under `refusal` or `server_only`). A driver without them that shows no
 window is a finding, as before. A driver session you cancel is recorded `cancelled`, not as a finding.
+
+A driver that only passes or fails, with no timing and no time limit that a busy machine could break, declares
+`functional = true` in its entry: its play then claims no quiet machine and does not wait for running jobs. Read the
+driver's code before you declare it, for every argument it takes; a driver that says nothing is a measurement. One that
+submits a Workbench job and waits for it stays undeclared: a quiet host job that waits for this play's graphics card
+holds that job back, and neither goes on.
 
 Arguments for one session of a driver go after `--`: `cli(args=["play", "<project>:<launch>", "--driver", "<name>",
 "--", "<scenario>", "3"])`. They take the place of `{args}` in the driver's command (else they follow its last word),

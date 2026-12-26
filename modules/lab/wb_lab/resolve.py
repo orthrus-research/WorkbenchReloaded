@@ -47,8 +47,9 @@ A launch also names:
 - ``tour`` (the rules lab.run drives a tour by) and ``drivers`` (``{ command = [...], cwd = "..." }`` per name; a
   driver whose game is meant to refuse to start adds ``expect = "refused"`` and ``refusal``, the pattern of the line
   it prints once the game refused; one that starts only a dedicated server adds ``expect = "server"`` and ``pass``,
-  the pattern of the result line it prints when it passed; the word ``{args}`` in its command is where the play's
-  arguments for it go, ``wb play --driver NAME -- ARG...``);
+  the pattern of the result line it prints when it passed; one that passes or fails with no timing and no time limit
+  that a busy machine could change says ``functional = true``, and its play claims no quiet machine; the word
+  ``{args}`` in its command is where the play's arguments for it go, ``wb play --driver NAME -- ARG...``);
 - ``world = "key" | "writer"``: what a session's world must share with it, the world key alone (a world of the key
   whatever build wrote it, an open session's default) or the key and the writer build (a tour's default); a measure
   always matches both (``wb_lab.worlds``). Inherited from a base launch unless the launch names its own;
@@ -111,7 +112,7 @@ VIEW_KEY = re.compile(r"^(server|client)/[^:]+:.+$")  # <side>/<file>:<key>
 TOUR_KEYS = {"setup": list, "spawn": str, "joined": str, "spectator": bool, "client_jvm": list, "captured": str,
              "capture_timeout": (int, float), "step": (int, float), "pause": (int, float), "leave": list,
              "leave_seconds": (int, float), "screenshots": str}
-DRIVER_KEYS = {"command", "cwd", "summary", "expect", "refusal", "pass"}
+DRIVER_KEYS = {"command", "cwd", "summary", "expect", "refusal", "pass", "functional"}
 # What a driver may declare of its session instead of the window the game draws, each with the key of the pattern of
 # the line that settles it: the game refused to start, or only a dedicated server was started and the driver passed.
 DRIVER_EXPECTS = {"refused": "refusal", "server": "pass"}
@@ -280,6 +281,9 @@ def _check_drivers(drivers, where: str):
                               "where the play's arguments for the driver go")
         if not isinstance(driver.get("cwd", ""), str):
             raise LaunchError(f"{where}.drivers.{name}.cwd is a folder")
+        if not isinstance(driver.get("functional", False), bool):
+            raise LaunchError(f"{where}.drivers.{name}.functional is true or false: whether the driver passes or fails "
+                              "whatever else the machine does (no timing, no time limit a busy machine could break)")
         expect = driver.get("expect")
         if expect is not None and expect not in DRIVER_EXPECTS:
             raise LaunchError(f"{where}.drivers.{name}.expect is {' or '.join(map(repr, DRIVER_EXPECTS))}: the game "

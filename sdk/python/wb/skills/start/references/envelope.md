@@ -10,7 +10,7 @@ them as JSON.
 | `job` | the job's id, `j_...` |
 | `command`, `module` | what ran, with `command_version` and `module_version` |
 | `params`, `params_hash` | the parameters as taken, and their digest |
-| `caller` | the label the submitter gave itself; jobs from this server carry `mcp:<client>:<session>`, the session being `WB_SESSION`, else the variable `[mcp] session_env` in machine config names, when the client's environment sets it, else the server's process id; `jobs(mine=true)` and `job()` with no id read this caller's jobs only |
+| `caller` | the label the submitter gave itself; jobs from this server carry `mcp:<client>:<session>`, the session being `WB_SESSION`, else the variable `[mcp] session_env` in machine config names, when the client's environment sets it, else the server's process id and start time; `jobs(mine=true)` and `job()` with no id read this caller's jobs only |
 | `parent`, `children` | the job that submitted this one, and the jobs it submitted |
 
 ## Progress

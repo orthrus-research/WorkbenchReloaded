@@ -208,6 +208,20 @@ class Members(Base):
                 launch.definition({"launch": {"default": {"members": ["a:mod@both"], "drivers": {
                     "proof": {"command": ["{python}", "proof.py"], **driver}}}}}, "default")
 
+    def test_a_driver_is_functional_only_when_it_says_so_with_true(self):
+        entry = {"command": ["{python}", "{root}/proof.py"], "functional": True}
+        doc = self.run_resolve(table={"members": ["game:mod@both"], "drivers": {
+            "proof": entry, "functional": {"command": ["x"]}, "timed": {"command": ["x"], "functional": False}}})
+        self.assertEqual(doc["drivers"]["proof"], entry)
+        from wb_lab.run import functional
+        self.assertEqual([functional(doc, name) for name in ("proof", "functional", "timed", "none", None)],
+                         [True, False, False, False, False])
+        self.assertFalse(functional({"drivers": {"proof": {"command": ["x"], "functional": "yes"}}}, "proof"))
+        for value in ("yes", 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(launch.LaunchError, "functional is true or false"):
+                launch.definition({"launch": {"default": {"members": ["a:mod@both"], "drivers": {
+                    "proof": {"command": ["x"], "functional": value}}}}}, "default")
+
     def test_a_priming_start_is_carried_into_the_launch_file(self):
         self.assertNotIn("prime", self.run_resolve(table={"members": ["game:mod@both"]}))
         doc = self.run_resolve(table={"members": ["game:mod@both"], "prime": True})

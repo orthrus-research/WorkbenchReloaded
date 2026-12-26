@@ -542,6 +542,82 @@ class SessionVerb(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("is lost", err)
 
+    def test_a_verb_that_names_an_open_session_uses_it_and_says_when_it_was_about_to_give_up_the_card(self):
+        ident = "20261219-101500-aaaaaa"
+        folder = self.make(ident, idle={"gives_up": True, "held": False,
+                                        "warned": {"at": "now", "for": ["wb play riven:default driver"]}})
+        for words in (["show", ident], ["show", ident, "--json"], ["console", ident, "list"], ["hold", ident]):
+            with self.subTest(words=words):
+                (folder / "touched").unlink(missing_ok=True)
+                code, _, err = self.run_verb(*words)
+                self.assertEqual(code, 0)
+                self.assertTrue((folder / "touched").is_file())
+                self.assertIn("was about to give the graphics card to wb play riven:default driver", err)
+        self.assertEqual(self.run_verb("hold", ident, "--off")[0], 0)
+        self.assertEqual((folder / "commands.txt").read_text(), "list\nsession hold\nsession unhold\n")
+
+    def test_a_session_that_gave_up_the_card_says_who_has_it_and_that_its_world_is_kept(self):
+        ident = "20261219-101500-aaaaaa"
+        released = {"at": "2026-12-26T10:00:00+00:00", "idle_s": 121.0, "for": ["wb play riven:default driver"]}
+        folder = self.make(ident, state="ended", released=released, world={"from": "instance", "kept": "main"})
+        for words in (["console", ident, "list"], ["send", ident, "status"], ["close", ident], ["hold", ident]):
+            with self.subTest(words=words):
+                code, _, err = self.run_verb(*words)
+                self.assertEqual(code, 2)
+                self.assertIn("gave up the graphics card at 2026-12-26T10:00:00+00:00, after 121 s without use, to wb "
+                              "play riven:default driver; its world is kept as main", err)
+        self.assertEqual((folder / "commands.txt").read_text(), "")
+        self.assertIn("released  session", self.run_verb("show", ident)[1])
+
+    def test_a_session_whose_play_ended_while_it_gave_up_the_card_is_lost_and_its_world_is_not_called_kept(self):
+        ident = "20261219-101500-aaaaaa"
+        self.make(ident, released={"at": "now", "idle_s": 121.0, "for": ["another"]},
+                  holder={"pid": self.gone_pid(), "started": "1", "host": __import__("socket").gethostname()})
+        for words in (["console", ident, "list"], ["send", ident, "status"], ["close", ident], ["hold", ident]):
+            with self.subTest(words=words):
+                code, _, err = self.run_verb(*words)
+                self.assertEqual(code, 2)
+                self.assertIn("is lost", err)
+                self.assertNotIn("world", err)
+        shown = self.run_verb("show", ident)[1]
+        self.assertIn("whether its world was kept is not known", shown)
+        self.assertNotIn("saved and kept", shown)
+
+    def test_reading_a_live_plays_logs_uses_its_session_on_this_host_only(self):
+        from wb import activity
+        here, there = activity.this_host(), "another-host"
+        for number, (changes, host, used) in enumerate((
+                ({}, here, True), ({"state": "ended"}, here, False), ({"kind": "tour"}, here, False),
+                ({}, there, False), ({}, None, False))):
+            with self.subTest(changes=changes, host=host):
+                folder = self.make(f"20261219-10150{number}-aaaaaa", **changes)
+                play = {"id": f"p_logs{number}", "output": str(folder), "host": host}
+                try:
+                    activity.log_text(play)
+                except activity.Refused:
+                    self.assertEqual(host, there)
+                self.assertIs((folder / "touched").is_file(), used)
+        bare = Path(self.folder.name) / "bare"  # a play whose session has no record yet
+        bare.mkdir()
+        self.assertIn("no session log yet", activity.log_text({"id": "p_bare", "output": str(bare), "host": here}))
+        self.assertEqual(list(bare.iterdir()), [])
+
+    def test_a_line_that_came_as_the_session_gave_up_the_card_is_not_called_sent(self):
+        ident = "20261219-101500-aaaaaa"
+        folder = self.make(ident)
+        whole = self.verb.append
+
+        def late(path, line):  # the session gave up the card between this verb's look and its line
+            whole(path, line)
+            record = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+            record["released"] = {"at": "now", "idle_s": 120.0, "for": ["another"]}
+            (folder / "session.json").write_text(json.dumps(record), encoding="utf-8")
+        self.addCleanup(setattr, self.verb, "append", whole)
+        self.verb.append = late
+        code, out, err = self.run_verb("console", ident, "list")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("to another; its world is saved", err)
+
     def test_requests_to_an_open_session_go_through_its_commands_file_and_take_turns(self):
         import threading
         import time

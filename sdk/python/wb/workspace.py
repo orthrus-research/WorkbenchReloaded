@@ -439,7 +439,11 @@ class Workspace:
         with tempfile.TemporaryDirectory(prefix="wb-tree-") as scratch:
             copy = Path(scratch) / "index"
             if index.is_file():
+                written = index.stat()  # before the read: an index replaced in between only makes git read more
                 copy.write_bytes(index.read_bytes())  # its stat data makes add --all read only what changed
+                # Git reads a file no older than the index, in case it was edited in the same tick; a younger copy
+                # would hide such an edit.
+                os.utime(copy, ns=(written.st_atime_ns, written.st_mtime_ns))
             env = {"GIT_INDEX_FILE": str(copy)}
             git(worktree, "add", "--all", ".", env=env)
             tree = git(worktree, "write-tree", env=env)

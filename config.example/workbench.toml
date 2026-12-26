@@ -101,7 +101,7 @@ lab_home = '../Lab'    # relative to the Workbench checkout
 
 [mcp]
 # The session part of the MCP server's caller (mcp:<client>:<session>) is WB_SESSION when the client sets it, else
-# the variable named here, else the server's process id (a reconnect then starts a fresh caller).
+# the variable named here, else the server's process id and start time (a reconnect then starts a fresh caller).
 # session_env = 'SOME_CLIENT_SESSION'
 
 [lab]

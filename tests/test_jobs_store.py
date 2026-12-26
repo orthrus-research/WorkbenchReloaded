@@ -350,8 +350,8 @@ class DispatchOutsideTheLock(unittest.TestCase):
         wb._size = lambda job, entry, params: (sized_under_lock.append(wb.cond._is_owned()),
                                                wb.sized.__setitem__(job, 0.25))[-1] or 0.25
         parent = wb.submit("selftest.echo", {"text": "parent"})["job"]
-        wb.db.execute("UPDATE job SET state = 'settled', settled = ? WHERE id = ?", (time.time(), parent))
         jobs = [wb.submit("selftest.echo", {"text": f"q{n}"}, parent=parent)["job"] for n in range(3)]
+        wb.db.execute("UPDATE job SET state = 'settled', settled = ? WHERE id = ?", (time.time(), parent))
         wb.sized.clear()  # as after a restart: the dispatcher sizes them again
         sized_under_lock.clear()
         query, one = wb.db.query, wb.db.one

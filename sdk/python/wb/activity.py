@@ -465,7 +465,7 @@ def stop(activity: dict, root: Path | None = None, close_wait: float = CLOSE_WAI
 
 def log_text(activity: dict, limit: int = 100) -> str:
     """The last ``limit`` lines an activity wrote: a verb's output, a play's console logs (each headed by its
-    file). Raises Refused when they are on another host."""
+    file); reading a play's counts as using its session. Raises Refused when they are on another host."""
     ident = activity["id"]
     if activity.get("host") and activity["host"] != this_host():
         raise Refused(f"{ident} ran on {activity['host']}: its output is there, in {activity.get('output') or '?'}")
@@ -474,6 +474,9 @@ def log_text(activity: dict, limit: int = 100) -> str:
         text = verb.output(limit=max(limit, 1) * 400, head=0) if verb is not None else ""
         return "\n".join(text.splitlines()[-limit:]) if text else f"{ident} has printed nothing yet"
     folder = Path(activity.get("output") or "")
+    if activity.get("output") and activity.get("host") == this_host():
+        from .session import read_logs
+        read_logs(folder)
     parts = []
     for name in CONSOLES:
         path = folder / name

@@ -67,8 +67,13 @@ driver whose game is meant to refuse to start declares `expect = "refused"` and 
 prints once the game refused); a driver that starts only a dedicated server and passes by its own result line
 declares `expect = "server"` and `pass` (the pattern of that line). Either runs only with `desktop=hidden`: no window
 of the client plus that line is `ok`, and a window, or no such line, is a finding; `session.json` records the parts
-under `refusal` or `server_only`. A driver session that is cancelled (a cancel, or Ctrl+C) is recorded `cancelled`,
-with no finding about the windows it did not get to draw. An instance is one build's or session's at a time: lab.build
+under `refusal` or `server_only`. A driver that passes or fails with no timing declares `functional = true`; its play
+claims no quiet machine and starts while jobs run. Declare it only for a driver whose code holds no timing and no time
+limit that a busy machine could break, whatever arguments it is given; one that says nothing is a measurement. Nor
+declare one that submits a daemon job and waits for it: while a quiet host job waits for the GPU lease this play holds,
+it holds the new job back, and neither goes on. A driver session that is cancelled (a cancel, or Ctrl+C) is recorded
+`cancelled`, with no finding about the windows it did not get to draw. An instance is one build's or session's at a
+time: lab.build
 and lab.run hold its name (`.<name>.lock` beside the instances, an OS lock that a killed holder frees), and a second
 is refused at once, naming the holder. What a session chooses (`port`, `jvm`, `window`,
 `view`, `edits`, `debug`) goes into its `session.json`, beside the member hashes, the JDK build and the GPU and its
@@ -86,11 +91,17 @@ unchanged since its manifest.
 folder's `.set` (or the head where there is none) and says which (`set <rev> (<the .set file it read>, N behind)` or
 `set <rev> (head)`), submits the producing check of any member the Store lacks first (`--no-rebuild` refuses instead,
 naming it), builds or reuses the instance, and plays the session on this machine under the GPU lease in a lane of its
-own. It holds the instance's name from the build to the session's end, so a second play of the same launch (and so
+own. Between two holders the lease stays free for a cooldown: 2 seconds when the last game ended in order and the
+card's video memory is back to what it was before that game, else 15 seconds. A measurement, or a driver not declared
+functional, always waits the 15, and so does whatever follows a crash, a kill, a cancel, a failure or a tour (whose
+client is stopped, not closed), or a card whose memory cannot be read. The result of `lab.run` says under `clean_exit`
+whether the session ended in order.
+A play holds the instance's name from the build to the session's end, so a second play of the same launch (and so
 the same instance name) is refused at once, naming the play that holds it: play again once that ends, or pass
 `--name` for an instance of its own. It prints the job id, launch file, instance and session folder at once and, on a
-failure, the decisive line, the crash report and the next command. A `--measure` or `--driver` play gets the quiet
-machine the daemon gives its own measurements, in this order: once built, it takes the GPU lease in its turn like any
+failure, the decisive line, the crash report and the next command. A `--measure` or `--driver` play (but not one of a
+driver declared functional) gets the quiet machine the daemon gives its own measurements, in this order: once built, it
+takes the GPU lease in its turn like any
 play (claiming nothing, so jobs go on), then claims quiet from the daemon through its activity (`p_...`, now quiet and
 waiting) and waits for the grant, saying `waiting for a quiet machine: 2 jobs still running (j_..., j_...)`. The game
 starts once it holds both. A running job that waits for the lease itself gets it first (`the GPU lease goes to
@@ -143,6 +154,25 @@ sends the client's fixture one request and prints its answer (`--agent`: the cli
 <id>` closes the game as a person closing it would, and `wb session keep <id> --reason <why>` keeps it. Underneath,
 the session's `commands.txt` stays the transport: those verbs append the lines lab.run reads there, each in one
 write, so lines from several programs at once never mix, and the requests of one session take turns on its channel.
+
+An open session that nobody uses gives up the graphics card when somebody else waits for it. After a minute without
+use it warns, and after two it closes its game as `wb session close` does: the server saves and stops by itself, the
+world is kept, and the session ends `ok`. The rule (`wb_lab.idle`) keeps the card whenever it cannot tell:
+
+- Only an open session on the hidden desktop whose `wb play` has no terminal can give up the card. A game on the
+  person's own desktop, or one started from a terminal, never does; nor does one with `--debug`, one whose world cannot
+  be kept, one whose player has not joined yet, or one a second player joined.
+- A use is a line in `commands.txt`, a request to the fixture or the drive agent (until it is answered or its timeout
+  passes; of requests that overlap, until the latest timeout), any `wb session` verb that names the session, `show`
+  included, and `wb logs` of its play on the machine it runs on. Reading a file in the session folder leaves no trace,
+  so it is none, and `wb job` is none because programs ask it again and again.
+- The warning is in the play's output, and the next `show`, `console`, `send` or `hold` says it too. A taker that comes
+  to a session idle for an hour still waits the whole minute between the warning and the close.
+- `wb session hold <id>` keeps the card, used or not, until `wb session hold <id> --off` or the session's limit.
+- Once it gave up the card, `session.json` says when, after how long and to whom under `released`, and every verb that
+  would reach the game is refused with that, the kept world, and how to play it again.
+- A client that does not end when it is asked is not killed for this: the session goes on and keeps the card.
+
 `lab.send session=` and `drive.send session=` reach a session the same way through the daemon (`drive.send inbox=`
 for a game Workbench did not start). `session.json` names its holder (pid, start time, host), so a session whose
 process ended without closing it reads as `lost`, not running.

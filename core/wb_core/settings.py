@@ -249,7 +249,7 @@ LAB_VALUES = ("token", "lane", "lease", "coordination", "instance", "session", "
 MCP = {
     "session_env": {"type": "string", "optional": True,
                     "summary": "the variable the MCP client sets to its session, read when WB_SESSION is not set; "
-                               "unset: the server's process id (a reconnect then starts a fresh caller)"},
+                               "unset: the server's process id and start time (a reconnect then starts a fresh caller)"},
 }
 TOP_LEVEL = {"core", "paths", "secrets", "schedules", "modules", "runner", "workspace", "lab", "mcp"}
 

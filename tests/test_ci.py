@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -527,6 +528,9 @@ class Reservation(unittest.TestCase):
     def test_the_worker_is_given_the_reservation_and_a_restart_sizes_again(self):
         job = self.d.client.submit("ci.run", {"project": "sized", "dry_run": True, "commit": self.claims})
         job.result(timeout=300)
+        end = time.time() + 10
+        while job.id in self.d.workbench.sized and time.time() < end:
+            time.sleep(0.02)
         self.assertNotIn(job.id, self.d.workbench.sized)  # forgotten once the job ended
         entry = self.d.workbench.registry["ci.run"]
         params = {"project": "sized", "commit": self.claims}
@@ -1006,14 +1010,15 @@ class HostChecks(unittest.TestCase):
 
     def test_gpu_checks_run_under_the_lease_and_the_others_without_it(self):
         from unittest import mock
-        turns = []
+        turns, clean = [], []
         fake = self.base / "fake.lock"  # what a holder writes from byte 1: the turn's token
         fake.write_bytes(b" " + json.dumps({"turnToken": "t1"}).encode())
 
         @__import__("contextlib").contextmanager
-        def turn(ctx, project, checks):
+        def turn(ctx, project, checks, ended):
             turns.append(list(checks))
             yield {"WB_TURN_TOKEN": "t1", "OLD_TURN": "t1", "WB_LEASE_FILE": str(fake), "WB_TURN_LANE": "check-demo"}
+            clean.append(ended.get("clean"))
         with mock.patch.object(self.host, "_turn", turn), \
                 mock.patch.dict(os.environ, {"WB_TURN_TOKEN": ""}):
             ctx, result = self.host_run(["native"])
@@ -1021,6 +1026,7 @@ class HostChecks(unittest.TestCase):
             self.assertEqual(turns, [])                                # no gpu check: no turn
             ctx, result = self.host_run(["native", "glcheck"], job="h2", if_needed=False)
         self.assertEqual(turns, [["glcheck"]])                         # one turn, for the gpu check alone
+        self.assertEqual(clean, [True])                                # it passed: the short cooldown may follow
         self.assertEqual(ctx.outcome, "ok", (ctx.findings, ctx.reasons))
         self.assertEqual(result["runs"], ["h2", "h2-gpu"])
         self.assertEqual(sorted(result["passed"]), ["glcheck", "native"])

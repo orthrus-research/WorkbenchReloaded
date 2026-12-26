@@ -46,6 +46,25 @@ class Run:
 ABANDON_CHECK_S = 30  # how often the runner looks for runs nobody follows
 
 
+def _quiet(run: Run) -> bool:
+    """Whether the run is a measurement, by its command's ``quiet`` and ``quiet_if``, as the scheduler reads them
+    (wb_core.scheduler): its turn of the lease then comes after the whole cooldown."""
+    resources, params = run.command.resources, run.body.get("params") or {}
+
+    def when(entry: str) -> bool:
+        name, sep, value = entry.partition("=")
+        return str(params.get(name)) == value if sep else params.get(name) not in (None, "", False)
+    return bool(resources.get("quiet")) or any(when(entry) for entry in resources.get("quiet_if", []))
+
+
+def _ended_clean(run: Run) -> bool:
+    """Whether the run's worker ended with an ok result and was not cancelled. A result that says how its session
+    ended (lab.run's ``clean_exit``) must say it ended in order too."""
+    done = next((event for event in reversed(run.events) if event.get("kind") == "done"), {})
+    return (done.get("outcome") == "ok" and not run.cancelled.is_set()
+            and (done.get("data") or {}).get("clean_exit", True) is True)
+
+
 class Runner:
     def __init__(self, settings, modules: list[Module], *, log=None, reload=None, stamp=None):
         self.settings = settings
@@ -142,18 +161,20 @@ class Runner:
     def _run(self, run: Run):
         token = None
         held = None
+        clean = False
         try:
             if run.command.resources.get("gpu"):
                 self._emit(run, {"kind": "progress", "ts": time.time(), "phase": "lease",
                                  "msg": "waiting for the GPU lease"})
                 lease, lane, token = leases.acquire(
                     self.lease_file, self.coordination, note=f"workbench {run.command.full}", job=run.body.get("job", ""),
-                    cancelled=run.cancelled, lane_name=self.lane,
+                    cancelled=run.cancelled, lane_name=self.lane, quiet=_quiet(run),
                     report=lambda why: self._emit(run, {"kind": "log", "ts": time.time(), "level": "INFO",
                                                         "msg": f"lease: {why}"}))
                 held = (lease, lane)
                 self._emit(run, {"kind": "log", "ts": time.time(), "level": "INFO", "msg": "GPU lease taken"})
             self._spawn(run, token)
+            clean = _ended_clean(run)
         except InterruptedError:
             self._emit(run, {"kind": "done", "ts": time.time(), "outcome": "cancelled", "summary": "cancelled", "data": {}})
         except Exception as error:  # noqa: BLE001
@@ -161,7 +182,7 @@ class Runner:
                              "summary": f"host runner: {type(error).__name__}: {error}", "data": {}})
         finally:
             if held:
-                leases.release(held[0], held[1], self.coordination)
+                leases.release(held[0], held[1], self.coordination, clean)
             with self.cond:
                 run.finished = True
                 self.cond.notify_all()
@@ -217,10 +238,16 @@ class Runner:
             env.update({name: self.lane for name in self.lane_env})
         # The worker reads its job from the spec; the command line names it for lease.lanes_of, which finds the lanes
         # that commands inside this job take.
+        if run.cancelled.is_set():
+            raise InterruptedError("cancelled before its worker started")
         process = subprocess.Popen([sys.executable, "-m", "wb_core.worker", str(spec["job"])], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                    errors="replace", env=env, cwd=str(work))
         run.process = process
+        if run.cancelled.is_set():  # it came while the worker started, when cancel() had no process to tell
+            process.kill()  # it waits for its job, so it has nothing to clean up
+            process.communicate()
+            raise InterruptedError("cancelled as its worker started")
         process.stdin.write(json.dumps(spec) + "\n")
         process.stdin.flush()
         process.stdin.close()  # cancelling uses the cancel file (see wb_core.worker)
@@ -239,6 +266,8 @@ class Runner:
             got_done = got_done or event.get("kind") in ("done", "requote")
             self._emit(run, event)
         process.wait()
+        if not got_done and run.cancelled.is_set():  # stopped before its handler began, or killed by the cancel
+            raise InterruptedError("cancelled")
         if not got_done:
             self._emit(run, {"kind": "done", "ts": time.time(), "outcome": "environment",
                              "summary": f"host worker exited {process.returncode} without a result", "data": {}})
@@ -247,7 +276,11 @@ class Runner:
         run = self.runs[run_id]
         run.cancelled.set()
         if run.process and run.process.poll() is None:
-            (self.lab_home / "runs" / run_id / "cancel").write_text("cancel", encoding="ascii")
+            self._tell(run)
+
+    def _tell(self, run: Run):
+        """Tells a run's worker that it is cancelled (see wb_core.worker)."""
+        (self.lab_home / "runs" / run.id / "cancel").write_text("cancel", encoding="ascii")
 
     def events(self, run_id: str, after: int, wait: float) -> dict:
         run = self.runs[run_id]

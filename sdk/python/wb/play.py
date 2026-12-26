@@ -31,7 +31,8 @@ rule for its open and tour sessions; a measure always needs the writer too). --f
 Then the session runs (lab.run) under the GPU lease in a lane of its own, on this machine, as wb-host would run them:
 the job id, launch file, instance, session id and folder are printed at once (wb session show <id>, console, send and
 close reach the session by its id from anywhere), and a failure prints the decisive line, the crash report and the next
-command. A --measure or --driver session gets the quiet machine a daemon measurement gets: built first, it waits until
+command. A --measure or --driver session (but not a driver the launch declares functional) gets the quiet machine a
+daemon measurement gets: built first, it waits until
 the GPU lease looks free, then claims quiet from the daemon (no new job starts while it waits; it is granted once the
 jobs running here have ended), and only then takes the lease, which it never holds while it waits for quiet.
 session.json records the claim under 'quiet'; a measure that a job overlapped, or whose claim was lost on the way, is a
@@ -74,6 +75,14 @@ def stream_consoles() -> bool:
         return sys.stderr.isatty()
     except (AttributeError, ValueError):
         return False
+
+
+def attended() -> bool:
+    """Whether a person may be at this play: a terminal is on any of its streams, or that cannot be told."""
+    try:
+        return any(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+    except (AttributeError, ValueError, OSError):
+        return True
 
 
 def parse_target(text: str | None) -> dict:
@@ -484,9 +493,9 @@ def main(args) -> int:
     beat = register(job, session, sessions / session if sessions else None, args)
     code, why = None, None
     try:
-        if quiet_kind(args) and not beat.known:
+        if args.measure and not beat.known:  # a driver's launch says whether it needs one (_play)
             code, why = 3, "cannot claim a quiet machine: the daemon is not reachable"
-            say("refused: cannot claim a quiet machine: the daemon is not reachable (wb up)")
+            say(f"refused: {why} (wb up)")
             return code
         code = _play(args, host, t0, session, job, folder, target, params, view, beat)
         return code
@@ -502,14 +511,22 @@ def main(args) -> int:
 
 
 def quiet_kind(args) -> bool:
-    """Whether the play is a measurement the machine must be quiet for: a --measure or a --driver session."""
+    """Whether the play may be a measurement the machine must be quiet for: a --measure or a --driver session, though
+    a driver its launch declares functional is none (``needs_quiet``)."""
     return bool(args.measure or args.driver)
+
+
+def needs_quiet(kind: str, doc: dict, driver: str | None) -> bool:
+    """Whether a session is a measurement: a measure, and a driver its launch does not declare functional."""
+    from wb_lab.run import functional
+    return kind == "measure" or kind == "driver" and not functional(doc, driver)
 
 
 def register(job: str, session: str, session_folder: Path | None, args, client=None):
     """The play's activity (``p_...``), registered with the daemon and beaten from a thread until the play ends:
     ``wb jobs`` lists it, ``wb job``, ``wb logs`` and ``wb cancel`` take its id. A play whose daemon does not answer
-    runs anyway and says so once, unless it must claim a quiet machine (``quiet_kind``): wb play refuses that one."""
+    runs anyway and says so once, unless it may have to claim a quiet machine (``quiet_kind``): wb play refuses the one
+    that does."""
     from .activity import Beat, this_host
     from .client import caller
     from .verbs import started_at
@@ -587,7 +604,7 @@ def quiet_turn(leases, lock: Path, coordination: Path | None, beat, *, note: str
                 first = borrowers(row)
                 if first:
                     say(f"the GPU lease goes to {', '.join(first)} first: this play waits for its job to end")
-                    leases.release(held[0], held[1], coordination)
+                    leases.release(held[0], held[1], coordination, clean=True)  # no game ran under it
                     held = None
                     try:
                         held = take(lends=lends)
@@ -612,7 +629,7 @@ def quiet_turn(leases, lock: Path, coordination: Path | None, beat, *, note: str
                 row = beat.beat()
             say(f"quiet is handed back: {back}; this play takes its turn again")
             if held is not None:
-                leases.release(held[0], held[1], coordination)
+                leases.release(held[0], held[1], coordination, clean=True)
                 held = None
             while not beat.withdraw():
                 if cancelled.is_set():
@@ -621,7 +638,7 @@ def quiet_turn(leases, lock: Path, coordination: Path | None, beat, *, note: str
             said = None
     except BaseException:
         if held is not None:
-            leases.release(held[0], held[1], coordination)
+            leases.release(held[0], held[1], coordination, clean=True)
         raise
 
 
@@ -670,6 +687,11 @@ def _play(args, host: Host, t0: float, session: str, job: str, folder: Path, tar
     except (ParamError, EnvironmentProblem, ValueError, OSError) as error:
         say(f"refused: {error}")
         return 2 if isinstance(error, (ParamError, ValueError)) else 3
+    if args.driver and beat is not None and not beat.known:
+        if needs_quiet("driver", doc, args.driver):
+            say("refused: cannot claim a quiet machine: the daemon is not reachable (wb up)")
+            return 3
+        say("the daemon is not reachable: this play is not listed in wb jobs")
     name = args.name or f"{doc['project']}-{doc['launch']}".lower()
     kind = "measure" if args.measure else "tour" if args.tour else "driver" if args.driver else "open"
     run_params = {"instance": name, "kind": kind, "session": session, "jvm": list(args.jvm or []), "view": view,
@@ -750,8 +772,9 @@ def _session(args, host: Host, ctx, job: str, launch: Path, name: str, doc: dict
     asked = time.monotonic()
     cancelled = threading.Event()
     held = None
-    quiet = kind in ("measure", "driver") and beat is not None
+    quiet = beat is not None and needs_quiet(kind, doc, getattr(args, "driver", None))
     waited = None
+    clean = False
     try:
         note = f"wb play {doc['project']}:{doc['launch']} {kind}"
         if quiet:
@@ -768,8 +791,12 @@ def _session(args, host: Host, ctx, job: str, launch: Path, name: str, doc: dict
         for name_ in ["WB_TURN_LANE", *host.aliases["lane"]]:
             os.environ[name_] = lane
         began = time.monotonic()
+        # Only a session no person can be at may give up the card while nobody uses it (wb_lab.idle has the rule).
+        spare = kind == "open" and run_params["desktop"] == "hidden" and not attended()
         try:
-            result = runs.run(ctx, **run_params)
+            result = runs.run(ctx, **run_params, **({"waiting": lambda: host.lease.waiting(host.coordination, lane)}
+                                                    if spare else {}))
+            clean = result.get("clean_exit") is True
         except (ParamError, EnvironmentProblem) as error:
             say(f"refused: {error}")
             return 2 if isinstance(error, ParamError) else 3
@@ -779,7 +806,7 @@ def _session(args, host: Host, ctx, job: str, launch: Path, name: str, doc: dict
         return 4
     finally:
         if held is not None:
-            host.lease.release(held[0], held[1], host.coordination)
+            host.lease.release(held[0], held[1], host.coordination, clean)
         for name_ in ["WB_TURN_TOKEN", "WB_TURN_LANE", *host.aliases["token"], *host.aliases["lane"]]:
             os.environ.pop(name_, None)
         stop.set()
@@ -813,6 +840,9 @@ def _session(args, host: Host, ctx, job: str, launch: Path, name: str, doc: dict
                 again = "wb play" + "".join(f" {flag}{value}" for flag, value in (
                     ("", args.target), ("--from ", args.from_file), ("--name ", args.name)) if value)
                 print(f"  next    {again} --keep-world")
+    if record.get("released"):
+        from wb_lab import idle
+        print(f"released  {idle.released_text(record)}")
     failure = record.get("failure")
     if failure:
         print(f"FAILED    {failure['summary']}")

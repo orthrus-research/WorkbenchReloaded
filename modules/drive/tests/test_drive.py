@@ -7,6 +7,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -903,6 +904,11 @@ class AgentSend(unittest.TestCase):
             result = agent.send(first, session=session, action="status", args={}, timeout=5)
             self.assertEqual(first.outcome, "ok", first.findings)
             self.assertEqual(result["answer"]["result"], {"world": True, "fps": 60})
+            touched = sessions / session / runs.TOUCHED
+            self.assertLess(touched.stat().st_mtime - time.time(), 1)  # answered: no longer in use ahead of now
+            with runs.in_use(sessions / session, 600):  # a longer request still runs beside this one
+                agent.send(ctx("beside"), session=session, action="status", args={}, timeout=5)
+                self.assertGreater(touched.stat().st_mtime - time.time(), 590)
             with self.assertRaisesRegex(ParamError, "one of them"):
                 agent.send(ctx("both"), session=session, inbox=str(self.inbox), action="status", args={}, timeout=1)
             with self.assertRaisesRegex(ParamError, "one of them"):

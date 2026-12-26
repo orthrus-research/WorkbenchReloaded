@@ -68,6 +68,201 @@ class Cooldown(unittest.TestCase):
         self.assertEqual(said, ["lease free; waiting out its 2 s cooldown"])  # one line, not one a poll
 
 
+class ShortCooldown(unittest.TestCase):
+    """The cooldown after a clean end: short only when the holder said so, the taker is not quiet, and the video
+    memory is back."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="wb-lease-"))
+        self.lock, self.lanes = self.root / "gpu.lock", self.root / "lanes"
+        self.lanes.mkdir()
+        self.memory = [1000]
+        for name, value in (("COOLDOWN", 3.0), ("CLEAN_COOLDOWN", 0.4), ("video_memory", lambda: self.memory)):
+            patch = unittest.mock.patch.object(lease, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def hold(self, **info) -> lease.Lease:
+        return lease.Lease(self.lock, {"pid": os.getpid(), "lane": "first", "memory": [1000], **info})
+
+    def waited(self, quiet: bool = False, lane: str = "second") -> float:
+        began = time.monotonic()
+        self.said = []
+        held = lease.acquire(self.lock, self.lanes, note="test", job="j_test", cancelled=threading.Event(),
+                             report=self.said.append, lane_name=lane, poll=0.05, quiet=quiet)
+        took = time.monotonic() - began
+        self.taken = lease.owner(self.lock)
+        lease.release(held[0], held[1], self.lanes)
+        return took
+
+    def test_a_clean_end_with_the_memory_back_is_followed_after_the_short_cooldown(self):
+        self.hold().close(clean=True)
+        took = self.waited()
+        self.assertGreaterEqual(took, 0.35)
+        self.assertLess(took, 2.0)
+
+    def test_an_end_that_is_not_clean_gets_the_whole_cooldown(self):
+        self.hold().close()
+        self.assertGreaterEqual(self.waited(), 2.9)
+
+    def test_a_quiet_taker_gets_the_whole_cooldown_after_a_clean_end(self):
+        self.hold().close(clean=True)
+        self.assertGreaterEqual(self.waited(quiet=True), 2.9)
+
+    def test_a_holder_that_died_gets_the_whole_cooldown_from_the_first_look(self):
+        """Its lock goes with its process and it writes nothing; it took the lease long before."""
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1])\nfrom pathlib import Path\nfrom wb_host import lease\n"
+                "lease.Lease(Path(sys.argv[2]), {'pid': os.getpid(), 'lane': 'first', 'memory': [1000]})\n"
+                "os.kill(os.getpid(), 9)")
+        subprocess.run([sys.executable, "-c", code, str(Path(lease.__file__).parents[1]), str(self.lock)], check=False)
+        self.assertNotIn("releasedUtc", lease.owner(self.lock))
+        os.utime(self.lock, (time.time() - 60,) * 2)
+        self.assertGreaterEqual(self.waited(), 2.9)
+
+    def test_a_holder_killed_between_two_looks_gets_the_whole_cooldown_from_the_look_that_found_it_gone(self):
+        """The last look that saw it held is up to one poll before its end, so it is not what the wait counts from."""
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1])\nfrom pathlib import Path\nfrom wb_host import lease\n"
+                "held = lease.Lease(Path(sys.argv[2]), {'pid': os.getpid(), 'lane': 'first', 'memory': [1000]})\n"
+                "print('held', flush=True); sys.stdin.read()")
+        for name, take in (("acquire", self.taken_at), ("turn", self.turned_at)):
+            with self.subTest(taker=name):
+                holder = subprocess.Popen([sys.executable, "-c", code, str(Path(lease.__file__).parents[1]),
+                                           str(self.lock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.addCleanup(holder.stdin.close)
+                self.addCleanup(holder.stdout.close)
+                holder.stdout.readline()
+                found = []
+                taker = threading.Thread(target=lambda take=take, found=found: found.append(take(poll=1.5)))
+                taker.start()
+                time.sleep(1.2)  # its first look saw the lease held; its second, at 1.5 s, finds the holder gone
+                holder.kill()
+                holder.wait()
+                killed = time.time()
+                taker.join(30)
+                self.assertGreaterEqual(found[0] - killed, 2.95)
+
+    def taken_at(self, poll: float) -> float:
+        held = lease.acquire(self.lock, self.lanes, note="test", job="j_test", cancelled=threading.Event(),
+                             lane_name="second", poll=poll)
+        at = time.time()
+        lease.release(held[0], held[1], self.lanes)
+        return at
+
+    def turned_at(self, poll: float) -> float:
+        began = self.root / "began"
+        lease.turn(self.lock, self.lanes, "third", [sys.executable, "-c", "import pathlib, sys, time; pathlib.Path("
+                   "sys.argv[1]).write_text(str(time.time()))", str(began)], note="test", poll=poll,
+                   log=lambda line: None)
+        return float(began.read_text())
+
+    def test_what_a_waiter_saw_of_a_free_lease_is_kept_per_holder(self):
+        seen, dead = lease.Seen(), {"lane": "first", "startedUtc": "a"}
+        seen.free(10.0, dead)
+        seen.free(12.0, dead)
+        self.assertEqual(seen.free_at, 10.0)
+        seen.free(14.0, {**dead, "startedUtc": "b"})  # another came and died between two looks
+        self.assertEqual(seen.free_at, 14.0)
+        seen.held(16.0)
+        seen.free(18.0, {**dead, "startedUtc": "b"})
+        self.assertEqual((seen.held_at, seen.free_at), (16.0, 18.0))
+
+    def test_memory_that_is_not_back_or_cannot_be_read_waits_the_whole_cooldown_and_no_longer(self):
+        for memory in ([1000 + lease.MEMORY_SLACK + 1], None, [1000, 1000]):
+            with self.subTest(memory=memory):
+                self.memory = memory
+                self.hold().close(clean=True)
+                took = self.waited()
+                self.assertGreaterEqual(took, 2.9)
+                self.assertLess(took, 5.0)
+                self.assertEqual(self.said[-1], "lease free; its video memory is not back, waiting 3 s at most")
+        self.memory = [1000]
+        self.hold(memory=None).close(clean=True)  # an owner that does not say what the card held
+        self.assertGreaterEqual(self.waited(), 2.9)
+
+    def test_memory_that_comes_back_ends_the_wait(self):
+        self.memory = [5000]
+        self.hold().close(clean=True)
+        threading.Timer(1.0, lambda: setattr(self, "memory", [1100])).start()
+        took = self.waited()
+        self.assertGreaterEqual(took, 0.9)
+        self.assertLess(took, 2.7)
+        self.assertEqual(self.taken["memory"], [1000])  # what was not given back yet is not the next one's start
+
+    def test_a_card_that_cannot_answer_does_not_hang_a_taker(self):
+        folder = self.root / "bin"
+        folder.mkdir()
+        (folder / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 30\n")
+        (folder / "nvidia-smi").chmod(0o755)
+        self.addCleanup(unittest.mock.patch.stopall)
+        unittest.mock.patch.stopall()
+        with unittest.mock.patch.object(lease, "MEMORY_TIMEOUT", 0.2), \
+                unittest.mock.patch.dict(os.environ, {"PATH": f"{folder}:{os.environ['PATH']}"}):
+            began = time.monotonic()
+            self.assertIsNone(lease.video_memory())
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_a_look_that_another_holder_overtook_is_not_a_turn(self):
+        self.hold().close(clean=True)
+        seen = lease.owner(self.lock)
+        self.hold(lane="between").close()
+        with self.assertRaises(OSError):
+            lease.Lease(self.lock, {"lane": "late"}, after=seen)
+        self.assertEqual(lease.owner(self.lock)["lane"], "between")  # and what it left still stands
+        self.assertFalse(lease.occupied(self.lock))
+
+    def test_there_are_never_two_holders(self):
+        inside, most, order = [], [], []
+
+        def taker(number: int):
+            for _ in range(3):
+                held = lease.acquire(self.lock, self.lanes, note="test", job="j", cancelled=threading.Event(),
+                                     lane_name=f"lane-{number}", poll=0.01)
+                inside.append(number)
+                most.append(len(inside))
+                order.append(number)
+                time.sleep(0.02)
+                inside.remove(number)
+                lease.release(held[0], held[1], self.lanes, clean=True)
+        with unittest.mock.patch.object(lease, "CLEAN_COOLDOWN", 0.02):
+            threads = [threading.Thread(target=taker, args=(number,)) for number in range(5)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+        self.assertEqual((len(order), max(most)), (15, 1))
+
+    def test_a_turn_says_whether_its_command_ended_in_order(self):
+        for code, clean in ((0, True), (3, None)):
+            with self.subTest(code=code), unittest.mock.patch.object(lease, "COOLDOWN", 0.1):
+                lease.turn(self.lock, self.lanes, "command", [sys.executable, "-c", f"raise SystemExit({code})"],
+                           log=lambda _: None, poll=0.05)
+                self.assertEqual(lease.owner(self.lock).get("clean"), clean)
+        with unittest.mock.patch.object(lease, "COOLDOWN", 0.1):
+            lease.turn(self.lock, self.lanes, "command", [sys.executable, "-c", "import time; time.sleep(30)"],
+                       log=lambda _: None, poll=0.05, limit=0.5)
+        self.assertNotIn("clean", lease.owner(self.lock))
+
+    def test_a_host_job_is_quiet_and_clean_by_its_command_and_its_result(self):
+        from types import SimpleNamespace as Named
+        from wb_host import runner
+
+        def run(resources=None, params=None, **done):
+            return Named(command=Named(resources=resources or {}), body={"params": params or {}},
+                         cancelled=threading.Event(), events=[{"kind": "done", **done}, {"kind": "log"}])
+        kinds = {"gpu": True, "quiet_if": ["kind=measure", "driver"]}
+        self.assertTrue(runner._quiet(run({"quiet": True})))
+        self.assertTrue(runner._quiet(run(kinds, {"kind": "measure"})))
+        self.assertTrue(runner._quiet(run(kinds, {"driver": "x"})))
+        self.assertFalse(runner._quiet(run(kinds, {"kind": "open", "driver": ""})))
+        self.assertTrue(runner._ended_clean(run(outcome="ok", data={})))
+        self.assertTrue(runner._ended_clean(run(outcome="ok", data={"clean_exit": True})))
+        self.assertFalse(runner._ended_clean(run(outcome="ok", data={"clean_exit": False})))
+        self.assertFalse(runner._ended_clean(run(outcome="finding", data={})))
+        cancelled = run(outcome="ok", data={})
+        cancelled.cancelled.set()
+        self.assertFalse(runner._ended_clean(cancelled))
+
+
 class HostRunner(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -114,6 +309,10 @@ class HostRunner(unittest.TestCase):
         def spawn(command, *args, **kwargs):
             process = popen(command, *args, **kwargs)
             if "wb_core.worker" in command:
+                # Popen returns as the child's program is being replaced, before the kernel shows its command line.
+                until = time.monotonic() + 10
+                while not Path(f"/proc/{process.pid}/cmdline").read_bytes() and time.monotonic() < until:
+                    time.sleep(0.001)
                 named.append(lease._host_jobs(process.pid))
             return process
         with unittest.mock.patch("wb_host.runner.subprocess.Popen", spawn):
@@ -161,6 +360,100 @@ class HostRunner(unittest.TestCase):
             self.assertEqual(self.runner.abandoned(now=later), [])  # an ended run is never cancelled again
         finally:
             other.close()
+
+    def test_a_cancel_at_any_moment_of_a_host_runs_start_stops_it(self):
+        from unittest import mock
+        runner, popen = self.runner, subprocess.Popen
+        spawned, tell_fails = [], []
+
+        def end(run):
+            for _ in range(300):
+                if run.finished:
+                    return [e for e in run.events if e["kind"] == "done"][-1]
+                time.sleep(0.1)
+            self.fail("the run did not end")
+
+        def before(*args, **kwargs):  # the run is known, its worker is not started
+            runner.cancel(only())
+            return {}
+
+        def during(command, *args, **kwargs):  # the worker is started, and the run does not know it yet
+            process = popen(command, *args, **kwargs)
+            if "wb_core.worker" in command:
+                spawned.append(process.pid)
+                if tell_fails:
+                    runner.runs[only()].cancelled.set()
+                else:
+                    runner.cancel(only())
+            return process
+
+        def only():
+            return next(r.id for r in runner.runs.values() if not r.finished)
+        body = {"job": "j_early", "params": {"seconds": "20s"}}
+        with mock.patch.object(runner, "_find_jdks", before), mock.patch("wb_host.runner.subprocess.Popen", during):
+            done = end(runner.runs[runner.start("selftest.host-sleep", body)])
+        self.assertEqual((done["outcome"], spawned), ("cancelled", []))
+        with mock.patch("wb_host.runner.subprocess.Popen", during):
+            done = end(runner.runs[runner.start("selftest.host-sleep", body)])
+        self.assertEqual((done["outcome"], len(spawned)), ("cancelled", 1))
+        # The worker is gone, whether or not the file that tells one could be written.
+        with mock.patch("wb_host.runner.subprocess.Popen", during), \
+                mock.patch.object(runner, "_tell", side_effect=OSError(28, "full")):
+            spawned.clear()
+            tell_fails.append(True)
+            done = end(runner.runs[runner.start("selftest.host-sleep", body)])
+        self.assertEqual(done["outcome"], "cancelled")
+        self.assertFalse(Path(f"/proc/{spawned[0]}").exists())
+
+    def test_a_host_worker_that_dies_of_a_cancel_is_cancelled(self):
+        from unittest import mock
+        popen = subprocess.Popen
+
+        def dies(command, *args, **kwargs):  # interrupted before its handler ran: it ends without a result
+            if "wb_core.worker" in command:
+                run = next(r for r in self.runner.runs.values() if not r.finished)
+                threading.Timer(0.5, run.cancelled.set).start()  # it has its job by then
+                command = [sys.executable, "-c", "import sys, time; sys.stdin.read(); time.sleep(1.5); sys.exit(1)"]
+            return popen(command, *args, **kwargs)
+        with mock.patch("wb_host.runner.subprocess.Popen", dies):
+            result = self.c.submit("selftest.host-sleep", {"seconds": "20s"}).result(timeout=60)
+        self.assertEqual(result.state, "cancelled")
+
+    def test_a_cancel_the_host_did_not_take_is_sent_again(self):
+        from unittest import mock
+        host, asked = self.d.workbench.host, []
+        cancel, start = host.cancel, host.start
+
+        def started(command, body):
+            run = start(command, body)
+            self.d.workbench.cancel(body["job"])  # no host run on record yet
+            return run
+
+        def refuses_once(run):
+            asked.append(run)
+            if len(asked) == 1:
+                raise OSError("no answer")
+            return cancel(run)
+        with mock.patch.object(host, "start", started), mock.patch.object(host, "cancel", refuses_once):
+            result = self.c.submit("selftest.host-sleep", {"seconds": "40s"}).result(timeout=90)
+        self.assertEqual(result.state, "cancelled")
+        self.assertEqual(len(asked), 2)
+
+    def test_a_cancel_as_the_run_is_started_reaches_the_runner(self):
+        """The runner has the run, and the daemon's job does not know its id yet."""
+        workbench, start = self.d.workbench, self.d.workbench.host.start
+
+        def started(command, body, *args, **kwargs):
+            run = start(command, body, *args, **kwargs)
+            workbench.cancel(body["job"])
+            return run
+        other = lease.Lease(self.lock, {"pid": os.getpid(), "name": "someone", "lane": "quadrature"})
+        try:
+            with unittest.mock.patch.object(workbench.host, "start", started):
+                result = self.c.submit("selftest.host-echo", {"text": "never"}).wait(timeout=20)
+        finally:
+            other.close()
+        self.assertEqual(result.state, "cancelled", result.summary)
 
     def test_health_never_waits_for_nvidia_smi_and_keeps_the_card_it_knew(self):
         import subprocess

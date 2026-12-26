@@ -20,9 +20,10 @@ merge made on a forge's website passes no local hook: after a fetch, ``range mai
 checks it.
 
 The built-in checks name no one: ``*-by:`` and ``*session:`` trailers, local paths, email
-addresses and ``.local/``. What else is private is the machine's to say, in a rules file kept out
-of every repository: ``~/.config/wb/scrub-rules.toml``, or the file ``ORTHRUS_SCRUB_RULES_FILE``
-names. It takes the same keys as the settings below:
+addresses, ``.local/`` and ``.worktrees/``. What else is private is the machine's to say, in a
+rules file kept out of every repository: ``~/.config/wb/scrub-rules.toml``, or the file
+``ORTHRUS_SCRUB_RULES_FILE`` names. It takes the same keys as the settings below, except
+``terms-file``:
 
     attribution-given-names = ["jo"]         # names that are also people's: an author is credited
                                              # only when the whole name or address is one
@@ -38,8 +39,8 @@ as whole words and never printed.
 
 Settings (``orthrus.toml`` table ``[scrub]`` or ``[tool.orthrus.scrub]``): ``allow-paths`` and
 ``deny-paths`` (glob lists, ``**`` crosses directories; an allowed path may exist, and its
-content is still checked), ``allow-emails``, ``attribution-names`` and ``deny-patterns`` (regular
-expressions) and ``terms-file``. The rules file adds to them.
+content is still checked), ``allow-emails``, ``attribution-names``, ``attribution-given-names``
+and ``deny-patterns`` (regular expressions) and ``terms-file``. The rules file adds to them.
 """
 
 from __future__ import annotations
@@ -68,6 +69,8 @@ COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # itself. The grafts file named is one that cannot exist, which git takes without a word.
 REAL_COMMITS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.path.join(os.devnull, "none")}
 
+# The control characters a text or a terminal's log holds: BEL, BS, TAB, LF, VT, FF, CR, SO, SI and ESC.
+TEXT_CONTROLS = b"\a\b\t\n\v\f\r\x0e\x0f\x1b"
 # Trailers a commit message must never carry, whoever they name. In a file they are ordinary text (a JAR
 # manifest's ``Created-By:``), so only the names the rules credit are attribution there.
 TRAILERS = [
@@ -113,26 +116,39 @@ def private_rules() -> dict[str, Any]:
     """The machine's rules file: the one ``ORTHRUS_SCRUB_RULES_FILE`` names, else ``RULES_FILE``."""
     named = os.environ.get("ORTHRUS_SCRUB_RULES_FILE")
     path = Path(named) if named else RULES_FILE
-    if not path.is_file():
-        if named:
-            raise ToolError(ENVIRONMENT, f"ORTHRUS_SCRUB_RULES_FILE names {path}, which is not a file")
-        return {}
+    if named and not path.is_file():
+        raise ToolError(ENVIRONMENT, f"ORTHRUS_SCRUB_RULES_FILE names {path}, which is not a file")
+    if not os.path.lexists(path):
+        return {}  # only the default file may be absent; a link to nothing is an error below
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ToolError(ENVIRONMENT, f"cannot read the scrub rules in {path}: {error}") from None
+
+
+def rule_list(table: dict[str, Any], key: str, source: str) -> list[str]:
+    """The list of strings ``table`` holds under ``key``. A string alone would read as a list of its
+    characters, so anything else is refused."""
+    value = table.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ToolError(ENVIRONMENT, f"{key} in {source} is not a list of strings")
+    return value
+
+
 LOCAL_PATHS = [
     # Drive letters: an upper-case one before any path; a lower-case one only before two folders, so a
     # regular expression (\d\d:\d\d) or an escape after a word (s:\n) is not a path. scrub: allow
     re.compile(r"(?<![A-Za-z0-9\\])(?:[A-Z]:(\\\\?|/)(?=[\w .$-])|[a-z]:(\\\\?|/)[\w .$-]+(\\\\?|/))"),
+    # The extended form of a drive path, which starts with two backslashes and a question mark or a dot.
+    re.compile(r"\\\\[?.]\\{1,2}[A-Za-z]:\\"),
     re.compile(r"(?<![\w.])/(home|Users)/(?!\$|<|\{|(USER|user|runner|example|username)\b)[\w.-]+"),
     re.compile(r"(?i)\\\\wsl(\$|\.localhost)\\"),
 ]
 # The top-level domain must start with a letter, so a pinned version (pkg@v1.2.0) is no address.
 # The top-level domain has at least two letters, so a version such as name.yml@vX.Y.Z is not one.
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[A-Za-z][A-Za-z0-9-]+\b")
-# What looks like an address and is not one: a file name with a scale (icon@2x.png), or a domain in  # scrub: allow
-# mixed case (a Java member reference such as target@pkg.Class, or a binary file read as text).  # scrub: allow
+# What looks like an address in a file and is not one: a file name with a scale (icon@2x.png), or a  # scrub: allow
+# domain in mixed case (a Java member reference such as target@pkg.Class, or noise read as text).  # scrub: allow
 NOT_A_DOMAIN = re.compile(r"\.(png|jpe?g|gif|svg|webp|ico|bmp|tiff?|avif|jar|zip|json|txt)$", re.I)
 DEFAULT_ALLOW_EMAILS = [
     r"(^no-?reply@|@([\w-]+\.)*no-?reply\.)",
@@ -173,7 +189,8 @@ class Rules:
 
         def both(key: str) -> list[str]:
             """A list setting from the repository, then the machine's rules file."""
-            return list(settings.get(key, [])) + list(private.get(key, []))
+            return (rule_list(settings, key, "the project's scrub settings")
+                    + rule_list(private, key, "the scrub rules file"))
 
         terms_file = root / settings.get("terms-file", ".local/scrub-terms.txt")
         extra = os.environ.get("ORTHRUS_SCRUB_TERMS_FILE")
@@ -238,10 +255,13 @@ def check_text(text: str, where: str, rules: Rules, first_line: int = 1, message
         yield from check_line(line, place, rules, message=message)
 
 
-def is_address(address: str) -> bool:
-    """Whether a match of EMAIL reads as an address rather than a file name or a member reference (whose last
-    label is in mixed case: pkg.Class)."""
-    domain = address.rsplit("@", 1)[1]
+def is_address(match: re.Match[str]) -> bool:
+    """Whether a match of EMAIL in a file reads as an address rather than a file name or a member reference
+    (whose last label is in mixed case: pkg.Class). What stands in angle brackets is always an address."""
+    line = match.string
+    if line.endswith("<", 0, match.start()) and line.startswith(">", match.end()):
+        return True
+    domain = match.group(0).rsplit("@", 1)[1]
     if NOT_A_DOMAIN.search(domain):
         return False
     last = domain.rsplit(".", 1)[-1]
@@ -249,8 +269,9 @@ def is_address(address: str) -> bool:
 
 
 def check_line(line: str, place: str, rules: Rules, message: bool = True) -> Iterator[Finding]:
-    """A line of a message (``message``: the built-in trailers count) or of a file. The allow marker waives
-    local paths and addresses on its line, never attribution, denied text or a personal term."""
+    """A line of a file, or (``message``) of a message, or an author or committer: there the built-in trailers
+    count, and what has the form of an address is one. The allow marker waives local paths and addresses on
+    its line, never attribution, denied text or a personal term."""
     allowed = ALLOW_MARKER in line
     for pattern in rules.attribution:
         if not message and pattern in TRAILERS:
@@ -271,8 +292,10 @@ def check_line(line: str, place: str, rules: Rules, message: bool = True) -> Ite
                 yield Finding(place, "local-path", repr(line.strip()[:80]))
                 break
         for match in EMAIL.finditer(line):
+            if not message and not is_address(match):
+                continue
             address = match.group(0)
-            if is_address(address) and not any(ok.search(address) for ok in rules.allow_emails):
+            if not any(ok.search(address) for ok in rules.allow_emails):
                 yield Finding(place, "personal-data", f"email address {address!r}")
     for index, term in enumerate(rules.terms, start=1):
         if term.search(line):
@@ -389,14 +412,18 @@ def check_range(root: Path, revisions: list[str], rules: Rules) -> list[Finding]
 
 
 def is_binary(data: bytes) -> bool:
-    """A NUL in the first 8 KiB, or a start that is not UTF-8 text (more than 1 in 100 bytes undecodable or
-    control characters): noise data and images read as text would only give false findings."""
+    """A NUL in the first 8 KiB, or data that is not UTF-8 and whose first 8 KiB hold control characters no
+    text has (at least 10, and more than 1 byte in 100): noise read as text would only give false findings.
+    Bytes that are not UTF-8 are no sign by themselves, since a text in Latin-1 has them."""
     head = data[:8192]
     if b"\0" in head:
         return True
-    text = head.decode("utf-8", errors="replace")
-    odd = sum(1 for c in text if c == "\ufffd" or (ord(c) < 32 and c not in "\t\n\r\f"))
-    return odd * 100 > max(len(text), 1)
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        odd = sum(1 for byte in head if byte < 32 and byte not in TEXT_CONTROLS)
+        return odd >= 10 and odd * 100 > len(head)
 
 
 def check_tree(root: Path, rules: Rules) -> list[Finding]:

@@ -113,7 +113,16 @@ if os.environ.get("FAKE_WINDOW"):  # a window on the display the client was give
         [ctypes.c_ulong] * 2
     x.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     x.XFlush.argtypes = [ctypes.c_void_p]
+    x.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
     display = x.XOpenDisplay(None)
+    # X starts with its first client, and the compositor can miss a window mapped before it manages them (it selects
+    # SubstructureRedirectMask, 1 << 20, on the root: all_event_masks, the 13th long). A game opens its window later.
+    root, until = (ctypes.c_long * 32)(), time.monotonic() + 20
+    while time.monotonic() < until:
+        x.XGetWindowAttributes(display, x.XDefaultRootWindow(display), root)
+        if root[12] & 1 << 20:
+            break
+        time.sleep(0.02)
     x.XMapWindow(display, x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 0, 0, 320, 200, 0, 0, 0))
     x.XFlush(display)
     print("window on", os.environ.get("WAYLAND_DISPLAY"), os.environ.get("DISPLAY"), flush=True)
@@ -529,7 +538,7 @@ class Sessions(unittest.TestCase):
         session = "20261124-100000-c105ed"
         self.write_commands(session, ["say hello", "session nonsense", "session close"], fixture=False)
         began = time.monotonic()
-        ctx, _, record = self.play(kind="open", session=session)
+        ctx, result, record = self.play(kind="open", session=session)
         self.assertLess(time.monotonic() - began, 60)
         self.assertEqual(ctx.outcome, "ok", ctx.findings)
         self.assertEqual(record["close"]["how"], "signal")             # no desktop of its own: its processes were asked
@@ -537,6 +546,100 @@ class Sessions(unittest.TestCase):
         sent = (self.instance() / "server" / "commands.log").read_text().splitlines()
         self.assertEqual(sent, ["say hello", "stop"])                  # the session's own lines never reach the server
         self.assertIn("closed", record["timings"])
+        self.assertIs(result["clean_exit"], True)
+
+    # -- giving up the card ----------------------------------------------------------------------------------------
+    def idle_play(self, session: str, waiting=lambda: ["wb play game:lab driver"], desktop: str = "", **env):
+        """An open session played with short times for the rule, on a stand-in for the hidden desktop."""
+        os.environ.update({"FAKE_OPEN_SECONDS": "600", "FAKE_WORLD": "1", **env})
+        for name, value in (("NOTICE", 1.0), ("GIVE_UP", 2.0)):
+            self.addCleanup(setattr, runs.idles, name, getattr(runs.idles, name))
+            setattr(runs.idles, name, value)
+        rule = runs.Session.idle_rule
+
+        def on_a_desktop(this, commands):  # the rule asks whether there is a hidden desktop, and nothing else of it
+            this.desktop, saved = this.desktop or object(), this.desktop
+            try:
+                return rule(this, commands)
+            finally:
+                this.desktop = saved
+        self.addCleanup(setattr, runs.Session, "idle_rule", rule)
+        runs.Session.idle_rule = on_a_desktop
+        return self.play(kind="open", session=session, limit=20 if desktop else 8, desktop=desktop,
+                         **({"waiting": waiting} if waiting else {}))
+
+    def test_an_idle_session_gives_up_the_card_with_its_game_closed_and_its_world_kept(self):
+        ctx, result, record = self.idle_play("20261226-100000-1d1e01")
+        self.assertEqual(ctx.outcome, "ok", ctx.findings)
+        self.assertEqual(record["released"]["for"], ["wb play game:lab driver"])
+        self.assertGreaterEqual(record["released"]["idle_s"], 2.0)
+        self.assertEqual((record["state"], record["close"]["how"], record["stop"]["how"]), ("ended", "signal", "stop"))
+        self.assertTrue(record["world"]["kept"])
+        self.assertIs(result["clean_exit"], True)
+        self.assertIn(f"its world is kept as {record['world']['kept']}", runs.idles.released_text(record))
+
+    def test_a_session_nobody_waits_for_or_that_may_have_a_person_keeps_the_card(self):
+        for number, waiting in enumerate((lambda: [], None)):
+            with self.subTest(waiting=waiting):
+                ctx, _, record = self.idle_play(f"20261226-100000-1d1e1{number}", waiting)
+                self.assertNotIn("released", record)
+                self.assertIn("reached its limit", " ".join(ctx.findings))
+                self.assertIs(record["idle"]["gives_up"], waiting is not None)
+
+    def test_a_held_session_keeps_the_card(self):
+        session = "20261226-100000-1d1e20"
+        self.write_commands(session, ["session hold"], fixture=False)
+        ctx, _, record = self.idle_play(session)
+        self.assertNotIn("released", record)
+        self.assertIs(record["idle"]["held"], True)
+        self.assertIn("reached its limit", " ".join(ctx.findings))
+
+    def test_a_session_somebody_uses_keeps_the_card(self):
+        session = "20261226-100000-1d1e30"
+        folder, done = self.root / "sessions" / session, threading.Event()
+        self.addCleanup(done.set)
+
+        def use():
+            while not done.wait(0.4):
+                if folder.is_dir():
+                    runs.touch(folder)
+        threading.Thread(target=use, daemon=True).start()
+        ctx, _, record = self.idle_play(session)
+        self.assertNotIn("released", record)
+        self.assertIn("reached its limit", " ".join(ctx.findings))
+
+    @unittest.skipUnless(HIDDEN, "a hidden desktop needs sway, and the stand-in client's window libX11")
+    def test_an_idle_session_on_the_hidden_desktop_closes_its_window(self):
+        os.environ["FAKE_WINDOW"] = "closes"
+        ctx, result, record = self.idle_play("20261226-100000-1d1e50", desktop="hidden")
+        self.assertEqual((record["close"]["how"], record["stop"]["how"]), ("window", "stop"))
+        self.assertTrue(record["world"]["kept"])
+        self.assertIn("released", record)
+
+    def test_a_client_that_does_not_end_when_asked_is_not_killed_for_another_play(self):
+        self.addCleanup(setattr, runs, "CLOSE_GRACE", runs.CLOSE_GRACE)
+        runs.CLOSE_GRACE = 0.5
+        ctx, _, record = self.idle_play("20261226-100000-1d1e40", FAKE_DEAF="1")
+        self.assertNotIn("released", record)
+        self.assertEqual(record["idle"]["why"], "its client did not end when it was asked to")
+        self.assertIn("reached its limit", " ".join(ctx.findings))
+
+    def test_what_counts_as_a_clean_exit(self):
+        """What lets the next game start after the short cooldown: nothing was killed, and the record says so."""
+        stopped = {"state": "ended", "stop": {"how": "stop"}, "exit": {"server": 0, "client": 0}}
+        drove = {"state": "ended", "stop": {"how": None}, "exit": {"driver": 0}}
+        for record, clean in (
+                (stopped, True), (drove, True),
+                ({**stopped, "close": {"how": "window"}}, True),
+                ({**stopped, "close": {"how": "signal"}, "exit": {"client": 143}}, True),  # asked to end, and it did
+                ({**stopped, "exit": {"client": 1}}, False),                               # it crashed
+                ({**stopped, "exit": {"client": -9, "client_stopped": True}}, False),      # a tour's
+                ({**stopped, "close": {"how": "killed"}, "exit": {"client": -9}}, False),
+                ({**stopped, "stop": {"how": "killed"}}, False), ({**stopped, "stop": {"how": "exited"}}, False),
+                ({**stopped, "state": "failed"}, False), ({**drove, "state": "cancelled"}, False),
+                ({**drove, "exit": {"driver": 1}}, False), ({**drove, "exit": {}}, False), ({}, False)):
+            with self.subTest(record=record):
+                self.assertIs(runs.clean_exit(record), clean)
 
     def test_a_client_that_does_not_end_when_asked_is_killed_and_the_session_still_closes(self):
         os.environ.update(FAKE_OPEN_SECONDS="600", FAKE_DEAF="1")
@@ -669,6 +772,52 @@ class Sessions(unittest.TestCase):
         (folder / runs.SESSION).write_text(json.dumps({"state": "ended"}), encoding="utf-8")
         with self.assertRaisesRegex(ParamError, "is ended, not running"):
             runs.send(ctx, session, "status")
+
+    def test_lab_send_looks_again_after_its_touch(self):
+        """The session gave up the card between the first look and the touch: the request is refused, not left."""
+        session = "20261124-100000-5e0d01"
+        folder = self.root / "sessions" / session
+        (folder / "channel" / "responses").mkdir(parents=True)
+        (folder / runs.SESSION).write_text(json.dumps({"state": "running"}), encoding="utf-8")
+        whole = runs.touch
+
+        def late(*args, **kwargs):
+            (folder / runs.SESSION).write_text(json.dumps({"state": "running", "released": {
+                "at": "now", "idle_s": 120.0, "for": ["another"]}}), encoding="utf-8")
+            return whole(*args, **kwargs)
+        self.addCleanup(setattr, runs, "touch", whole)
+        runs.touch = late
+        with self.assertRaisesRegex(ParamError, "gave up the graphics card"):
+            runs.send(self.context("send"), session, "status", timeout=0.5)
+        self.assertFalse((folder / "channel" / "request.json").exists())
+
+    def ahead(self, folder: Path) -> float:
+        """How many seconds from now the session counts as used."""
+        return (folder / runs.TOUCHED).stat().st_mtime - time.time()
+
+    def test_a_verb_never_shortens_the_time_of_a_request_that_runs(self):
+        folder = self.root / "touches"
+        folder.mkdir()
+        with runs.in_use(folder, 600):
+            runs.touch(folder)
+            self.assertGreater(self.ahead(folder), 590)
+        self.assertLess(self.ahead(folder), 1)  # its answer came: used now, and no longer ahead
+        runs.touch(folder)
+        self.assertLess(self.ahead(folder), 1)
+
+    def test_two_requests_at_once_leave_the_session_in_use_whichever_ends_first(self):
+        for number, (one, two) in enumerate(((600, 300), (300, 600), (600, 600))):
+            for first in (0, 1):
+                with self.subTest(timeouts=(one, two), ends_first=first):
+                    folder = self.root / f"touches{number}{first}"
+                    folder.mkdir()
+                    requests = [runs.in_use(folder, one), runs.in_use(folder, two)]
+                    for request in requests:
+                        request.__enter__()
+                    requests[first].__exit__(None, None, None)
+                    self.assertGreater(self.ahead(folder), (one, two)[1 - first] - 10)  # the other still runs
+                    requests[1 - first].__exit__(None, None, None)
+                    self.assertLess(self.ahead(folder), max(one, two) + 1)
 
     def test_a_request_while_another_is_unread_waits_and_an_unanswered_one_times_out(self):
         folder = self.root / "channel"

@@ -92,6 +92,15 @@ resources = { gpu = true }
 params.text = { type = "string", default = "host" }
 
 [[command]]
+name = "host-sleep"
+listed = false
+summary = "Sleep on the host, without the GPU lease; cancellable."
+handler = "wb_selftest.commands:sleep"
+runs_on = ["host"]
+resources = { cpu = 0.1 }
+params.seconds = { type = "duration", default = "5s", max = "1h" }
+
+[[command]]
 name = "quiet-echo"
 listed = false
 summary = "Like echo, but a measurement: needs a quiet machine."

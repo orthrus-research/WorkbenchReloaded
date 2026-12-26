@@ -1,7 +1,10 @@
 """Core tests: config merge, types, paths, and the whole job lifecycle against a live in-process daemon."""
 
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9,13 +12,14 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import Daemon  # noqa: E402
 
 from wb import ApprovalRequired, WbError  # noqa: E402
 from wb import config as wbconfig  # noqa: E402
-from wb_core import types  # noqa: E402
+from wb_core import logs, scheduler, service, types  # noqa: E402
 from wb_core.db import Database  # noqa: E402
 from wb_core.paths import PathError, PathMap  # noqa: E402
 from wb_core.settings import Root, SettingsError, resolve  # noqa: E402
@@ -511,6 +515,70 @@ class StateFolder(unittest.TestCase):
                 self.assertEqual(resolved.state_dir, Path(folder))             # the environment wins
 
 
+class LogFiles(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.pair = logs.RollingPair(self.folder, 1)  # every record after the first is past the size limit
+        self.addCleanup(self.pair.close)
+
+    def _write(self, msg: str):
+        self.pair.write({"ts": time.time(), "level": "INFO", "msg": msg})
+
+    def test_files_that_cannot_be_packed_go_on_and_are_packed_once_they_can(self):
+        def full(source, target, *_):
+            target.write(source.read(4))
+            raise OSError(28, "No space left on device")
+        self._write("one")
+        with mock.patch.object(logs.shutil, "copyfileobj", full):
+            self._write("two")
+            self._write("three")
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["latest.jsonl", "latest.log"])
+        self.assertEqual(len((self.folder / "latest.log").read_text().splitlines()), 3)
+        self.pair.roll_after = 0.0  # ROLL_RETRY is over
+        self._write("four")
+        self.assertEqual(len((self.folder / "latest.log").read_text().splitlines()), 1)
+        self.assertEqual(len(list(self.folder.glob("*.gz"))), 2)
+
+    def test_files_that_could_not_be_opened_are_opened_by_a_later_record(self):
+        self._write("one")
+        with mock.patch.object(logs, "open", side_effect=OSError(28, "full"), create=True), \
+                self.assertRaises(OSError):
+            self._write("two")
+        self.pair.roll_after = 0.0
+        self._write("three")
+        self.assertIn("three", (self.folder / "latest.log").read_text())
+
+    def test_files_of_an_earlier_day_stay_due_until_they_are_packed(self):
+        def fails(*_, **__):
+            raise OSError(28, "No space left on device")
+        yesterday = time.time() - 86400
+        for case in ("at startup", "packing", "packing and opening"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                for file in ("latest.log", "latest.jsonl"):
+                    (folder / file).write_text("yesterday\n")
+                    os.utime(folder / file, (yesterday, yesterday))
+                record = {"ts": time.time(), "level": "INFO", "msg": "today"}
+                with mock.patch.object(logs.gzip, "open", fails):
+                    pair = logs.RollingPair(folder, 1 << 20)  # never past the size limit
+                    if case != "at startup":
+                        pair.roll_after = 0.0
+                        if case == "packing":
+                            pair.write(record)
+                        else:
+                            with mock.patch.object(logs, "open", fails, create=True), self.assertRaises(OSError):
+                                pair.write(record)
+                pair.write(record)
+                self.assertEqual(list(folder.glob("*.gz")), [])  # ROLL_RETRY is not over
+                pair.roll_after = 0.0
+                pair.write(record)
+                pair.close()
+                self.assertEqual(len((folder / "latest.log").read_text().splitlines()), 1)
+                self.assertEqual(len(list(folder.glob("*.gz"))), 2)
+
+
 class Quiet(unittest.TestCase):
     def test_a_measurement_on_the_host_keeps_new_container_work_waiting(self):
         from wb_core.service import Running, Workbench
@@ -672,6 +740,399 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(WbError) as ended:
             as_job.refresh()  # the job ended, and its token with it
         self.assertEqual(ended.exception.status, 401)
+
+    def test_a_cancel_while_a_quote_is_made_stands(self):
+        workbench, store = self.d.workbench, self.d.workbench._store_quote
+
+        def state(job):
+            for _ in range(200):
+                if job.id not in workbench.quoting and job.id not in workbench.running:
+                    break
+                time.sleep(0.05)
+            return job.refresh().state
+
+        def cancelled_first(job, *args, **kwargs):
+            workbench.cancel(job)
+            return store(job, *args, **kwargs)
+
+        def cancelled_after(job, *args, **kwargs):
+            stored = store(job, *args, **kwargs)
+            workbench.cancel(job)
+            return stored
+        with mock.patch.object(workbench, "_store_quote", cancelled_first):
+            self.assertEqual(state(self.c.submit("selftest.spend", {"price": 0.0})), "cancelled")
+        with mock.patch.object(workbench, "_run_worker_sync", side_effect=lambda job, *a, **k: workbench.cancel(job)
+                               and {"outcome": "environment", "summary": "no quote"}):
+            self.assertEqual(state(self.c.submit("selftest.spend", {"price": 0.0})), "cancelled")
+        for moment in (cancelled_first, cancelled_after):  # the job runs, and its worker asks for a new yes
+            job = self.c.submit("selftest.spend", {"price": 0.0, "raise_to": 0.5})
+            with self.assertRaises(ApprovalRequired) as raised:
+                job.result(timeout=60)
+            with mock.patch.object(workbench, "_store_quote", moment):
+                job.approve(raised.exception.quote["id"])
+                for _ in range(400):
+                    if job.refresh().state == "cancelled":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(state(job), "cancelled", moment.__name__)
+            self.assertIsNone(workbench.db.one("SELECT 1 FROM quote WHERE job = ? AND status = 'open'", (job.id,)))
+
+    def test_a_yes_never_brings_a_cancelled_job_back(self):
+        workbench = self.d.workbench
+        job = self.c.submit("selftest.spend", {"price": 0.0})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        add_event, cancels = workbench.add_event, []
+
+        def cancelled_meanwhile(name, kind, data, ts=None):
+            if kind == "approval" and not cancels:
+                cancels.append(threading.Thread(target=workbench.cancel, args=(name,)))
+                cancels[0].start()
+                cancels[0].join(1)  # it cannot end before the yes is whole
+            return add_event(name, kind, data, ts)
+        with mock.patch.object(workbench, "add_event", cancelled_meanwhile):
+            job.approve(raised.exception.quote["id"])
+            cancels[0].join(30)
+        self.assertEqual(job.result(timeout=60).state, "cancelled")
+
+    def _until(self, ready, seconds=60):
+        end = time.time() + seconds
+        while not ready():
+            self.assertLess(time.time(), end, "waited too long")
+            time.sleep(0.05)
+
+    def test_a_cancel_while_a_job_is_submitted_stands(self):
+        workbench, translate = self.d.workbench, self.d.workbench._translate
+
+        def cancelled_first(command, params, out):
+            workbench.cancel(workbench.db.one("SELECT id FROM job WHERE state = 'new'")["id"])
+            return translate(command, params, out)
+        for command, params in (("selftest.echo", {"text": "a"}), ("selftest.spend", {"price": 0.0})):
+            with mock.patch.object(workbench, "_translate", cancelled_first):
+                job = workbench.submit(command, params)
+            self.assertEqual(job["state"], "cancelled", command)
+            self.assertNotIn(job["job"], workbench.quoting)
+            time.sleep(0.5)  # the dispatcher has nothing to take
+            self.assertEqual(workbench._job_row(job["job"])["state"], "cancelled", command)
+
+    def test_a_child_submitted_as_its_parent_ends_is_cancelled(self):
+        workbench = self.d.workbench
+        parent = self.c.submit("selftest.echo", {"text": "parent"}, fresh=True)
+        parent.result(timeout=60)
+        child = workbench.submit("selftest.sleep", {"seconds": "20s"}, parent=parent.id)
+        self.assertEqual(child["state"], "cancelled")
+
+        # one queued after the parent's children were cancelled, and before the parent's own end
+        finish, late = workbench._finish, []
+
+        def submitted_first(job, *args, **kwargs):
+            if job == parent.id and not late:
+                late.append(workbench.submit("selftest.sleep", {"seconds": "20s"}, parent=job)["job"])
+            return finish(job, *args, **kwargs)
+        with mock.patch.object(workbench, "_finish", submitted_first):
+            parent = self.c.submit("selftest.sleep", {"seconds": "1s"}, fresh=True)
+            parent.result(timeout=60)
+            self._until(lambda: late and workbench._job_row(late[0])["state"] in ("cancelled", "settled"), 15)
+        self.assertEqual(workbench._job_row(late[0])["state"], "cancelled")
+
+    def test_a_cancel_of_a_job_quoted_again_takes_its_children_and_its_token(self):
+        workbench, tokens, token = self.d.workbench, [], self.d.workbench.job_token
+        job = self.c.submit("selftest.spend", {"price": 0.0, "raise_to": 0.5})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        first = raised.exception.quote["id"]
+        with mock.patch.object(workbench, "job_token", lambda name: tokens.append(token(name)) or tokens[-1]):
+            job.approve(first)
+            child = self.c.submit("selftest.sleep", {"seconds": "30s"}, fresh=True)
+            workbench.db.execute("UPDATE job SET parent = ? WHERE id = ?", (job.id, child.id))
+            self._until(lambda: job.id not in workbench.running and workbench.db.one(
+                "SELECT 1 FROM quote WHERE job = ? AND status = 'open' AND id != ?", (job.id, first)))
+        self.assertEqual(workbench.cancel(job.id)["state"], "cancelled")
+        self.assertEqual(child.result(timeout=20).state, "cancelled")
+        self.assertTrue(tokens)
+        self.assertNotIn(job.id, [workbench.token_job(one) for one in tokens])
+
+    def test_a_cancel_outlives_a_restart(self):
+        first = Daemon().start()
+        second, held = None, threading.Event()
+        try:
+            workbench, inputs = first.workbench, first.workbench._inputs
+
+            def digesting(*args, **kwargs):
+                held.wait(60)
+                return inputs(*args, **kwargs)
+            with mock.patch.object(workbench, "_inputs", digesting):
+                job = workbench.submit("selftest.echo", {"text": "restart"})["job"]
+                self._until(lambda: job in workbench.running)
+                workbench.cancel(job)
+                state = first.root / "state-of-a-daemon-that-died"
+                shutil.copytree(first.state, state)
+                second = Daemon(state=state).start()
+                self._until(lambda: second.workbench._job_row(job)["state"] in ("cancelled", "settled"))
+                self.assertEqual(second.workbench._job_row(job)["state"], "cancelled")
+        finally:
+            held.set()
+            if second:
+                second.stop()
+            first.stop()
+
+    def test_an_expired_quote_never_overwrites_a_yes(self):
+        workbench, query = self.d.workbench, self.d.workbench.db.query
+        job = self.c.submit("selftest.spend", {"price": 0.0})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        quote, seen = raised.exception.quote["id"], []
+
+        def approved_meanwhile(sql, params=()):
+            if "q.expires < ?" not in sql or seen:
+                return query(sql, params)
+            rows = [row for row in query(sql, (time.time() + 3600,)) if row["id"] == quote]
+            seen.append(len(rows))
+            workbench.approve(job.id, quote)
+            return rows
+        with mock.patch.object(workbench.db, "query", approved_meanwhile):
+            self._until(lambda: seen, 30)
+            self._until(lambda: workbench._job_row(job.id)["state"] in ("settled", "cancelled"), 30)
+        self.assertEqual(seen, [1])
+        self.assertEqual(job.refresh().outcome, "ok")
+        self.assertEqual(workbench.db.one("SELECT status FROM quote WHERE id = ?", (quote,))["status"], "approved")
+
+    def test_a_result_reported_before_a_cancel_cut_the_worker_short_is_kept(self):
+        workbench = self.d.workbench
+        for outcome, state in (("ok", "settled"), ("environment", "cancelled")):
+            done = json.dumps({"kind": "done", "ts": 0, "outcome": outcome, "summary": "done", "data": {}})
+
+            def cut_short(spec, done=done):
+                workbench.cancel(spec["job"])
+                return subprocess.Popen([sys.executable, "-c", f"print({done!r}); raise SystemExit(1)"], text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with mock.patch.object(workbench, "_spawn", cut_short):
+                result = self.c.submit("selftest.echo", {"text": "short"}, fresh=True).result(timeout=60)
+            self.assertEqual(result.state, state)
+
+    def test_a_job_cancelled_as_it_was_digested_is_not_started_again(self):
+        workbench, run, finish = self.d.workbench, self.d.workbench._run_job, self.d.workbench._finish
+        runs = []
+
+        def slowly(*args, **kwargs):
+            time.sleep(1.5)  # the row still says queued: the dispatcher looks at it several times
+            return finish(*args, **kwargs)
+
+        def cancelled(*args, **kwargs):
+            workbench.cancel(args[3])
+            return {}
+        with mock.patch.object(workbench, "_run_job", lambda job, *a: runs.append(job) or run(job, *a)), \
+                mock.patch.object(workbench, "_inputs", cancelled), mock.patch.object(workbench, "_finish", slowly):
+            job = self.c.submit("selftest.echo", {"text": "once"}, fresh=True)
+            other = threading.Timer(0.3, lambda: [self._wake() for _ in range(10)])
+            other.start()
+            self.assertEqual(job.result(timeout=60).state, "cancelled")
+            other.join()
+            self._until(lambda: job.id not in workbench.running)
+        self.assertEqual(runs, [job.id])
+
+    def _wake(self):
+        with self.d.workbench.cond:
+            self.d.workbench.cond.notify_all()
+        time.sleep(0.05)
+
+    def test_a_job_whose_result_cannot_be_stored_still_ends(self):
+        workbench, store = self.d.workbench, self.d.workbench._store
+        failed = []
+
+        def full(job, artifacts, out_requested):
+            if artifacts:
+                failed.append(job)
+                raise OSError(28, "No space left on device")
+            return store(job, artifacts, out_requested)
+        with mock.patch.object(workbench, "_store", full):
+            job = self.c.submit("selftest.echo", {"text": "full"}, fresh=True)
+            self._until(lambda: workbench._job_row(job.id)["state"] in ("settled", "cancelled"), 30)
+        result = job.refresh()
+        self.assertEqual((result.state, result.outcome), ("settled", "environment"))
+        self.assertIn("could not be stored", result.summary)
+        self.assertIn("ended ok", result.summary)
+        self.assertEqual(failed, [job.id])
+        self._until(lambda: job.id not in workbench.running, 10)
+
+    def test_a_job_ends_once_its_result_can_be_stored_again(self):
+        workbench, finish = self.d.workbench, self.d.workbench._finish
+        tries = []
+
+        def full(*args, **kwargs):
+            tries.append(args[0])
+            if len(tries) < 4:
+                raise sqlite3.OperationalError("database or disk is full")
+            return finish(*args, **kwargs)
+        with mock.patch.object(workbench, "_finish", full), mock.patch.object(service, "END_RETRY", 0.05):
+            job = self.c.submit("selftest.echo", {"text": "full for a while"}, fresh=True)
+            self._until(lambda: workbench._job_row(job.id)["state"] in ("settled", "cancelled"), 30)
+        result = job.refresh()
+        self.assertEqual((result.state, result.outcome), ("settled", "environment"))
+        self.assertIn("disk is full", result.summary)
+        self.assertEqual(tries, [job.id] * 4)
+
+    def test_a_loop_of_the_daemon_outlives_a_pass_that_fails(self):
+        workbench = self.d.workbench
+        for name, part in (("dispatch", "_snapshot"), ("quotes", "expire_activities")):
+            with self.subTest(name):
+                calls, real = [], getattr(workbench, part)
+
+                def full(*args, calls=calls, real=real):
+                    calls.append(1)
+                    if len(calls) < 3:
+                        raise sqlite3.OperationalError("database or disk is full")
+                    return real(*args)
+                with mock.patch.object(workbench, part, full), mock.patch.object(scheduler, "PASS_RETRY", 0.05):
+                    self._until(lambda calls=calls: len(calls) >= 3, 30)
+                self.assertTrue(next(t for t in workbench.threads if t.name == name).is_alive())
+        self.assertEqual(self.c.submit("selftest.echo", {"text": "after"}, fresh=True).result(timeout=60).outcome, "ok")
+
+    def test_a_job_that_gets_no_thread_stays_queued(self):
+        start, refused = threading.Thread.start, []
+
+        def none(thread):
+            if thread.name.startswith("job-") and not refused:
+                refused.append(thread.name)
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+        with mock.patch.object(threading.Thread, "start", none), mock.patch.object(scheduler, "PASS_RETRY", 0.05):
+            result = self.c.submit("selftest.echo", {"text": "later"}, fresh=True).result(timeout=60)
+        self.assertEqual((result.outcome, refused), ("ok", [f"job-{result.job}"]))
+
+    def test_a_quote_that_fails_settles_its_job_once_it_can_be_stored(self):
+        workbench, settle = self.d.workbench, self.d.workbench._settle
+        tries = []
+
+        def full(job, *args, **kwargs):
+            tries.append(job)
+            if len(tries) < 3:
+                raise sqlite3.OperationalError("database or disk is full")
+            return settle(job, *args, **kwargs)
+        with mock.patch.object(workbench, "_settle", full), mock.patch.object(service, "END_RETRY", 0.05), \
+                mock.patch.object(workbench, "_store_quote", side_effect=sqlite3.OperationalError("full")):
+            job = self.c.submit("selftest.spend", {"price": 0.0, "raise_to": 0.5})
+            self._until(lambda: workbench._job_row(job.id)["state"] == "settled", 30)
+        self.assertEqual((job.refresh().outcome, tries), ("environment", [job.id] * 3))
+
+    def test_a_worker_past_its_time_is_killed_when_its_cancel_cannot_be_stored(self):
+        workbench = self.d.workbench
+        command = workbench.lookup("selftest.sleep").command
+        with mock.patch.object(command, "timeout", 1), mock.patch.object(command, "cancel_grace", 1), \
+                mock.patch.object(workbench, "_mark_cancel"):  # its worker never hears of it
+            add_event = workbench.add_event
+
+            def full(job, kind, data, *args):
+                if data.get("msg") == "cancel requested":
+                    raise sqlite3.OperationalError("database or disk is full")
+                return add_event(job, kind, data, *args)
+            with mock.patch.object(workbench, "add_event", full):
+                job = self.c.submit("selftest.sleep", {"seconds": "60s"}, fresh=True)
+                self._until(lambda: workbench._job_row(job.id)["state"] in ("settled", "cancelled"), 30)
+        self.assertEqual(job.refresh().state, "cancelled")
+
+    def test_a_job_the_cache_settled_keeps_its_result(self):
+        workbench, execute = self.d.workbench, self.d.workbench.db.execute
+        first = self.c.submit("selftest.echo", {"text": "kept"})
+        first.result(timeout=60)
+        self._until(lambda: first.id not in workbench.running)  # its result is in the cache
+        failed = []
+
+        def refuse(sql, params=()):  # what follows once its end is recorded
+            if sql.startswith("UPDATE job SET envelope") and not failed:
+                failed.append(params[-1])
+                raise sqlite3.OperationalError("disk I/O error")
+            return execute(sql, params)
+        with mock.patch.object(workbench.db, "execute", refuse):
+            job = self.c.submit("selftest.echo", {"text": "kept"})
+            self._until(lambda: failed and job.id not in workbench.running and job.refresh().state == "settled")
+        self.assertEqual(failed, [job.id])
+        self.assertEqual(job.refresh().outcome, "ok")
+
+    def test_a_name_that_is_not_utf8_can_be_logged_and_stored(self):
+        workbench, absorb = self.d.workbench, self.d.workbench._absorb
+
+        def named(job, entry, event, collected, result):
+            if event.get("kind") == "log":
+                event["msg"] = "found caf\udce9.txt"
+            absorb(job, entry, event, collected, result)
+            if "summary" in result:
+                result["summary"] = "copied caf\udce9.txt"
+        with mock.patch.object(workbench, "_absorb", named):
+            job = self.c.submit("selftest.echo", {"text": "named"}, fresh=True)
+            result = job.result(timeout=60)
+        self.assertEqual((result.outcome, result.summary), ("ok", "copied caf\\udce9.txt"))
+        log = (workbench.state / "jobs" / job.id / "job.log").read_text(encoding="utf-8")
+        self.assertIn("found caf\\udce9.txt", log)
+
+    def test_a_worker_that_cannot_be_heard_is_stopped_before_its_job_ends(self):
+        workbench, absorb = self.d.workbench, self.d.workbench._absorb
+        processes = []
+
+        def deaf(job, entry, event, collected, result):
+            if event.get("kind") == "progress":
+                processes.append(workbench.running[job].process)
+                raise sqlite3.OperationalError("disk I/O error")
+            return absorb(job, entry, event, collected, result)
+        with mock.patch.object(workbench, "_absorb", deaf):
+            job = self.c.submit("selftest.sleep", {"seconds": "60s"}, fresh=True)
+            self._until(lambda: job.refresh().state == "settled", 45)
+        self.assertEqual(job.refresh().outcome, "environment")
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
+    def test_a_child_that_cannot_be_told_of_the_cancel_keeps_no_one_from_ending(self):
+        workbench, write = self.d.workbench, Path.write_text
+        parent = self.c.submit("selftest.sleep", {"seconds": "4s"}, fresh=True)
+        self._until(lambda: parent.refresh().state == "running")
+        children = [self.c.submit("selftest.sleep", {"seconds": "30s"}, fresh=True) for _ in range(2)]
+        self._until(lambda: all(child.refresh().state == "running" for child in children))
+        for child in children:
+            workbench.db.execute("UPDATE job SET parent = ? WHERE id = ?", (parent.id, child.id))
+        refused = []
+
+        def refuse(path, *args, **kwargs):
+            if path.name == "cancel" and path.parent.name == children[0].id:
+                refused.append(path)
+                raise PermissionError(13, "Permission denied")
+            return write(path, *args, **kwargs)
+        with mock.patch.object(Path, "write_text", refuse):
+            self._until(lambda: parent.refresh().state == "settled", 30)
+        self.assertTrue(refused)
+        self.assertEqual(parent.refresh().outcome, "ok")
+        self.assertEqual(children[1].result(timeout=30).state, "cancelled")
+        workbench.cancel(children[0].id)
+        self.assertEqual(children[0].result(timeout=30).state, "cancelled")
+
+    def test_a_quote_seen_to_expire_can_still_be_asked_for_again(self):
+        workbench = self.d.workbench
+        job = self.c.submit("selftest.spend", {"price": 0.0})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        first = raised.exception.quote["id"]
+        workbench.db.execute("UPDATE quote SET status = 'expired' WHERE id = ?", (first,))  # as _expiry_loop does
+        with self.assertRaises(WbError) as refused:
+            job.approve(first)
+        self.assertIn("a new quote is being made", str(refused.exception))
+        job.refresh()
+        with self.assertRaises(ApprovalRequired) as again:
+            job.result(timeout=60)
+        self.assertNotEqual(again.exception.quote["id"], first)
+        job.approve(again.exception.quote["id"])
+        self.assertEqual(job.result(timeout=60).outcome, "ok")
+
+    def test_a_new_quote_takes_the_place_of_the_approved_one(self):
+        workbench = self.d.workbench
+        job = self.c.submit("selftest.spend", {"price": 0.0, "raise_to": 0.5})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        job.approve(raised.exception.quote["id"])
+        with self.assertRaises(ApprovalRequired):
+            job.result(timeout=60)
+        self.assertIsNone(workbench.approved_quote(job.id))
+        self.assertEqual([row["status"] for row in workbench.db.query(
+            "SELECT status FROM quote WHERE job = ? ORDER BY created", (job.id,))], ["replaced", "open"])
+        workbench.cancel(job.id)
 
     def test_idempotency_key(self):
         a = self.c.submit("selftest.echo", {"text": "idem"}, idempotency_key="same-key-1")
@@ -904,6 +1365,128 @@ def _started_worker(daemon, job) -> dict:
     return row
 
 
+class CancelWindows(unittest.TestCase):
+    """A cancel that arrives in the moments between two states of a job: each test holds the service at one of them,
+    cancels there, and lets it go on."""
+
+    GRACE = 30  # a command's cancel_grace unless its manifest sets one: a lost cancel ends only after it
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = Daemon().start()
+        cls.c, cls.w = cls.d.client, cls.d.workbench
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.stop()
+
+    def cancelled(self, job, within=GRACE / 2, requests=1) -> dict:
+        began = time.monotonic()
+        result = job.wait(timeout=self.GRACE + 30)
+        self.assertEqual((result.state, result.exit_code), ("cancelled", 4), result.summary)
+        self.assertLess(time.monotonic() - began, within, "the cancel was lost, and the grace ended the job")
+        kinds = [(e["kind"], e["data"]) for e in self.w.events(job.id)]
+        self.assertEqual(sum(data.get("msg") == "cancel requested" and data.get("level") == "WARNING"
+                             for kind, data in kinds if kind == "log"), requests)
+        ends = [data["state"] for kind, data in kinds if kind == "state" and data["state"] in
+                ("settled", "cancelled", "interrupted")]
+        self.assertEqual(ends, ["cancelled"])
+        with self.w.cond:  # it gives up its place once its end is recorded
+            self.assertTrue(self.w.cond.wait_for(lambda: job.id not in self.w.running, 10), "it kept its place")
+        return result
+
+    def at(self, name, job_of, before=False, times=1):
+        """Cancels the job each time the service's method ``name`` has run (``before``: is about to)."""
+        from unittest import mock
+        real, seen = getattr(self.w, name), []
+
+        def held(*args, **kwargs):
+            job = job_of(args)
+            if before:
+                seen.extend(self.w.cancel(job)["state"] for _ in range(times))
+            answer = real(*args, **kwargs)
+            if not before:
+                seen.extend(self.w.cancel(job)["state"] for _ in range(times))
+            return answer
+        return mock.patch.object(self.w, name, held), seen
+
+    def test_as_the_worker_is_started_but_not_yet_known_to_the_job(self):
+        patch, seen = self.at("_spawn", lambda args: args[0]["job"])
+        with patch:
+            job = self.c.submit("selftest.sleep", {"seconds": "90s"})
+            self.cancelled(job, requests=2)  # the service's own line, and the worker's when it reads the request
+        self.assertEqual(seen, ["running"])
+
+    def test_a_second_cancel_in_that_window_adds_nothing(self):
+        patch, _ = self.at("_spawn", lambda args: args[0]["job"], times=3)
+        with patch:
+            self.cancelled(self.c.submit("selftest.sleep", {"seconds": "90s"}), requests=2)
+
+    def test_before_the_worker_is_started_starts_none(self):
+        from unittest import mock
+        patch, _ = self.at("_spec", lambda args: args[0])
+        with patch, mock.patch.object(self.w, "_spawn", side_effect=AssertionError("a worker was started")):
+            result = self.cancelled(self.c.submit("selftest.sleep", {"seconds": "90s"}))
+        self.assertEqual(result.summary, "cancelled before its worker started")
+
+    def test_as_the_result_is_recorded_leaves_the_result(self):
+        patch, _ = self.at("_finish", lambda args: args[0], before=True)
+        with patch:
+            result = self.c.submit("selftest.echo", {"text": "ended"}, fresh=True).result(timeout=60)
+        self.assertEqual((result.state, result.outcome), ("settled", "ok"))
+
+    def test_a_job_seen_to_have_ended_has_the_event_that_says_so(self):
+        from unittest import mock
+        real, seen = self.w.add_event, {}
+
+        def slow(job, kind, data, ts=None):  # what another thread reads as the last event is about to be written
+            if kind == "state" and data["state"] in ("settled", "cancelled"):
+                reader = threading.Thread(target=lambda: seen.update({job: self.w.db.one(
+                    "SELECT state FROM job WHERE id = ?", (job,))["state"]}))
+                reader.start()
+                reader.join()
+            return real(job, kind, data, ts)
+        with mock.patch.object(self.w, "add_event", slow):
+            ended = self.c.submit("selftest.echo", {"text": "seen"}, fresh=True)
+            ended.result(timeout=60)
+            quoted = self.c.submit("selftest.spend", {"price": 0.0})
+            self.assertEqual(quoted.wait(timeout=60).state, "awaiting_approval")
+            quoted.cancel()
+        self.assertEqual((seen[ended.id], seen[quoted.id]), ("running", "awaiting_approval"))
+
+    def test_while_its_quote_is_made_or_stored_asks_for_no_approval(self):
+        for before in (True, False):
+            patch, _ = self.at("_store_quote", lambda args: args[0], before=before)
+            with self.subTest(before=before), patch:
+                job = self.c.submit("selftest.spend", {"price": 0.0})
+                self.cancelled(job, requests=0)
+                while job.id in self.w.quoting:
+                    time.sleep(0.02)
+                self.assertEqual(job.refresh().state, "cancelled")
+                self.assertIsNone(self.w.db.one("SELECT id FROM quote WHERE job = ? AND status = 'open'", (job.id,)))
+
+    def test_as_it_is_approved_is_never_run(self):
+        from unittest import mock
+        from wb_core.service import Conflict
+        job = self.c.submit("selftest.spend", {"price": 0.0})
+        with self.assertRaises(ApprovalRequired) as raised:
+            job.result(timeout=60)
+        read = self.w._job_row
+
+        def cancelled_since(name):  # approve reads the job, and it is cancelled before the yes is written
+            row = read(name)
+            patch.stop()
+            self.w.cancel(name)
+            return row
+        patch = mock.patch.object(self.w, "_job_row", cancelled_since)
+        patch.start()
+        with self.assertRaises(Conflict):
+            self.w.approve(job.id, raised.exception.quote["id"])
+        job.refresh()
+        self.cancelled(job, requests=0)
+        self.assertIsNone(self.w.db.one("SELECT job FROM approval WHERE job = ?", (job.id,)))
+
+
 class Restart(unittest.TestCase):
     def test_running_job_is_interrupted_by_restart(self):
         first = Daemon().start()
@@ -932,6 +1515,92 @@ class Restart(unittest.TestCase):
             self.assertEqual(done.outcome, "ok")
         finally:
             second.stop()
+
+    def test_a_restart_leaves_no_job_waiting_for_what_will_not_come(self):
+        first = Daemon()  # not started: nothing takes the jobs, so each stays as a daemon that died left it
+        workbench, second = first.workbench, None
+        with mock.patch.object(workbench, "_start_quote"):  # it died as each quote was made
+            unquoted = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+            requoted = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+            marked = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+        now = time.time()
+        for job, status in ((requoted, "replaced"), (marked, "open")):
+            workbench.db.execute("INSERT INTO quote VALUES (?, ?, ?, ?, ?, ?)",
+                                 (f"q_{status}", job, now, now + 30, json.dumps({"quote": {}, "prompt": {}}), status))
+        workbench.db.execute("INSERT INTO approval VALUES (?, 'q_replaced', 'direct', ?)", (requoted, now))
+        workbench.db.execute("UPDATE job SET state = 'awaiting_approval' WHERE id = ?", (marked,))
+        folder = workbench.state / "jobs" / marked
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "cancel").write_text("cancel", encoding="ascii")
+        submitted = workbench.submit("selftest.echo", {"text": "cut short"}, idempotency_key="again")["job"]
+        workbench.db.execute("UPDATE job SET state = 'new' WHERE id = ?", (submitted,))
+        family = [workbench.submit("selftest.sleep", {"seconds": "60s"})["job"]]
+        for _ in range(3):
+            family.append(workbench.submit("selftest.sleep", {"seconds": "60s"}, parent=family[-1])["job"])
+        workbench.db.execute("UPDATE job SET state = 'running' WHERE id = ?", (family[0],))
+        first.stop(keep=True)
+        try:
+            second = Daemon(root=first.root).start()
+            states = {job: second.workbench._job_row(job)["state"] for job in (marked, submitted, *family)}
+            self.assertEqual(states, {marked: "cancelled", submitted: "interrupted", family[0]: "interrupted",
+                                      **{job: "cancelled" for job in family[1:]}})
+            for job in (unquoted, requoted):
+                envelope = second.workbench.wait(job, 60)
+                self.assertEqual(envelope["state"], "awaiting_approval")
+            retried = second.workbench.submit("selftest.echo", {"text": "cut short"}, idempotency_key="again")
+            self.assertNotEqual(retried["job"], submitted)
+            self.assertEqual(second.client.job(retried["job"]).result(timeout=60).outcome, "ok")
+        finally:
+            if second:
+                second.stop()
+            shutil.rmtree(first.root, ignore_errors=True)
+
+    def test_a_yes_is_recorded_whole_or_not_at_all(self):
+        daemon = Daemon()  # not started: nothing takes the job
+        workbench = daemon.workbench
+        try:
+            with mock.patch.object(workbench, "_start_quote"):
+                job = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+            now = time.time()
+            workbench.db.execute("INSERT INTO quote VALUES ('q_half', ?, ?, ?, ?, 'open')",
+                                 (job, now, now + 30, json.dumps({"quote": {}, "prompt": {}})))
+            workbench.db.execute("UPDATE job SET state = 'awaiting_approval' WHERE id = ?", (job,))
+            with mock.patch.object(workbench, "_set_state", side_effect=OSError("no space left")), \
+                    self.assertRaises(OSError):
+                workbench.approve(job, "q_half", "direct")
+            self.assertEqual(workbench.db.one("SELECT status FROM quote WHERE id = 'q_half'")["status"], "open")
+            self.assertIsNone(workbench.db.one("SELECT * FROM approval WHERE job = ?", (job,)))
+            self.assertEqual(workbench.approve(job, "q_half", "direct")["state"], "queued")
+        finally:
+            daemon.stop()
+
+    def test_a_restart_takes_up_a_yes_and_quotes_nothing_that_is_not_active(self):
+        first = Daemon()  # not started: nothing takes the jobs
+        workbench, second = first.workbench, None
+        with mock.patch.object(workbench, "_start_quote"):
+            approved = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+            unquoted = workbench.submit("selftest.spend", {"price": 0.0})["job"]
+        now = time.time()
+        workbench.db.execute("INSERT INTO quote VALUES ('q_yes', ?, ?, ?, ?, 'approved')",
+                             (approved, now, now + 30, json.dumps({"quote": {}, "prompt": {}})))
+        workbench.db.execute("INSERT INTO approval VALUES (?, 'q_yes', 'direct', ?)", (approved, now))
+        workbench.db.execute("UPDATE job SET state = 'awaiting_approval' WHERE id = ?", (approved,))
+        first.stop(keep=True)
+        try:
+            second = Daemon(root=first.root)
+            entry = second.workbench.lookup("selftest.spend")
+            with mock.patch.object(entry.activation, "active", False), \
+                    mock.patch.object(second.workbench, "_start_quote") as quoted:
+                second.workbench.recover()
+            quoted.assert_not_called()
+            self.assertEqual(second.workbench._job_row(approved)["state"], "queued")
+            row = second.workbench._job_row(unquoted)
+            self.assertEqual((row["state"], row["outcome"]), ("settled", "environment"))
+            self.assertIn("is not active", row["summary"])
+        finally:
+            if second:
+                second.stop()
+            shutil.rmtree(first.root, ignore_errors=True)
 
     def test_a_restart_never_kills_a_process_that_now_has_the_workers_pid(self):
         """After a restart the old worker's PID may be another process's (a new container's PID space; Windows reuses
@@ -986,6 +1655,105 @@ class RestartHost(unittest.TestCase):
             self.assertEqual(d.client.job(job.job).refresh().state, "interrupted")
         finally:
             d.stop()
+
+
+class LostHost(unittest.TestCase):
+    def test_a_cancelled_job_whose_host_goes_away_is_cancelled(self):
+        class Host:
+            def __init__(self):
+                self.workbench = None
+                self.starts = True
+
+            def start(self, command, request):
+                self.workbench.cancel(request["job"])
+                if not self.starts:
+                    raise OSError("connection refused")
+                return "r_lost"
+
+            def events(self, run, after, wait=20):
+                raise OSError("connection refused")
+
+            def cancel(self, run, timeout=30):
+                raise OSError("connection refused")
+
+            def health(self):
+                return {"ok": True}
+        host = Host()
+        d = Daemon(host_client=host)
+        host.workbench = d.workbench
+        d.workbench.settings.core["host"].update(enabled=True, heartbeat_timeout=1)
+        d.start()
+        try:
+            for host.starts in (True, False):
+                job = d.workbench.submit("selftest.host-sleep", {"seconds": "5s"})["job"]
+                end = time.time() + 60
+                while d.workbench._job_row(job)["state"] not in ("settled", "cancelled") and time.time() < end:
+                    time.sleep(0.1)
+                row = d.workbench._job_row(job)
+                self.assertEqual(row["state"], "cancelled", row["summary"])
+                self.assertIn("connection refused", row["summary"])
+        finally:
+            d.stop()
+
+
+class TransactionLock(unittest.TestCase):
+    def test_a_transaction_that_cannot_begin_gives_the_lock_back(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Database(Path(folder) / "wb.sqlite")
+            other = sqlite3.connect(database.path, isolation_level=None)
+            try:
+                database.connect().execute("PRAGMA busy_timeout=50")
+                other.execute("BEGIN IMMEDIATE")
+                with self.assertRaises(sqlite3.OperationalError), database.transaction():
+                    self.fail("it began while another connection wrote")
+                other.execute("ROLLBACK")
+                wrote = threading.Thread(target=database.execute, daemon=True,
+                                         args=("INSERT INTO meta VALUES ('after', 'yes')",))
+                wrote.start()
+                wrote.join(10)
+                self.assertFalse(wrote.is_alive(), "the write lock was kept")
+            finally:
+                other.close()
+                database.close()
+
+    def test_one_inside_another_is_part_of_it(self):
+        def write(key):
+            with database.transaction():
+                database.execute("INSERT INTO meta VALUES (?, 'yes')", (key,))
+
+        def written():
+            return {row["key"] for row in database.query("SELECT key FROM meta WHERE value = 'yes'")}
+        with tempfile.TemporaryDirectory() as folder:
+            database = Database(Path(folder) / "wb.sqlite")
+            try:
+                with self.assertRaises(OSError), database.transaction():
+                    write("undone")
+                    raise OSError("no space left")
+                self.assertEqual(written(), set())
+                with database.transaction():
+                    write("first")
+                    write("second")
+                self.assertEqual(written(), {"first", "second"})
+                write("alone")
+                self.assertEqual(written(), {"first", "second", "alone"})
+            finally:
+                database.close()
+
+    def test_a_commit_that_fails_leaves_nothing_open(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Database(Path(folder) / "wb.sqlite")
+            try:
+                database.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+                database.execute("CREATE TABLE child (parent INTEGER REFERENCES parent (id) "
+                                 "DEFERRABLE INITIALLY DEFERRED)")
+                with self.assertRaises(sqlite3.IntegrityError), database.transaction() as connection:
+                    connection.execute("INSERT INTO child VALUES (1)")  # refused as it is committed
+                self.assertFalse(database.connect().in_transaction)
+                with database.transaction() as connection:
+                    connection.execute("INSERT INTO parent VALUES (1)")
+                self.assertEqual(len(database.query("SELECT * FROM parent")), 1)
+            finally:
+                database.close()
 
 
 class Backup(unittest.TestCase):
@@ -1130,7 +1898,7 @@ class Activities(unittest.TestCase):
     def test_open_beat_end_and_read(self):
         running = self.c.health()["activities"]
         opened = self.c.open_activity("v_open1", caller="flow/p1", words=["check", "--quiet"], cwd="/w/p",
-                                      host="z-pc", pid=4242, pid_started="123.4", quiet=True, gpu=True,
+                                      host="a-host", pid=4242, pid_started="123.4", quiet=True, gpu=True,
                                       output="/tmp/verbs/v_open1/output")
         self.assertEqual((opened["id"], opened["kind"], opened["state"]), ("v_open1", "verb", "running"))
         self.assertEqual((opened["words"], opened["quiet"], opened["gpu"], opened["overlapped"]),
@@ -1439,7 +2207,7 @@ class ListingFlags(unittest.TestCase):
         unlisted = sorted(name for name, c in commands.items() if not c.listed)
         self.assertEqual(unlisted, sorted(["ci.gate", "github.runner"]
                                           + [n for n in commands if n.startswith("selftest.")]))
-        self.assertEqual(len([n for n in unlisted if n.startswith("selftest.")]), 15)
+        self.assertEqual(len([n for n in unlisted if n.startswith("selftest.")]), 16)
         self.assertEqual({name: c.internal for name, c in commands.items() if c.internal},
                          {"set.land": "land", "set.reach": "land", "release.land-copy": "land", "lab.turn": "plan.run"})
 

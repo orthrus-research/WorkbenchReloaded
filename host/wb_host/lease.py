@@ -4,6 +4,10 @@
 - Checks take the lock and release it at once: a held lease refuses them, so they know it is held.
 - Workbench takes its turn as the lane ``workbench`` in the coordination folder, with the queue's rule:
   the lease must have been free for the cooldown, and no live lane may be running or have waited longer.
+- The cooldown is ``COOLDOWN``. It is ``CLEAN_COOLDOWN`` when the last holder released the lease after a clean end
+  (``clean`` in the owner it leaves), the next taker claims no quiet, and the graphics card's memory is back to what
+  it was when that holder took the lease. Without all three (a crash, a kill, memory that cannot be read or is not
+  back) it is ``COOLDOWN``, and never longer.
 - Launchers under a Workbench job join the held lease through WB_TURN_TOKEN (the owner's turnToken), or through
   their own variable names listed in ``[runner] token_env``.
 - Any command takes a turn as a lane of its own (``turn``, ``wb gpu run``): one lane file per taker, served in
@@ -37,6 +41,9 @@ from pathlib import Path
 TOKEN_ENV = "WB_TURN_TOKEN"
 LANE_ENV = "WB_TURN_LANE"
 COOLDOWN = 15.0
+CLEAN_COOLDOWN = 2.0  # after a clean end, once the video memory is back; never before a quiet taker
+MEMORY_SLACK = 256  # MiB a card may hold beyond what it held before the last game and still count as back
+MEMORY_TIMEOUT = 2.0
 PASS_AFTER = 600.0
 LIVE_FOR = 300.0
 POLL = 5.0
@@ -100,7 +107,9 @@ def owner(path: Path) -> dict | None:
 
 
 class Lease:
-    def __init__(self, path: Path, owner_info: dict):
+    def __init__(self, path: Path, owner_info: dict, after: dict | None = None):
+        """Takes the lock or raises OSError. ``after`` is the owner record the taker's look was based on: when
+        another holder has come and gone since, the lease is refused too, for its cooldown starts again."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Group read-write: on a shared machine every GPU user opens this one lock, and its folder (setgid, the
@@ -115,6 +124,8 @@ class Lease:
                 self.stream.write(b" ")
             self.stream.seek(0)
             fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if after is not None and (owner(self.path) or {}) != after:
+                raise BlockingIOError("another holder had the lease since the last look")
         except OSError:
             self.stream.close()
             raise
@@ -123,12 +134,15 @@ class Lease:
         self.stream.write(json.dumps(owner_info).encode("utf-8"))
         self.stream.truncate()
 
-    def close(self):
+    def close(self, clean: bool = False):
+        """Releases the lease. ``clean`` says that what ran under it ended by itself and in order, or that nothing
+        ran: the next taker may then wait the short cooldown. A holder that dies says nothing, which is not clean."""
         if self.stream.closed:
             return
         try:
             self.stream.seek(1)
-            self.stream.write(json.dumps(dict(self.owner, releasedUtc=stamp())).encode("utf-8"))
+            left = dict(self.owner, releasedUtc=stamp(), **({"clean": True} if clean else {}))
+            self.stream.write(json.dumps(left).encode("utf-8"))
             self.stream.truncate()
         except OSError:
             pass
@@ -222,6 +236,13 @@ def live(entry: dict, at: float) -> bool:
     return beat is not None and at - beat < LIVE_FOR and holder_alive(entry)
 
 
+def waiting(coordination: Path | None, lane: str) -> list[str]:
+    """What the takers that wait for the lease run now, beside ``lane``: each one's note, else its lane's name."""
+    at = time.time()
+    return [str(entry.get("note") or name) for name, entry in sorted(entries(coordination).items())
+            if name != lane and entry.get("state") == "waiting" and live(entry, at)]
+
+
 def clear_gone(coordination: Path | None, log=None) -> list[dict]:
     """Clears every lane marked running whose holder is gone (its pid is not alive, or is another process now, by
     the start time it recorded): the OS released the lease's lock when that process ended, so only the lane file was
@@ -291,10 +312,81 @@ def _host_jobs(pid) -> set[str]:
     return jobs
 
 
-def may_take(lane: str, mine: float, lanes: dict[str, dict], free_for: float, at: float) -> tuple[bool, str]:
-    if free_for < COOLDOWN:
+def video_memory() -> list[int] | None:
+    """The memory in use on each graphics card, in MiB, or None when it cannot be read."""
+    try:
+        asked = subprocess.Popen(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    try:
+        used = [int(line) for line in asked.communicate(timeout=MEMORY_TIMEOUT)[0].split()]
+    except subprocess.TimeoutExpired:
+        asked.kill()  # not waited for: one that hangs in the driver does not end at once, and a taker must not hang too
+        asked.stdout.close()
+        return None
+    except ValueError:  # a card that says "[N/A]"
+        return None
+    return used if asked.returncode == 0 and used else None
+
+
+def memory_back(before, now) -> bool:
+    """Whether every card is back to what it held ``before`` the last game; False when either is not known."""
+    return (isinstance(before, list) and bool(before) and now is not None and len(before) == len(now)
+            and all(isinstance(b, int) and n <= b + MEMORY_SLACK for b, n in zip(before, now)))
+
+
+def cooldown(last: dict, quiet: bool) -> float:
+    """How long the lease must have been free after the owner record ``last``."""
+    return COOLDOWN if quiet or last.get("clean") is not True else min(CLEAN_COOLDOWN, COOLDOWN)
+
+
+class Seen:
+    """What one waiter saw of the lease between its looks: when it last was held, and since when it has been free after
+    the holder it follows now."""
+
+    def __init__(self):
+        self.held_at, self.free_at, self.after = 0.0, None, None
+
+    def held(self, at: float):
+        self.held_at, self.free_at = at, None
+
+    def free(self, at: float, last: dict):
+        if self.free_at is None or last != self.after:  # another holder came and went between two looks
+            self.free_at, self.after = at, last
+
+
+def look(lock: Path, coordination: Path | None, lane: str, mine: float, *, quiet: bool, seen: Seen,
+         at: float) -> tuple[bool, str, dict, list[int] | None, float]:
+    """A waiter's look at a lease nobody holds: whether it is its turn, why (not), the owner record that rests on,
+    the video memory to record as the state before its game, and how long to wait before the next look at most.
+    ``seen`` is what this waiter saw at its looks, this one included."""
+    last = owner(lock) or {}
+    seen.free(at, last)
+    since = free_since(lock, coordination)
+    if last and not last.get("releasedUtc"):
+        since = max(since or 0, seen.free_at)  # its holder died: when is not known, only that it was before this look
+    free_for = float("inf") if since is None else max(0.0, at - max(since, seen.held_at))
+    again = 1.0 if free_for < COOLDOWN else float("inf")
+    ok, why = may_take(lane, mine, entries(coordination), free_for, at, cooldown(last, quiet))
+    if not ok:
+        return False, why, last, None, again
+    memory = video_memory()
+    if free_for >= COOLDOWN:
+        return True, why, last, memory, again
+    if not memory_back(last.get("memory"), memory):
+        return False, f"lease free; its video memory is not back, waiting {COOLDOWN:.0f} s at most", last, None, again
+    # What the last game has not given back yet must not count as the state before the next one.
+    return True, why, last, [min(pair) for pair in zip(last["memory"], memory)], again
+
+
+def may_take(lane: str, mine: float, lanes: dict[str, dict], free_for: float, at: float,
+             wait: float | None = None) -> tuple[bool, str]:
+    """The queue's rule. ``wait`` is the cooldown that applies (``COOLDOWN`` when None)."""
+    wait = COOLDOWN if wait is None else wait
+    if free_for < wait:
         # one reason for the whole cooldown, so a waiter says it once per hand-over, not once a second
-        return False, f"lease free; waiting out its {COOLDOWN:.0f} s cooldown"
+        return False, f"lease free; waiting out its {wait:.0f} s cooldown"
     lenders = {name: parse(entry.get("waiting_since")) for name, entry in lanes.items()
                if lane in (entry.get("lends_to") or []) and str(entry.get("state", "")).startswith("waiting")
                and live(entry, at)}
@@ -316,7 +408,8 @@ def acquire(lock: Path, coordination: Path | None, *, note: str, job: str, cance
             since: float | None = None, lends=None) -> tuple[Lease, Lane, str]:
     """Waits for Workbench's turn and takes the lease; returns the lease, the lane and the turn token. ``quiet`` is
     recorded in the lane and the lease's owner, as ``turn`` records it, so ``wb gpu`` shows a quiet holder: the quiet
-    itself is the scheduler's to give (a quiet claim), never the lease's.
+    itself is the scheduler's to give (a quiet claim), never the lease's. A quiet taker always waits the whole
+    ``COOLDOWN``.
 
     ``since`` is the place in the queue of a taker that waited before (now, when None). ``lends``, asked at every look
     with the lane that holds the lease now (None while it is free), answers the lanes that go first: the lease is
@@ -326,10 +419,10 @@ def acquire(lock: Path, coordination: Path | None, *, note: str, job: str, cance
     lane.publish(state="waiting", waiting_since=stamp(mine), note=note, job=job, quiet=bool(quiet))
     lane.start_heartbeat()
     reason = None
-    held_seen = None
+    seen = Seen()
     try:
         while not cancelled.is_set():
-            at = time.time()
+            at, again = time.time(), poll
             clear_gone(coordination, report)
             holder = (owner(lock) or {}) if occupied(lock) else None
             lent = []
@@ -339,36 +432,37 @@ def acquire(lock: Path, coordination: Path | None, *, note: str, job: str, cance
                 if lent != (lane.entry.get("lends_to") or []):
                     lane.publish(lends_to=lent)
             if holder is not None:
-                held_seen = at
+                seen.held(at)
                 why = f"held by {holder.get('lane') or holder.get('name') or 'another job'}"
             elif lent:
+                seen.free(at, owner(lock) or {})
                 why = f"{', '.join(lent)} goes first"
             else:
-                since = free_since(lock, coordination)
-                free_for = float("inf") if since is None else max(0.0, at - max(since, held_seen or 0))
-                ok, why = may_take(lane_name, mine, entries(coordination), free_for, at)
+                ok, why, last, memory, again = look(lock, coordination, lane_name, mine, quiet=quiet, seen=seen, at=at)
                 if ok:
                     token = uuid.uuid4().hex
                     try:
                         lease = Lease(lock, {"pid": os.getpid(), "lane": lane_name, "turnToken": token, "note": note,
-                                             "job": job, "quiet": bool(quiet), "startedUtc": stamp()})
+                                             "job": job, "quiet": bool(quiet), "memory": memory,
+                                             "startedUtc": stamp()}, after=last)
                         lane.publish(state="running", startedUtc=stamp())
                         return lease, lane, token
                     except OSError:
-                        held_seen = time.time()
+                        seen.held(time.time())
                         why = "another job took the lease first"
             if why != reason and report:
                 report(why)
             reason = why
-            cancelled.wait(poll)
+            cancelled.wait(min(poll, again))
         raise InterruptedError("cancelled while waiting for the lease")
     except BaseException:
         lane.close()
         raise
 
 
-def release(lease: Lease, lane: Lane, coordination: Path | None):
-    lease.close()
+def release(lease: Lease, lane: Lane, coordination: Path | None, clean: bool = False):
+    """Releases the lease and the lane; ``clean`` as in ``Lease.close``."""
+    lease.close(clean)
     if coordination:
         try:
             (Path(coordination) / "last-release.json").write_text(json.dumps({"utc": stamp(), "lane": lane.name}),
@@ -545,34 +639,33 @@ def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note:
                 log(f"{stamp()} heartbeat write failed: {error}")
     threading.Thread(target=beat, daemon=True).start()
     log(f"{stamp()} queued {lane} (waiting since {entry['waiting_since']})")
-    held, reason, held_seen = None, None, None
+    held, reason, seen, clean = None, None, Seen(), False
     try:
         while held is None:
             if cancelled.is_set():
                 raise InterruptedError("cancelled while waiting for the lease")
-            at = time.time()
+            at, again = time.time(), POLL if poll is None else poll
             clear_gone(coordination, lambda line: log(f"{stamp()} {line}"))
             if occupied(lock):
-                held_seen = at
+                seen.held(at)
                 holder = owner(lock) or {}
                 why = f"lease held by {holder.get('lane') or holder.get('name') or 'another job'}"
             else:
-                since = free_since(lock, coordination)
-                free_for = float("inf") if since is None else max(0.0, at - max(since, held_seen or 0))
-                ok, why = may_take(lane, mine, entries(coordination), free_for, at)
+                ok, why, last, memory, again = look(lock, coordination, lane, mine, quiet=quiet, seen=seen, at=at)
                 if ok:
                     token = uuid.uuid4().hex
                     try:
                         held = Lease(lock, {"pid": os.getpid(), "name": f"turn-{lane}", "lane": lane, "turnToken": token,
-                                            "note": note, "quiet": bool(quiet), "limit": limit, "startedUtc": stamp()})
+                                            "note": note, "quiet": bool(quiet), "limit": limit, "memory": memory,
+                                            "startedUtc": stamp()}, after=last)
                         break
                     except OSError:
-                        held_seen = time.time()
+                        seen.held(time.time())
                         why = "another taker took the lease first"
             if why != reason:
                 log(f"{stamp()} waiting: {why}")
                 reason = why
-            cancelled.wait(POLL if poll is None else poll)
+            cancelled.wait(min(POLL if poll is None else poll, again))
         publish(state="running", startedUtc=stamp())
         log(f"{stamp()} running {lane}: {' '.join(command)}")
         env = dict(os.environ, **(extra_env or {}))
@@ -586,6 +679,7 @@ def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note:
             return 127
         try:
             code = process.wait(timeout=limit)
+            clean = code == 0
         except subprocess.TimeoutExpired:
             log(f"{stamp()} the turn passed its {limit:.0f} s limit; stopping its command")
             stop_tree(process)
@@ -599,7 +693,7 @@ def turn(lock: Path, coordination: Path, lane: str, command: list[str], *, note:
     finally:
         stop.set()
         if held is not None:
-            held.close()
+            held.close(clean)
             write_entry(Path(coordination) / "last-release.json", {"utc": stamp(), "lane": lane})
             log(f"{stamp()} released the lease")
         publish(state="idle", waiting_since=None, **({"releasedUtc": stamp()} if held is not None else {}))

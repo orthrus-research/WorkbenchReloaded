@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .service import Entry
 
 LOCAL_MACHINES = {"container", "host"}  # one physical machine; a rental is another
+PASS_RETRY = 5.0  # seconds a loop of the daemon waits after a pass that failed
 
 
 class _Condition(threading.Condition):
@@ -63,6 +64,7 @@ class Running:
     process: subprocess.Popen | None = None
     host_run: str | None = None
     cancel_requested: float | None = None
+    cancel_passed: bool = False  # its host run was told
     thread: threading.Thread | None = None
 
 
@@ -337,11 +339,22 @@ class Scheduling:
                 self.cond.changed = False
                 if self.stopping.is_set():
                     return
-            snapshot = self._snapshot()  # the database reads and the sizing, outside the lock
-            with self.cond:
-                if self.stopping.is_set():
-                    return
+            self._guarded("dispatch", self._dispatch_pass)
+
+    def _dispatch_pass(self):
+        snapshot = self._snapshot()  # the database reads and the sizing, outside the lock
+        with self.cond:
+            if not self.stopping.is_set():
                 self._dispatch_once(snapshot)
+
+    def _guarded(self, name: str, once, *args):
+        """One pass of a loop that lasts as long as the daemon: a pass that fails (nothing can be stored on a full disk)
+        is logged, and the next one comes after a pause."""
+        try:
+            once(*args)
+        except Exception as error:  # noqa: BLE001
+            self.hub.error(f"{name}: a pass failed: {type(error).__name__}: {error}")
+            self.stopping.wait(PASS_RETRY)
 
     def _dispatch_once(self, snapshot: dict | None = None):
         """One pass over the queue (under self.cond): start what fits, record why the rest waits. ``snapshot`` is
@@ -409,7 +422,11 @@ class Scheduling:
             self.running[job] = running
             running.thread = threading.Thread(target=self._then_release, args=(self._run_job, job, entry, running),
                                               name=f"job-{job}", daemon=True)
-            running.thread.start()
+            try:
+                running.thread.start()
+            except RuntimeError:  # no thread to be had: it holds nothing and stays queued
+                del self.running[job]
+                raise
         self._check_stalled(queued, started, lineage)
 
     def _check_stalled(self, queued: int, started: int, lineage: dict | None = None):

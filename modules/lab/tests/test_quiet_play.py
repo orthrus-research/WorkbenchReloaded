@@ -214,8 +214,9 @@ class QuietPlay(unittest.TestCase):
 
     # --- the fault, through wb play's own session
 
-    def session(self, beat, name: str, run):
-        """``wb play --measure``'s session (play._session) with no instance built and ``run`` for the game."""
+    def session(self, beat, name: str, run, result: dict | None = None, kind: str = "measure", desktop: str = "",
+                doc: dict | None = None, **args):
+        """A play's session (play._session), a ``--measure``'s when nothing else is asked, with no instance built and ``run`` for the game."""
         from wb_lab import instance as instances
         from wb_lab import run as runs
         folder = self.root / name
@@ -223,19 +224,107 @@ class QuietPlay(unittest.TestCase):
         host = SimpleNamespace(lease=lease, lock=self.lock, coordination=self.lanes, aliases={"token": [], "lane": []},
                                context=lambda *a, **k: None)
         ctx = SimpleNamespace(outcome="ok", finding=lambda text: None)
-        params = {"desktop": "", "kind": "measure"}
+        params = {"desktop": desktop, "kind": kind}
 
-        def game(*_, **__):
+        def game(*_, **given):
+            self.given = given
             run()
             (folder / runs.SESSION).write_text(json.dumps({"timings": {}, "state": "ok", "evidence": True}))
-            return {"folder": str(folder)}
+            return {"folder": str(folder), **(result or {})}
         with mock.patch.object(instances, "_lab_root", return_value=self.root), \
                 mock.patch.object(instances, "build", return_value={"built": False, "reused": True, "template": "t"}), \
                 mock.patch.object(runs, "sessions_root", return_value=self.root), \
                 mock.patch.object(runs, "run", game), contextlib.redirect_stdout(io.StringIO()):
-            return play._session(SimpleNamespace(configure=None), host, ctx, beat.id, Path("launch.json"), name,
-                                 {"project": "riven", "launch": "default"}, "measure", name, params, {}, folder,
+            return play._session(SimpleNamespace(configure=None, **args), host, ctx, beat.id, Path("launch.json"), name,
+                                 {"project": "riven", "launch": "default", **(doc or {})}, kind, name, params, {}, folder,
                                  time.monotonic(), beat)
+
+    def test_a_play_says_whether_its_game_ended_in_order_when_it_releases_the_lease(self):
+        for name, result, clean in (("clean", {"clean_exit": True}, True), ("killed", {"clean_exit": False}, None),
+                                    ("silent", {}, None)):
+            beat = self.beat(f"p_{name}")
+            self.assertEqual(self.session(beat, name, lambda: None, result), 0)
+            beat.end(0)
+            self.assertEqual(lease.owner(self.lock).get("clean"), clean, name)
+
+    def test_a_driver_claims_a_quiet_machine_unless_its_launch_declares_it_functional(self):
+        """A driver that says nothing is a measurement; one declared functional plays while jobs run."""
+        entry = {"command": ["x"]}
+        for name, driver, quiet in (("undeclared", entry, True), ("functional", {**entry, "functional": True}, False),
+                                    ("timed", {**entry, "functional": False}, True), ("absent", None, True)):
+            with self.subTest(driver=name):
+                self.daemon.log.clear()
+                self.daemon.jobs = set() if quiet else {"j_LONG"}  # a claim would wait for this job for ever
+                beat = self.beat(f"p_{name}")
+                played = []
+                doc = {"drivers": {"proof": driver} if driver else {}}
+                self.assertEqual(self.session(beat, name, lambda: played.append(
+                    (lease.owner(self.lock)["lane"], bool(self.daemon.claims[beat.id]["granted"]))), kind="driver",
+                    doc=doc, driver="proof"), 0)
+                beat.end(0)
+                self.assertEqual(played, [(f"play-{name}", quiet)])  # both play under the lease
+                self.assertEqual(("claimed", beat.id) in self.daemon.log, quiet)
+                record = json.loads((self.root / name / "session.json").read_text())
+                self.assertEqual("quiet" in record, quiet)
+
+    def test_a_driver_play_without_a_daemon_is_refused_unless_it_is_declared_functional(self):
+        launch = self.root / "launch.json"
+        for functional, code in ((False, 3), (True, 0)):
+            launch.write_text(json.dumps({"project": "riven", "launch": "default", "drivers": {
+                "proof": {"command": ["x"], "functional": functional}}}))
+            args = SimpleNamespace(from_file=str(launch), driver="proof", measure=False, tour=None, name="n", jvm=[],
+                                   edit=[], window="", debug="", fresh_world=False, no_rebuild=False)
+            host = SimpleNamespace(context=lambda *a, **k: None, lab_home=self.root)
+            from wb_lab import instance as instances
+            with self.subTest(functional=functional), mock.patch.object(play, "driver_root", return_value=self.root), \
+                    mock.patch.object(play, "replay_root", return_value=None), \
+                    mock.patch.object(instances, "_lab_root", return_value=self.root), \
+                    mock.patch.object(play, "_session", return_value=0) as session:
+                self.assertEqual(play._play(args, host, 0.0, "s", "p_s", self.root, {}, {}, {},
+                                            SimpleNamespace(known=False)), code)
+                self.assertEqual(session.called, functional)
+        self.assertIn("cannot claim a quiet machine: the daemon is not reachable (wb up)", self.said.getvalue())
+        self.assertIn("this play is not listed in wb jobs", self.said.getvalue())
+
+    def test_only_an_open_session_no_person_can_be_at_is_told_who_waits_for_the_lease(self):
+        """The same play keeps the card on the person's own desktop, with a terminal, and as any other kind."""
+        for number, (kind, desktop, terminal, told) in enumerate((
+                ("open", "hidden", False, True), ("open", "hidden", True, False), ("open", "", False, False),
+                ("tour", "hidden", False, False), ("measure", "hidden", False, False))):
+            with self.subTest(kind=kind, desktop=desktop, terminal=terminal), \
+                    mock.patch.object(play, "attended", return_value=terminal):
+                name = f"told{number}"
+                beat = self.beat(f"p_{name}")
+                asked = []
+
+                def game():
+                    if "waiting" in self.given:
+                        over = threading.Event()
+                        with contextlib.suppress(InterruptedError):
+                            waits = threading.Thread(target=lambda: self.waits(over), daemon=True)
+                            waits.start()
+                            until(lambda: self.state("later").get("state") == "waiting")
+                            asked.extend(self.given["waiting"]())  # the other's note, never this play's own lane
+                            over.set()
+                            waits.join(10)
+                            asked.append(self.given["waiting"]())
+                self.assertEqual(self.session(beat, name, game, kind=kind, desktop=desktop), 0)
+                beat.end(0)
+                self.assertEqual("waiting" in self.given, told)
+                self.assertEqual(asked, ["the later play", []] if told else [])
+
+    def waits(self, over):
+        with contextlib.suppress(InterruptedError):
+            lease.acquire(self.lock, self.lanes, note="the later play", job="p_later", cancelled=over,
+                          lane_name="later", poll=0.05)
+
+    def test_a_play_with_any_terminal_may_have_a_person_at_it(self):
+        no, yes = SimpleNamespace(isatty=lambda: False), SimpleNamespace(isatty=lambda: True)
+        for streams, person in (((no, no, no), False), ((yes, no, no), True), ((no, no, yes), True),
+                                ((None, no, no), True)):  # a stream that cannot be asked
+            with mock.patch.multiple(sys, stdin=streams[0], stdout=streams[1], stderr=streams[2]):
+                found = play.attended()
+            self.assertIs(found, person)
 
     def test_no_job_is_held_up_while_ordinary_plays_have_the_lease(self):
         played: list = []

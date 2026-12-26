@@ -9,9 +9,10 @@ Workbench with tools of its own and need not compose command lines. It is ten to
   description and the start skill all name). An answer is the few lines `wb job` prints; `detail="full"` gives the
   whole envelope.
 - **Each session is its own caller.** Jobs the server submits carry the caller `mcp:<client>:<session>`: the
-  client's name, and `WB_SESSION` when the client's environment sets it, else the variable `[mcp] session_env`
-  in machine config names (a client that already gives each session its own variable; none by default), else the
-  server's process id.
+  client's name (`client` when it gives none a caller can carry), and `WB_SESSION` when the client's environment
+  sets it, else the variable `[mcp] session_env` in machine config names (a client that already gives each session
+  its own variable; none by default), else the server's process id and start time. A session of more than 40
+  characters is cut and ends in a digest of the whole.
   `jobs(mine=true)`, `job()` with no id, and a Set label a `cli` verb writes are that session's alone, not every
   session of the same client's; with the process id, a reconnect starts a fresh caller. `status()` names the caller
   and the release this server runs.

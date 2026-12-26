@@ -87,6 +87,8 @@ SKILLS_TTL_MS = 60_000       # a deploy can change a skill's files under a runni
 TEXT_LIMIT = 24_000          # the most characters one tool answer carries
 POLL_S = 15                  # one long poll of a job, between looks at a cancellation
 CLIENT_LIMIT_S = 600         # how long a client lets one tool call run by default, unless MCP_TOOL_TIMEOUT says otherwise
+NAMELESS = "client"          # the caller's client part when the client gives no name a caller can carry
+STARTED = int(time.time())   # with the process id, what tells this server from a later one given the same id
 MARGIN_S = 60                # a call answers this long before the client would give up on it
 WAIT_S = 120
 CLI_S, CLI_MOST_S = 3600, 14_400   # a cli verb's own limit: past it the verb is stopped (Ctrl+C, then killed)
@@ -416,7 +418,7 @@ TOOLS = [
            "limit": {"type": "integer", "description": "how many (default 15)"},
            "mine": {"type": "boolean", "description": "only what this session started: its caller, "
                     "mcp:<client>:<session> (the session is WB_SESSION, else the variable [mcp] session_env names, "
-                    "else this server's pid), which status() names"},
+                    "else this server's pid and start time), which status() names"},
            "all": {"type": "boolean", "description": "every job on a line of its own, idle rounds too"}},
           **_READ),
     _tool("logs", "Read log lines",
@@ -1440,34 +1442,43 @@ def _failure(ident, code: int, message: str, data=None) -> dict:
 
 def _name_caller(client):
     """Jobs this server submits carry its own caller, ``mcp:<client>:<session>``: the client's name and a session
-    that is this connection's alone (``session_id``), so that one session's jobs are not another's. A caller set
-    outside is kept."""
+    that is this connection's alone (``session_id``), so that one session's jobs are not another's. A client with
+    no name, or none a caller can carry, is ``client`` until it gives one. A caller set outside is kept."""
     name = client.get("name") if isinstance(client, dict) else None
-    if isinstance(name, str) and os.environ.get("WB_CALLER", "mcp") == "mcp":
-        label = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:32]
-        if label:
-            os.environ["WB_CALLER"] = f"mcp:{label}:{session_id()}"
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:32] if isinstance(name, str) else ""
+    caller = os.environ.get("WB_CALLER", "mcp")
+    if caller == "mcp":
+        os.environ["WB_CALLER"] = f"mcp:{label or NAMELESS}:{session_id()}"
+    elif label and caller.startswith(f"mcp:{NAMELESS}:"):
+        os.environ["WB_CALLER"] = f"mcp:{label}:{caller.split(':', 2)[2]}"
 
 
 def _session_caller(handover: dict | None):
     """A server that takes over from a release before callers had a session keeps that release's caller, named
-    ``mcp:<client>``, shared by every session of the client: it is given this one's."""
+    ``mcp:<client>``, shared by every session of the client, or ``mcp`` alone, shared by every client without a
+    usable name: it is given this one's."""
     named = os.environ.get("WB_CALLER", "")
-    if handover is not None and re.fullmatch(r"mcp:[A-Za-z0-9._-]+", named):
+    if handover is not None and named == "mcp":
+        _name_caller(None)
+    elif handover is not None and re.fullmatch(r"mcp:[A-Za-z0-9._-]+", named):
         os.environ["WB_CALLER"] = f"{named[:36]}:{session_id()}"
 
 
 def session_id() -> str:
     """What tells this connection from every other: WB_SESSION when the client's environment sets it, else the
     variable machine config names in ``[mcp] session_env`` when that is set (either holds through a reconnect), else
-    this server's process id (it holds through a swap onto a new release, not through a reconnect)."""
+    this server's process id and start time (the caller made of them holds through a swap onto a new release, not
+    through a reconnect). A session of more than 40 characters is cut and ends in a digest of the whole."""
     def clean(value: str) -> str:
-        return re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")[:40]
+        kept = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")
+        if len(kept) <= 40:
+            return kept
+        return f"{kept[:27]}-{hashlib.sha256(value.encode('utf-8', 'surrogateescape')).hexdigest()[:12]}"
     named = clean(os.environ.get("WB_SESSION", ""))
     if not named:
         variable = _session_env()
         named = clean(os.environ.get(variable, "")) if variable else ""
-    return named or str(os.getpid())
+    return named or f"{os.getpid()}-{STARTED:x}"
 
 
 def _session_env() -> str:

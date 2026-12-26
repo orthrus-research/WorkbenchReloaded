@@ -490,8 +490,12 @@ def working_tree(repo: Path, exclude: Path | None = None, environ: Any = None) -
     with tempfile.TemporaryDirectory() as scratch:
         scratch_index = Path(scratch) / "index"
         if index.is_file():
+            written = index.stat()  # before the read: an index replaced in between only makes git read more
             # The copy keeps the index's file stamps, so only changed files are read again.
             shutil.copyfile(index, scratch_index)
+            # Git reads a file no older than the index, in case it was edited in the same tick; a younger copy
+            # would hide such an edit.
+            os.utime(scratch_index, ns=(written.st_atime_ns, written.st_mtime_ns))
         pathspec = ["--", "."]
         if exclude is not None and exclude.resolve().is_relative_to(repo.resolve()):
             relative = exclude.resolve().relative_to(repo.resolve()).as_posix()
