@@ -1,0 +1,275 @@
+[module]
+name = "ci"
+version = "0.1.0"
+summary = "Run a project's checks, gate pushes on them, and keep commits clean."
+uses = ["build", "content", "lab"]  # imports their code as a library; activation is requires.module
+
+[config]
+projects_root = { type = "string", default = "", summary = "the host folder relative project repos are under (a shared config names repos relatively)" }
+jdk = { type = "string", default = "26", summary = "the JDK major a project's jobs get as JAVA_HOME unless the project names another" }
+excludes = { type = "list", items = "string", default = [], summary = "ignore patterns a working-tree run applies, standing in for the host's own excludes file" }
+tool_env = { type = "object", entries = "string", default = {}, summary = "environment for ci.scrub, the absorbed tool: e.g. ORTHRUS_SCRUB_TERMS_FILE and ORTHRUS_SCRUB_RULES_FILE, a private terms file and rules file kept in the machine's config folder (in the container under /run/wb/config, also reached as /etc/wb), never in a repository" }
+git_config = { type = "object", default = {}, summary = "the host's system and global git settings a working-tree run applies, by key (core.autocrlf, ...), for a container that cannot read them; the repository's own config still wins. Empty: git's own config" }
+workdir = { type = "string", default = "", summary = "where clean trees are built; empty: <state>/ci/trees" }
+records = { type = "string", default = "", summary = "CI's records: <out>/ci/records, given by the daemon from [paths] out (a config that sets the key is refused at load); <state>/ci/records without [paths] out" }
+gradle_home = { type = "string", default = "", summary = "a Gradle home that survives the container, whose init.d serves toolchain's rescue repository and substitutions to every build (written each run); empty: <state>/cache/gradle" }
+store = { type = "string", default = "", summary = "the Store (what producing jobs built, by SHA-256 and by project and tree): <out>/store, given by the daemon from [paths] out (a config that sets the key is refused at load); <state>/store without [paths] out" }
+store_hosts = { type = "list", items = "string", default = [], summary = "the hosts a URL the Set names may be fetched from (platform JDKs, Gradle, third-party files); a URL on any other host is refused" }
+pin_cache = { type = "string", default = "", summary = "the pin cache (pinned files by SHA-256, WB_PIN_CACHE in every job): <out>/cache/pins, given by the daemon from [paths] out (a config that sets the key is refused at load); <state>/cache/pins without [paths] out" }
+python_cache = { type = "string", default = "", summary = "where projects' Python environments are cached by requirements; empty: <state>/cache/python" }
+sandbox_hosts = { type = "list", items = "string", default = [".gradle.org", "repo.maven.apache.org", "repo1.maven.org", "maven.cleanroommc.com", "maven.minecraftforge.net", "download.eclipse.org", "libraries.minecraft.net", ".mojang.com", "resources.download.minecraft.net", "pypi.org", "files.pythonhosted.org", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"], summary = "the only hosts a sandboxed run (ci.sandbox-run) may reach, through its egress proxy: a name, or .example.org for a domain and its subdomains; a name that resolves to an address that is not public is refused as well" }
+sandbox_image = { type = "string", default = "", summary = "the image ci.sandbox-run runs commits in; empty: the image Workbench's daemon runs" }
+sandbox_root = { type = "string", default = "", summary = "where ci.sandbox-run keeps its mirrors, work folders, logs and verdicts, apart from the Store and CI's records; empty: <state>/ci/sandbox" }
+landers = { type = "list", items = "string", default = [], summary = "who may run wb land on this machine, by the name lander_command prints (read by the host CLI, and by set.land for the caller it is sent); a dry landing is open to anyone; empty: anyone" }
+lander_command = { type = "list", items = "string", default = [], summary = "the command, as a list of words, that prints the caller's name on its first line; failing or silent: the landing is refused" }
+landing_user = { type = "string", default = "lander", summary = "the forge account a landing pushes as (the forge reads the token, not the name)" }
+landing_token_file = { type = "string", default = "", summary = "the landing account's token, one line, mode 600: every push and forge call of a landing carries it, never the caller's own credential; empty: the caller's own" }
+
+[config.projects]
+type = "object"
+default = {}
+summary = "the projects ci runs, by name, each a table of the keys below; an unknown key is refused at load"
+
+[config.projects.entries]
+type = "object"
+
+[config.projects.entries.fields]
+repo = { type = "string", optional = true, summary = "its checkout as the host names it, under a configured root (only ever read); relative: under projects_root" }
+config = { type = "string", optional = true, summary = "its checks file in the tree, named outright (default: project.toml)" }
+jdk = { type = "string", optional = true, summary = "the JDK major its jobs get as JAVA_HOME (default: [modules.ci] jdk); empty: none" }
+env = { type = "object", entries = "string", optional = true, summary = "more environment for every job, by variable" }
+python = { type = "list", items = "string", optional = true, summary = "its jobs' {python}: an environment built from these requirements files (default: project.toml's [project] python)" }
+gate = { type = "bool", optional = true, summary = "false: its pushes are only scrubbed, never refused for a missing pass" }
+root = { type = "string", optional = true, pattern = "^[0-9a-f]{40}$", summary = "the first commit of its history, once a new history (a squash onto a new root) replaced an older one: the pre-push hook refuses, to any remote, every pushed commit that does not descend from it or that reaches another root, and every push from a repository that lacks it" }
+sandbox_hosts = { type = "list", items = "string", optional = true, summary = "more hosts its sandboxed runs may reach beyond [modules.ci] sandbox_hosts: the repositories its own build fetches from" }
+
+[[command]]
+name = "run"
+summary = "Run a project's checks by name (default: its gate list) from a clean clone, keeping the records in Workbench; their Gradle builds get toolchain's rescue repository. A checks file in the engine's own format, named by the project's config, has its other repositories cloned at their pins."
+handler = "wb_ci.commands:run"
+requires = { binary = ["git"], module = ["toolchain"] }
+# Two checks of one project run side by side: each has its own clone, run folder and records, and the Store index,
+# the input cache and the Python environments are safe to write at once. Only two runs of one commit wait for each
+# other, so the second reuses the first's passes instead of building the same tree twice. The memory a run reserves
+# is read from the jobs file it will run (wb_ci/reserve.py): [project] reserve, else its largest single claim; 8 GB
+# when that file cannot be read.
+resources = { cpu = 4, mem_gb = 8, mem_from = "wb_ci.reserve:mem_gb", locks = ["ci:{project}@{commit}"] }
+timeout = "3h"
+params.project = { type = "string", summary = "a name under [modules.ci.projects]" }
+params.commit = { type = "string", default = "HEAD", summary = "the commit to run; worktree: the checkout's working tree as it would be committed" }
+params.checks = { type = "list", items = "string", default = [], summary = "the checks to run, by name (all names every check); empty: the gate list. A checks file in the engine's own format takes its workflows' and jobs' names here too" }
+params.if_needed = { type = "bool", default = true, summary = "skip jobs that already passed for these trees" }
+params.keep_going = { type = "bool", default = false }
+params.keep = { type = "bool", default = false, summary = "keep the clean trees after the run" }
+params.checkout = { type = "path.in", optional = true, digest = "git", summary = "with commit=worktree: another checkout of the project's repository (a linked worktree) whose working tree to run" }
+params.dry_run = { type = "bool", default = false }
+params.stand_ins = { type = "object", default = {}, summary = "{project: tree}: stand-ins, each project's files as CI built them for that tree (or for a key a build against stand-ins is kept under); a run with stand-ins records no pass, and keeps what it builds under its tree and these keys" }
+params.set = { type = "string", default = "", summary = "the Set revision {gradle} builds against (the worktree's .set); empty: the head wb last exported" }
+params.cold = { type = "bool", default = false, summary = "build every job again: no earlier pass, input cache or Gradle build cache stands in (store.verify's rebuild)" }
+result.commit = { type = "string" }
+result.passed = { type = "list" }
+result.failed = { type = "list" }
+
+[[command]]
+name = "host-run"
+summary = "Run a project's host checks (on = \"host\", gpu = true) natively from a clean clone of its commit, only for a project in [lab] trusted: the gpu checks under one turn of the GPU lease, which their steps join; the records go where ci.run keeps them, and each pass into the Store under its key."
+handler = "wb_ci.host:host_run"
+runs_on = ["host"]
+requires = { binary = ["git"] }
+resources = { cpu = 1 }
+timeout = "3h"
+params.project = { type = "string", summary = "a name under [modules.ci.projects], listed in [lab] trusted" }
+params.checks = { type = "list", items = "string", summary = "the host checks to run, by name (wb check splits them out of what it is asked)" }
+params.commit = { type = "string", default = "HEAD", summary = "the commit to run; worktree: the checkout's working tree as it would be committed" }
+params.if_needed = { type = "bool", default = true, summary = "skip checks that already passed for these trees" }
+params.keep_going = { type = "bool", default = false }
+params.cold = { type = "bool", default = false, summary = "run every check again: no earlier pass, input cache or Gradle build cache stands in, as for ci.run" }
+params.keep = { type = "bool", default = false, summary = "keep the clean tree after the run" }
+params.dry_run = { type = "bool", default = false }
+params.checkout = { type = "path.in", optional = true, digest = "git", summary = "with commit=worktree: another checkout of the project's repository (a linked worktree) whose working tree to run" }
+params.set = { type = "string", default = "", summary = "the Set revision {gradle} builds against; empty: the head wb last exported" }
+params.stand_ins = { type = "object", default = {}, summary = "{project: tree}: stand-ins, as for ci.run; a run with stand-ins records no pass" }
+result.commit = { type = "string" }
+result.passed = { type = "list" }
+result.failed = { type = "list" }
+result.leased = { type = "list" }
+
+[[command]]
+name = "sandbox-run"
+summary = "Check a commit from a source Workbench does not trust (a pull request) by a base commit's checks, in a throwaway container that reaches nothing of Workbench's (no state, config, secrets or records; of the Store only, read-only, the set's Gradle, JDKs and plugins and the files its base uses, for a {gradle} check) and only sandbox_hosts on the network; the verdict is kept by tree and base, never as a pass."
+handler = "wb_ci.sandbox:sandbox_run"
+runs_on = ["host"]
+# docker is not named here: a binary requirement is looked for in the daemon's container, which never has the host's
+# docker or podman. The command checks the machine's docker when it runs.
+requires = { binary = ["git"] }
+# One run of a project at a time: they share its mirror. The container's own limits are the params below.
+resources = { cpu = 1, mem_gb = 1, locks = ["ci-sandbox:{project}"] }
+timeout = "3h"
+params.project = { type = "string", summary = "a name under [modules.ci.projects]" }
+params.commit = { type = "string", summary = "the full commit id to check: the verdict is bound to exactly this commit" }
+params.base = { type = "string", summary = "a branch or full commit id of the project's remote whose jobs file judges the commit; the commit's own jobs file is never read" }
+params.fetch = { type = "string", default = "", summary = "a ref of the remote that holds the commit, such as refs/pull/12/head, which must be at the commit; empty: the commit id itself" }
+params.url = { type = "string", default = "", summary = "the remote to fetch from; empty: the origin of the project's checkout" }
+params.checks = { type = "list", items = "string", default = [], summary = "the checks to run, by name; empty: the base's gate list" }
+params.keep_going = { type = "bool", default = false }
+params.memory_gb = { type = "int", default = 8, summary = "the container's memory limit, raised to the largest memory a check to run declares" }
+params.cpus = { type = "int", default = 4, summary = "the container's CPU limit" }
+params.minutes = { type = "int", default = 90, summary = "the container is stopped after this many minutes, and the run does not pass" }
+params.keep = { type = "bool", default = false, summary = "keep the work folder after the run" }
+params.set = { type = "string", default = "", summary = "the set revision a {gradle} check builds against; empty: the head this machine last exported (never one the commit names)" }
+result.commit = { type = "string" }
+result.tree = { type = "string" }
+result.base = { type = "string" }
+result.passed = { type = "list" }
+result.failed = { type = "list" }
+result.verdict = { type = "string" }
+result.required = { type = "list", summary = "the base's gate list, which a run that covers it ran whole" }
+result.covers_gate = { type = "bool", summary = "whether the run ran every check of the base's gate list" }
+result.timed_out = { type = "bool" }
+result.refused_hosts = { type = "list", summary = "the hosts the egress proxy refused" }
+result.set = { type = "string", summary = "the set revision a {gradle} check built against; empty when none did" }
+
+[[command]]
+name = "gate"
+listed = false
+summary = "The push gate: refuse pushed commits whose trees have not passed every check their gate needs in Workbench's records."
+handler = "wb_ci.commands:gate"
+requires = { binary = ["git"] }
+params.project = { type = "string" }
+params.refs = { type = "list", items = "string", default = [], summary = "git's pre-push lines" }
+params.refs_file = { type = "path.in", optional = true, summary = "a file of git's pre-push lines (what the hook passes)" }
+
+[[command]]
+name = "status"
+summary = "What a project's commit has passed, and what it still needs before the gate lets it through."
+handler = "wb_ci.commands:status"
+requires = { binary = ["git"] }
+params.project = { type = "string" }
+params.commit = { type = "string", default = "HEAD", summary = "the commit to answer for, resolved in checkout when it is given, else in the project's registered checkout" }
+params.checkout = { type = "path.in", optional = true, summary = "a checkout of the project's repository (a linked worktree) whose commit, HEAD by default, to answer for; wb check --status sends the folder it stands in" }
+
+[[command]]
+name = "scrub"
+summary = "Refuse commits carrying attribution trailers, tooling files, local paths or personal data."
+handler = "wb_tools.adapter:run_tool"
+params.argv = { type = "list", items = "string", default = [], summary = "the tool's own arguments; absolute host paths are translated" }
+params.cwd = { type = "path.in", optional = true, digest = "git", summary = "run in this folder (a project checkout)" }
+
+[[command]]
+name = "matrix"
+summary = "Run a project's command once per Python on the host (a portability lane that needs no GPU): a clean clone of its commit, each interpreter by version (pythonX.Y on PATH, or uv's) or path, an environment per version from requirements when given, and each version's result kept."
+handler = "wb_ci.matrix:matrix"
+runs_on = ["host"]
+resources = { cpu = 1 }
+timeout = "6h"
+params.checkout = { type = "path.in", digest = "git", summary = "the project checkout" }
+params.command = { type = "list", items = "string", summary = "the command, naming the interpreter as {python} ({python} -m unittest discover)" }
+params.pythons = { type = "list", items = "string", summary = "the Pythons: versions (3.12) or interpreter paths" }
+params.commit = { type = "string", default = "", summary = "the commit to clone; empty: the checkout's HEAD" }
+params.requirements = { type = "list", items = "string", default = [], summary = "requirements files (relative to the checkout) each version's environment is made from; empty: the bare interpreters" }
+params.timeout = { type = "duration", default = "30m", summary = "each version's run is stopped after this" }
+params.folder = { type = "string", default = "", summary = "the folder the command runs in, relative to the checkout's top; empty: the top" }
+params.env = { type = "object", default = {}, summary = "variables added to the command's environment, by name (PYTHONPATH = \"src\"); the record keeps their names only" }
+result.commit = { type = "string", optional = true }
+result.results = { type = "list", optional = true }
+
+[[command]]
+name = "store-verify"
+summary = "Rebuild what the Store keeps for a project cold (a fresh clone, every check, no build cache) at the commit it was built from, against the set it was built under while that set's export is kept, and record whether each file came out to its SHA-256 under that set; a file that did not is a finding."
+handler = "wb_ci.commands:store_verify"
+primary = "store.verify"
+resources = { cpu = 1, mem_gb = 0.5 }
+timeout = "12h"
+params.project = { type = "string", summary = "a name under [modules.ci.projects]" }
+params.commit = { type = "string", default = "", summary = "the build of this commit (a prefix will do); empty: every tree not yet verified" }
+params.again = { type = "bool", default = false, summary = "rebuild trees already verified too" }
+result.verified = { type = "list" }
+
+[[command]]
+name = "store-refill"
+summary = "Fetch into the Store each third-party Maven file the Set names and the Store lacks, checked against the SHA-256 the Set gives; the Set is not moved. A file with no coordinate that is absent is a finding that names its source."
+handler = "wb_ci.land:store_refill"
+primary = "store.refill"
+resources = { cpu = 1, mem_gb = 0.5, locks = ["store"] }
+timeout = "1h"
+params.set = { type = "string", default = "", summary = "the set revision to read; empty: the head the Store holds" }
+result.fetched = { type = "list" }
+result.absent = { type = "list" }
+
+[[command]]
+name = "store-export"
+summary = "Copy what the Store keeps (one project's, or its build of one commit) and every seeded file into a folder laid out as a Store, each file re-hashed on the way."
+handler = "wb_ci.commands:store_export"
+primary = "store.export"
+resources = { cpu = 1, mem_gb = 0.5 }
+params.to = { type = "path.out", summary = "the folder to write (a backup place, or a folder to carry to another machine)" }
+params.project = { type = "string", default = "", summary = "only this project's builds; empty: every project" }
+params.commit = { type = "string", default = "", summary = "with project: only its build of this commit" }
+
+[[command]]
+name = "store-import"
+summary = "Take a folder store-export wrote into the Store: every file re-hashed and refused unless it is its SHA-256, build records merged, seeded files' sources kept."
+handler = "wb_ci.commands:store_import"
+primary = "store.import"
+resources = { cpu = 1, mem_gb = 0.5 }
+params.source = { type = "path.in", summary = "the folder store-export wrote" }
+
+[[command]]
+name = "land"
+summary = "One landing under lock set: each commit descends from its line, it and every consumer it reaches have pass records under their keys in the new set, its files are found in the Store, the Set gate holds (no private URL, no launch with two builds of one mod id), the new set.json and commit body are composed and scrubbed, and the lock is held while wb land publishes with the caller's git."
+handler = "wb_ci.land:land"
+primary = "set.land"
+internal = "land"
+requires = { binary = ["git"] }
+resources = { cpu = 1, mem_gb = 0.5, locks = ["set"] }
+timeout = "1h"
+params.landing = { type = "string", pattern = "^[A-Za-z0-9_-]{4,64}$", summary = "the landing's id, from wb land" }
+params.base = { type = "string", pattern = "^[0-9a-f]{40}$", summary = "the Set revision validated against (exported by wb land)" }
+params.projects = { type = "object", summary = "{name: {commit, branch?, url?}}: what lands" }
+params.deadline = { type = "float", default = 600, min = 5, summary = "seconds the publish has to be confirmed" }
+params.caller = { type = "string", default = "", summary = "who lands, as wb land names them: a landing that is not dry is refused unless [modules.ci] landers is empty or holds this name" }
+params.holds = { type = "object", default = {}, summary = "{<project>:<artifact>[@<consumer>]: {commit, artifacts: {name: {sha256, file}}, reason, source}}: kept on another commit, with seeded bytes" }
+params.drop_holds = { type = "list", items = "string", default = [], summary = "holds to remove" }
+params.platform = { type = "object", default = {}, summary = "{key: value}: platform values to land (jdk.<major>=<build>, gradle=<version>, cleanroom=<version>, java, cleanroomgradle, cleanroom.lwjgl); every file a value names is fetched from an allowed host and kept" }
+params.third = { type = "object", default = {}, summary = "{name: {module, repository, files: {kind: {sha256, classifier?}}, licence, mod_id}}: third-party files, fetched, checked and kept; without module and repository, {source, licence, mod_id, sha256?}: the one JAR in <out>/third/<name>/, seeded into the Store" }
+params.tag = { type = "string", default = "", summary = "a tag the publish puts on each landed project's commit on its remote (scrubbed with the other ref names)" }
+params.doctor_exempt = { type = "object", default = {}, summary = "{<project>:<path glob>: reason}: paths the doctor leaves alone in a project's tree (the project has a line or is registered; '*' is every project), recorded with the reason and date" }
+params.doctor_unexempt = { type = "list", items = "string", default = [], summary = "doctor.exempt entries to remove, as <project>:<path glob>" }
+params.reroot = { type = "bool", default = false, summary = "a re-root: each project's line takes a commit on a new history whose tree is its line's, with no pass asked for and nothing reached; only the commit fields change, and nothing else lands with it" }
+params.dry = { type = "bool", default = false, summary = "validate and compose only: answer set_json, message and reached, write no landing record and give lock set back at once; open to anyone" }
+result.state = { type = "string" }
+result.set_json = { type = "string", summary = "with dry: the set.json the landing would make" }
+result.message = { type = "string", summary = "with dry: its Set commit's message" }
+result.reached = { type = "object" }
+
+[[command]]
+name = "reach"
+summary = "What a landing would reach, without the lock: the would-be set exported as a candidate (for set=<candidate>), the Set gate's verdict on it, and each consumer whose [uses], tools, third entries or {gradle} checks the landing moves, with whether its pass records stand under their new keys."
+handler = "wb_ci.land:reach"
+primary = "set.reach"
+internal = "land"
+requires = { binary = ["git"] }
+resources = { cpu = 1, mem_gb = 0.5 }
+timeout = "1h"
+params.base = { type = "string", pattern = "^[0-9a-f]{40}$", summary = "the Set revision to compose from (exported by wb land)" }
+params.projects = { type = "object", default = {}, summary = "{name: {commit, branch?, url?}}: what would land" }
+params.holds = { type = "object", default = {}, summary = "as for set.land" }
+params.drop_holds = { type = "list", items = "string", default = [], summary = "as for set.land" }
+params.platform = { type = "object", default = {}, summary = "as for set.land" }
+params.third = { type = "object", default = {}, summary = "as for set.land" }
+params.doctor_exempt = { type = "object", default = {}, summary = "as for set.land" }
+params.doctor_unexempt = { type = "list", items = "string", default = [], summary = "as for set.land" }
+result.candidate = { type = "string" }
+result.reached = { type = "object" }
+
+[[command]]
+name = "store-platform"
+summary = "Fetch the platform a Set revision names into the Store: each JDK build for Linux and Windows and the Gradle distribution, by URL and SHA-256 from hosts in store_hosts only, kept by digest and unpacked into jdks/<build>/<os>/ and gradle/<version>/."
+handler = "wb_ci.platform:fetch"
+primary = "store.platform"
+resources = { cpu = 1, mem_gb = 1, locks = ["store-platform"] }
+timeout = "2h"
+params.revision = { type = "string", default = "", summary = "the Set revision; empty: the head wb last exported" }
+params.only = { type = "list", items = "string", default = [], summary = "only these: a JDK major (26), major:os (8:windows) or gradle" }
+params.unpack = { type = "bool", default = true }
+result.fetched = { type = "list" }

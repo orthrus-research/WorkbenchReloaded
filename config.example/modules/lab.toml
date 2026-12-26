@@ -1,0 +1,5 @@
+# [modules.lab]: native sessions through wb-host. A game is built from a launch file (wb play, lab.build) and needs
+# no launcher here; where the runtime cache, sessions and instances go:
+# runtime_cache = ''
+# sessions = ''
+# instances = ''

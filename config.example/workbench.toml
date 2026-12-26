@@ -1,0 +1,115 @@
+# Workbench Reloaded config: copy this folder to ~/.config/wb and edit.
+#
+# This root file may hold everything. Files in subfolders are layered over it, and the deeper file wins: a file's
+# path is its namespace, so core/logging.toml fills [core.logging] and modules/vast.toml fills [modules.vast].
+# Unknown keys and wrong types stop the daemon with the file and line that set them.
+# `wb config show --origin` prints every value with the file that set it.
+
+[core.config]
+# layers = ['../team-config']   # shared config folders this one lies over, merged first (relative to this folder)
+
+[core.api]
+port = 7377            # published on 127.0.0.1 only; `wb up` refuses anything wider
+
+[core.budget]
+# cpu_cores = 8        # CPU jobs share this budget (default: every core the container sees)
+# mem_gb = 12
+
+[core.modules]
+# park = ["render", "profile"]   # modules this machine does not run: still read and configured, but their commands
+                                 # are inactive and say so, and their startup hooks, schedules and host routines do
+                                 # not run; a change needs `wb restart`
+
+[core.deployment]
+# Unset, a machine is a workstation named wb on the engine it has.
+# kind = "workstation"   # or "server": a shared machine's folders and system units (/etc/wb, /var/lib/wb-<instance>,
+                         # /opt/wb/releases)
+# instance = "wb"        # another name keeps a second Workbench on this machine apart: project, volume, units, folders
+# engine = "auto"        # docker, docker-rootless, docker-desktop, podman, podman-rootless
+# untested = false       # only Docker as root on a workstation has run end to end; true lets wb up and wb host
+                         # install use the rest (rootless Docker, Podman, Docker Desktop, a server's units and display)
+
+[core.inputs]
+# max_files = 200000   # an input folder past either limit is refused once it is listed, before any file is read
+# max_gb = 64
+# notice = "5s"        # a longer digest shows as the job's wait reason, with its progress
+
+[core.retention]
+days = 30              # the age wb gc's rules use (wb gc --rules); pass records, set exports, seeded and kept
+                       # things are never removed. Nightly: the line `wb gc --schedule` prints, which runs
+                       # `wb gc --nightly` (the unattended classes only, never the lab home)
+records = 180          # the days a settled job's record stays in the state database (class jobs.records); its
+                       # events go after days (jobs.events); pinned, ledger-linked and unfinished families stay, and a spending
+                       # job's record stays forever (its quotes and approvals are never removed)
+
+[runner]
+# The host runner (`wb host serve`): local GPU game sessions on this machine's card.
+lab_home = '../Lab'    # relative to the Workbench checkout
+# To share a GPU lease and lanes with another tool on this machine:
+# lease_file = '/var/lib/wb-gpu/gpu.lock'
+# coordination_dir = '/var/lib/wb-gpu/coordination'
+# and the variable names its launchers join a held lease by (wb gpu run and host routines set them too):
+# token_env = ['CUBIC_LAB_TURN_LEASE']
+# lane_env = ['GPU_QUEUE_LANE']
+
+[workspace]
+# Where a person's work lives on this machine, as the host names it. root holds the project homes: a relative
+# [modules.ci.projects] repo is read from it (the older [modules.ci] projects_root still works). It is not a
+# [paths.roots] entry, which names only what the container may read.
+# root = 'D:\code'  # scrub: allow
+# work = 'D:\code\work'  # where wb work makes Works; empty: <root>/work  # scrub: allow
+# set = '~/.local/share/wb/set.git'   # the Set's bare home, which wb land writes
+# remote = 'origin'   # the git remote wb land publishes to and wb work cuts from, in the Set's home and each checkout
+# private_forges = ['forge.example:3000']   # hosts (host:port, or a host for any port) of the private forge, read
+#                      # from a push's remote URL: a working branch pushed there is scrubbed but not gated; main and
+#                      # the set-named branch still move only by landing, and every other host keeps the gate
+# mirrors = []   # remotes wb mirror may carry landed commits to (each project's set-named branch, fast-forward only,
+#                # scrubbed first), such as ['github']; none: wb mirror carries nothing. A [workspace.mirror.<name>]
+#                # table (below) lists its mirror too
+# external = ['~/workspaces']   # folders whose worktrees another tool made and removes (a worktree
+#                # manager's): wb work adopt will not move one (wb work link joins it to a Work in place), and wb work
+#                # finish and sweep leave it to that tool; none: every worktree is Workbench's to move
+
+# [workspace.public]
+# The public Set (wb public): a repository of its own that takes one commit, on its previous one, after each Set move
+# that changes what it carries: the lines named here alone, no holds, those projects' doctor.exempt entries, the third
+# entries those lines' project.toml names, and no set.json key but schema, projects, third, platform, doctor. The Set
+# keeps its whole history; with a public Set here, wb mirror never carries the Set itself. To a mirror that takes no
+# history (below) it carries this one instead, from a remote of that name in repo: leave remote empty then.
+# repo = '~/.local/share/wb/set-public.git'   # a bare repository; empty: no public Set
+# branch = "main"
+# remote = ""      # a remote of that repository the branch is pushed to after each commit; empty: it stays here
+# lines = ['mymod']
+# urls = { mymod = 'https://example.org/mymod.git' }   # a carried line's url, where the Set's line has none
+# reasons = {}     # a doctor.exempt reason there, by '<project>:<glob>'
+# own = ['tools/checkout.py']   # paths it keeps as its own, never taken from the Set
+# forbid = []      # words that may appear nowhere in its tree (contents or paths), messages or identity, in any case
+
+# [workspace.mirror.github]
+# A mirror that follows landings: every landing whose Set moves owes it a step (mirror:github in the landing record),
+# once its branches are on the landing remote: the lines it moved, its tag and the Set, carried as wb mirror carries
+# them, with that remote's own credentials (never the landing token). A failed push leaves the landing landed and the
+# step owed; the next wb land, or wb mirror github, runs it again, and wb status says how many landings it is behind.
+# None follows by default. A mirror on a public forge (GitHub) follows only if the owner decides it should.
+# follow = false   # true: every landing pushes here; false: only wb mirror github carries anything
+# history = true   # true: the landed commits with their history; false: one snapshot commit per moved line, without
+#                  # the history, and the public Set in place of the Set (docs/ci.md). A branch that already holds
+#                  # history is replaced only by a lander's wb mirror github --replace-history, once
+# url = ''         # where the mirror's repositories are, its host or the host with the first part of the path
+#                  # ('github.com/my-org'): with history = false the push hook then knows the mirror in a checkout
+#                  # that has no remote of its name too; empty: only by the URLs of that remote
+
+[mcp]
+# The session part of the MCP server's caller (mcp:<client>:<session>) is WB_SESSION when the client sets it, else
+# the variable named here, else the server's process id (a reconnect then starts a fresh caller).
+# session_env = 'SOME_CLIENT_SESSION'
+
+[lab]
+# The game lab on this machine (wb setup asks for each key it lacks).
+# home = ''              # instances, sessions, the lease and lanes; empty: [runner] lab_home
+trusted = []             # projects whose configure hooks and drivers may run here, e.g. ['riven', 'cubature']
+eula = false             # true: you accept the Minecraft EULA for the instances built here (eula.txt is written)
+# Old tools join a held lease by their own variable names; a session's driver gets the values in these too:
+# [lab.env]
+# CUBIC_LAB_TURN_LEASE = 'token'
+# GPU_QUEUE_LANE = 'lane'

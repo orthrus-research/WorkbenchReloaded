@@ -1,0 +1,5 @@
+# [modules.vast]: rentals. Every rental still waits for an explicit yes on its quote; nothing here can approve one.
+min_cores = 8
+# The cards offer lookups search and vast.market rotates through; none are built in.
+# cards = ["RTX 3060", "RTX 4060", "RTX 5060 Ti"]
+# A rental bundle is made from a launch file alone (vast.bundle-launch); no template is configured here.

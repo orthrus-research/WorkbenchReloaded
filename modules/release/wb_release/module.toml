@@ -1,0 +1,96 @@
+[module]
+name = "release"
+version = "0.1.0"
+summary = "Publish built mod artifacts to GitHub and Forgejo releases, Modrinth, CurseForge, Maven repositories, Maven Central and our own Maven mirror: checked against the publication allow-list, quoted as a plan, sent only after an explicit yes; a project's release goes to all its channels on one yes."
+
+[config]
+channels = { type = "object", default = {}, summary = "publishing channels by name: kind (github, forgejo, modrinth, curseforge, maven, central, mirror, store), base_url, project, secret, rules, page_url, defaults and the kind's own settings (see wb_release/channels.py and modules/release/README.md)" }
+rules = { type = "object", default = {}, summary = "publication allow-lists by name: java, production, extras, dev_classifiers, dependencies, manifest, versions, licence (see wb_release/rules.py); \"default\" applies when nothing names one" }
+user_agent = { type = "string", default = "workbench-release", summary = "the User-Agent of every request; a service may ask for one that names the publisher" }
+timeout = { type = "duration", default = "120s", min = "1s", max = "1h", summary = "how long a request waits for a channel to answer" }
+store = { type = "string", default = "", summary = "the Store a publish with set reads its files from: <out>/store, given by the daemon from [paths] out" }
+projects = { type = "object", default = {}, summary = "each project's release (release.ship) by name: set, the Set line it releases (default: the name); version, a regular expression a version must match whole; artifacts, the line's artifacts every channel takes; channels, the channels it goes to in order, each a name or { channel, artifacts, rules } (see wb_release/ship.py)" }
+landing = { type = "object", default = {}, summary = "the store copy every landing makes (release.land-copy, run by wb land once the Set moves): channel, a channel of kind store, and artifacts, the artifacts to copy of each project's line as { <project> = [<artifact>, ...] }; a project not named is not copied, and with no channel nothing is" }
+
+[[command]]
+name = "check"
+summary = "Check files against the publication allow-list, with no network: production JARs (no dev or sources-only JAR), class versions and JVM attributes against the target, declared dependencies, versions that agree; one finding per violation."
+handler = "wb_release.commands:check"
+resources = { cpu = 1 }
+params.files = { type = "list", items = "path.in", summary = "the files to publish" }
+params.version = { type = "string", optional = true, pattern = "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,99}$", summary = "the version every file must carry; without it, the versions found must agree" }
+params.channel = { type = "string", optional = true, summary = "check as a publish to this channel would: its rules, for maven, central and mirror its layout and POM, and for central the files Central needs" }
+params.rules = { type = "string", optional = true, summary = "a name under [modules.release.rules]; default: the channel's, else \"default\", else the built-in rules" }
+params.java = { type = "int", optional = true, min = 1, max = 99, summary = "the target Java feature version (8, 17, 21), instead of the rules'" }
+params.production = { type = "list", items = "string", optional = true, summary = "file-name globs of the production JARs ({version} is filled in), instead of the rules'" }
+params.extras = { type = "list", items = "string", optional = true, summary = "file-name globs of the other files allowed beside them, instead of the rules'" }
+params.dependencies = { type = "list", items = "string", optional = true, summary = "group:artifact[:version] globs a POM or module file may declare, instead of the rules'" }
+result.violations = { type = "list" }
+result.files = { type = "list" }
+
+[[command]]
+name = "publish"
+summary = "The one-channel manual form: publish one version's files to one channel after an explicit yes on its plan (every file with its SHA-256 and size, the notes' digest, how it is released); asks again if anything differs when it runs, never publishes over a version the channel holds, and leaves a receipt. release.ship releases a project to all its channels."
+handler = "wb_release.commands:publish"
+quote = "wb_release.commands:quote_publish"
+quote_kind = "plan"
+spends = true
+timeout = "2h"
+resources = { cpu = 0.5 }
+params.channel = { type = "string", summary = "a name under [modules.release.channels]" }
+params.version = { type = "string", pattern = "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,99}$" }
+params.files = { type = "list", items = "path.in", default = [], summary = "exactly the files to publish; the first production JAR is the primary file. Empty with set" }
+params.set = { type = "string", optional = true, pattern = "^[a-z0-9][a-z0-9._-]*@([0-9a-f]{7,40}|head)$", summary = "<project>@<set revision> (or @head): publish the Store bytes the set names for that project's line, under the names the line gives them, instead of files; a github or forgejo release's tag is made at the line's commit unless commit is given" }
+params.artifacts = { type = "list", items = "string", optional = true, summary = "with set: the line's artifacts to publish, in this order (the first production JAR is the primary file); default: every artifact of the line, mod first" }
+params.notes = { type = "path.in", optional = true, summary = "the release notes: a UTF-8 text or Markdown file" }
+params.release_type = { type = "enum", values = ["release", "beta", "alpha"], optional = true, summary = "github, forgejo, modrinth, curseforge (github and forgejo: beta and alpha are a prerelease); default: the channel's, else release" }
+params.visibility = { type = "enum", values = ["public", "unlisted", "draft"], optional = true, summary = "github and forgejo public or draft; modrinth public, unlisted or draft; curseforge, maven, central and mirror public; default: the channel's, else public" }
+params.name = { type = "string", optional = true, summary = "the display name, with {version} and {release_type} filled in; default: the channel's, else {version}" }
+params.tag = { type = "string", optional = true, summary = "github, forgejo: the release's tag ({version} filled in); default: the channel's, else {version}" }
+params.commit = { type = "string", optional = true, summary = "github, forgejo: the commit or branch a new tag is made at; default: the channel's, else the repository's default branch" }
+params.game_versions = { type = "list", items = "string", optional = true, summary = "modrinth, curseforge: the game versions (curseforge also takes its own names, such as Java 8 or Client, and ids)" }
+params.loaders = { type = "list", items = "string", optional = true, summary = "modrinth, curseforge: the mod loaders" }
+params.dependencies = { type = "list", items = "string", optional = true, summary = "modrinth, curseforge: relations as type:project, type one of required, optional, embedded, incompatible (curseforge also tool)" }
+result.published = { type = "bool" }
+result.receipt = { type = "object" }
+
+[[command]]
+name = "ship"
+summary = "Release one version of a project to every channel [modules.release.projects] names for it, on one yes: the Store bytes the Set head's line names, refused before any quote when the line's files are of another version, break a channel's rules, or any channel already holds the version or its tag; one plan covers every channel, and after the yes each is published, read back and recorded, so a release run again publishes only to the channels not done."
+handler = "wb_release.ship:ship"
+quote = "wb_release.ship:quote_ship"
+quote_kind = "plan"
+spends = true
+timeout = "3h"
+resources = { cpu = 0.5, locks = ["release-ship-{project}"] }
+params.project = { type = "string", pattern = "^[a-z0-9][a-z0-9._-]{0,63}$", summary = "a name under [modules.release.projects]" }
+params.version = { type = "string", pattern = "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,99}$", summary = "the version to release: the one the line's files carry, and one no channel holds" }
+params.notes = { type = "path.in", optional = true, summary = "the release notes: a UTF-8 text or Markdown file, sent to every channel that takes notes" }
+result.released = { type = "bool" }
+result.channels = { type = "list" }
+
+[[command]]
+name = "land-copy"
+summary = "Copy into the store channel the files a landing's Set revision names for the lines it moved, as [modules.release.landing] lists them: the last step of wb land, which runs it once the Set has moved and again at the next landing while it has not succeeded. A file already there with the same bytes is kept, other bytes are refused before anything is written, each write is conditional and every file is read back. No quote: it copies only bytes a landed Set revision names, to a channel of kind store, so the landing is the yes."
+handler = "wb_release.commands:land_copy"
+internal = "land"
+timeout = "1h"
+resources = { cpu = 0.25 }
+params.landing = { type = "string", pattern = "^l[0-9]{14}[0-9a-f]{4}$", summary = "the landing, by the id of its record in <store>/landings" }
+result.copied = { type = "list" }
+result.receipt = { type = "object" }
+
+[[command]]
+name = "status"
+summary = "What the channels hold for a version, asked live; read-only. With project, every channel release.ship's record of the version and the project's config name, one row each: channel, state (held, absent, unanswered), url, checked, and what the record says; with channel, one channel's release, its files and their digests, compared with local files when given."
+handler = "wb_release.commands:status"
+timeout = "10m"
+resources = { cpu = 0.25 }
+params.project = { type = "string", optional = true, pattern = "^[a-z0-9][a-z0-9._-]{0,63}$", summary = "a project release.ship released: read its record of the version (<store>/releases/<project>/<version>.json) and ask each channel in it" }
+params.channel = { type = "string", optional = true, summary = "a name under [modules.release.channels]: ask this one channel (with project, the one of its rows), recorded or not" }
+params.version = { type = "string", pattern = "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,99}$" }
+params.files = { type = "list", items = "path.in", default = [], summary = "with channel: local files to compare with what the channel holds" }
+params.tag = { type = "string", optional = true, summary = "with channel, github, forgejo: the tag to look for; default: the recorded release's, else the channel's, else {version}" }
+result.exists = { type = "bool" }
+result.files = { type = "list" }
+result.channels = { type = "list" }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs the wb CLI from this checkout without installing it: the import roots are wb.platform.CODE_ROOTS.
+WB_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export WB_REPO
+PYTHONPATH="$WB_REPO/sdk/python:$WB_REPO/core:$WB_REPO/host:$WB_REPO/modules/tools/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m wb "$@"
